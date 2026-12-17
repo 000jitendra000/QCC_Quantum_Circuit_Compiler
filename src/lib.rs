@@ -179,10 +179,13 @@ pub use simulator::{
     SplitMix64, StateVector, TerminalSampler,
 };
 pub use synthesis::{
-    normalize_angle_with_spinor_shift, CxToCzTemplate, CzToCxTemplate, DecompositionTemplate,
-    Matrix8x8, Precondition, SingleQubitSynthesis, SingleQubitSynthesizer, SwapToCxTemplate,
-    SynthesisError, SynthesizedOneQubitSequence, TemplateError, TemplateId, TemplateRegistry,
-    ToffoliToCxTemplate,
+    canonical_interaction_matrix, extract_common_global_phase, normalize_angle_with_spinor_shift,
+    reconstruct_operations_matrix, CxToCzTemplate, CzToCxTemplate, DecompositionTemplate,
+    KakCxDirection, KakDecomposition, KakError, KakSynthesisResult, KakSynthesizer, Matrix8x8,
+    Precondition, SingleQubitSynthesis, SingleQubitSynthesizer, SwapToCxTemplate, SynthesisError,
+    SynthesizedOneQubitSequence, TemplateError, TemplateId, TemplateRegistry, ToffoliToCxTemplate,
+    WeylCoordinates, DEFAULT_KAK_UNITARY_TOLERANCE, DEFAULT_KAK_VERIFICATION_TOLERANCE,
+    DEFAULT_KAK_WEYL_TOLERANCE,
 };
 pub use target::{
     parse_timestamp_to_epoch_seconds, CircuitCost, CostModel, CostWeights, CouplingEdge,

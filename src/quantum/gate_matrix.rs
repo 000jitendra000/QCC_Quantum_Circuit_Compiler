@@ -259,6 +259,73 @@ impl Matrix4x4 {
         let prod = self.adjoint().matmul(self);
         prod.approx_eq(&Self::identity(), tolerance)
     }
+
+    /// Transpose $M^T$ (without conjugation).
+    pub fn transpose(&self) -> Self {
+        let mut res = [[Complex64::new(0.0, 0.0); 4]; 4];
+        for (r, row) in res.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = self.0[c][r];
+            }
+        }
+        Self(res)
+    }
+
+    /// Multiplies all matrix elements by a complex scalar.
+    pub fn scale(&self, factor: Complex64) -> Self {
+        let mut res = [[Complex64::new(0.0, 0.0); 4]; 4];
+        for (r, row) in res.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = self.0[r][c] * factor;
+            }
+        }
+        Self(res)
+    }
+
+    /// Matrix difference $A - B$.
+    pub fn sub(&self, other: &Self) -> Self {
+        let mut res = [[Complex64::new(0.0, 0.0); 4]; 4];
+        for (r, row) in res.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = self.0[r][c] - other.0[r][c];
+            }
+        }
+        Self(res)
+    }
+
+    /// Returns `true` if all elements are finite (not NaN and not infinite).
+    pub fn is_finite(&self) -> bool {
+        self.0.iter().all(|row| {
+            row.iter()
+                .all(|elem| elem.re.is_finite() && elem.im.is_finite())
+        })
+    }
+
+    /// Exact determinant of the $4 \times 4$ matrix via cofactor expansion along row 0.
+    pub fn det(&self) -> Complex64 {
+        let m = &self.0;
+        let mut total = Complex64::new(0.0, 0.0);
+        for c in 0..4 {
+            let mut cols = [0usize; 3];
+            let mut idx = 0;
+            for k in 0..4 {
+                if k != c {
+                    cols[idx] = k;
+                    idx += 1;
+                }
+            }
+            let (c0, c1, c2) = (cols[0], cols[1], cols[2]);
+            let det3 = m[1][c0] * (m[2][c1] * m[3][c2] - m[2][c2] * m[3][c1])
+                - m[1][c1] * (m[2][c0] * m[3][c2] - m[2][c2] * m[3][c0])
+                + m[1][c2] * (m[2][c0] * m[3][c1] - m[2][c1] * m[3][c0]);
+            if c % 2 == 0 {
+                total += m[0][c] * det3;
+            } else {
+                total -= m[0][c] * det3;
+            }
+        }
+        total
+    }
 }
 
 impl fmt::Debug for Matrix4x4 {
@@ -715,5 +782,28 @@ mod tests {
         let z = matrix_z();
         let joint = kron_2x2(&z, &x); // Z on q1, X on q0
         assert!(joint.is_unitary(TOLERANCE));
+    }
+
+    #[test]
+    fn test_matrix4x4_algebra_helpers() {
+        let cx = matrix_cx_c0_t1();
+        let cz = matrix_cz();
+        let swap = matrix_swap();
+
+        assert!((cx.det() - Complex64::new(-1.0, 0.0)).norm() < TOLERANCE);
+        assert!((cz.det() - Complex64::new(-1.0, 0.0)).norm() < TOLERANCE);
+        assert!((swap.det() - Complex64::new(-1.0, 0.0)).norm() < TOLERANCE);
+        assert!((Matrix4x4::identity().det() - Complex64::new(1.0, 0.0)).norm() < TOLERANCE);
+
+        let scaled = Matrix4x4::identity().scale(Complex64::new(0.0, 1.0));
+        assert!((scaled.det() - Complex64::new(1.0, 0.0)).norm() < TOLERANCE);
+        assert!(scaled.is_finite());
+
+        let diff = cx.sub(&cx);
+        assert!(diff.frobenius_norm() < TOLERANCE);
+        assert!(cx.transpose().approx_eq(&cx, TOLERANCE));
+
+        let non_finite = Matrix4x4::identity().scale(Complex64::new(f64::NAN, 0.0));
+        assert!(!non_finite.is_finite());
     }
 }

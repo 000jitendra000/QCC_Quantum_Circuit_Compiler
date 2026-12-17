@@ -14,3 +14,6 @@ mod registry;
 
 #[path = "synthesis/single_qubit.rs"]
 mod single_qubit;
+
+#[path = "synthesis/kak.rs"]
+mod kak;
