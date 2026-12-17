@@ -147,7 +147,11 @@ x q[0];
             case = _make_case(cid, qasm, n)
             with tempfile.TemporaryDirectory(prefix=f"qcc_elide_{cid}_") as tmp:
                 work_dir = pathlib.Path(tmp)
-                exec_res = run_qcc_compile(case, work_dir, extra_args=["--elide-swaps"])
+                exec_res = run_qcc_compile(
+                    case,
+                    work_dir,
+                    extra_args=["--elide-swaps", "--no-kak-resynthesis"],
+                )
                 self.assertTrue(exec_res.ok, f"Compilation failed for {cid}: {exec_res.stderr}")
 
                 phys_res = load_and_simulate_physical(exec_res.manifest_path)
@@ -169,7 +173,11 @@ x q[0];
         with tempfile.TemporaryDirectory(prefix="qcc_qft4_elide_") as tmp:
             work_dir = pathlib.Path(tmp)
 
-            exec_res = run_qcc_compile(case, work_dir, extra_args=["--elide-swaps"])
+            exec_res = run_qcc_compile(
+                case,
+                work_dir,
+                extra_args=["--elide-swaps", "--no-kak-resynthesis"],
+            )
             self.assertTrue(exec_res.ok, f"Compilation failed: {exec_res.stderr}")
 
             phys_res = load_and_simulate_physical(exec_res.manifest_path)
@@ -201,7 +209,11 @@ swap q[0], q[1];
         with tempfile.TemporaryDirectory(prefix="qcc_fi_elide_") as tmp:
             work_dir = pathlib.Path(tmp)
 
-            exec_res = run_qcc_compile(case, work_dir, extra_args=["--elide-swaps"])
+            exec_res = run_qcc_compile(
+                case,
+                work_dir,
+                extra_args=["--elide-swaps", "--no-kak-resynthesis"],
+            )
             self.assertTrue(exec_res.ok)
 
             # Untampered run passes oracle

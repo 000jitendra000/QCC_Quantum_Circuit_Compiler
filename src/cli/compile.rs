@@ -81,7 +81,7 @@ pub struct CompileOptions {
     pub enable_commutative_cancellation: bool,
     /// Whether logical SWAP operations are elided into output wire permutations (ADR-0006, default: true).
     pub elide_swaps: bool,
-    /// Whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007, default: false).
+    /// Whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007, default: true).
     pub kak_resynthesis: bool,
     /// Number of routing candidates to explore (default: 1).
     pub routing_candidates: usize,
@@ -111,7 +111,7 @@ impl Default for CompileOptions {
             opt_level: OptimizationLevel::O2,
             enable_commutative_cancellation: false,
             elide_swaps: true,
-            kak_resynthesis: false,
+            kak_resynthesis: true,
             routing_candidates: 1,
             routing_objective: None,
         }
@@ -174,8 +174,9 @@ pub fn print_compile_help() {
         "      --no-elide-swaps         Disable logical SWAP elision into layout permutations"
     );
     println!(
-        "      --kak-resynthesis        Enable post-routing KAK two-qubit block resynthesis (ADR-0007, default: false)"
+        "      --kak-resynthesis        Enable post-routing KAK two-qubit block resynthesis (ADR-0007, default: true)"
     );
+    println!("      --no-kak-resynthesis     Disable post-routing KAK two-qubit block resynthesis");
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
         "      --routing-objective <OBJ> Routing objective: 'min-swaps' (default), 'min-depth', 'min-cx', 'min-gates'"
@@ -519,6 +520,7 @@ fn handle_compilation_error_diagnostics(
 /// Parses command-line arguments for `qcc compile`.
 pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, CliExitCode)> {
     let mut opts = CompileOptions::default();
+    let mut explicit_kak: Option<bool> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -710,6 +712,11 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
             }
             "--kak-resynthesis" => {
                 opts.kak_resynthesis = true;
+                explicit_kak = Some(true);
+            }
+            "--no-kak-resynthesis" => {
+                opts.kak_resynthesis = false;
+                explicit_kak = Some(false);
             }
             "-O" | "--opt-level" => {
                 i += 1;
@@ -786,6 +793,10 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
             }
         }
         i += 1;
+    }
+
+    if opts.opt_level == OptimizationLevel::O0 && explicit_kak.is_none() {
+        opts.kak_resynthesis = false;
     }
 
     if opts.input_file.is_empty() {

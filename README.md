@@ -21,9 +21,13 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release Baseline**: `v0.1.0` | **Milestones M7–M10 & M12 Accepted**
-- **Preserved Historical Baseline (Checkpoint: Phase 59)**: Milestones M1–M6 (Phases 1–59) complete and verified
-- **Active Engineering Plan**: **Roadmap v3.1** (Phases 60–85, Milestones M7–M12) — *supersedes the previous 105-phase plan beyond Phase 59*
+- **Current Release**: **`v0.4.0`** (`qcc 0.4.0` Rust crate & CLI + isolated `qcc-py 0.4.0` PyO3/Qiskit plugin)
+- **What's New in `v0.4.0` (WP5–WP8)**:
+  - **Pure-Rust KAK $U(4)$ Two-Qubit Resynthesis Default `true` ([`ADR-0007`](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md))**: Stage 4.5 post-routing 2Q block consolidation lowers contiguous multi-CX physical blocks to minimal `0/1/2/3-CX` synthesis using zero new crates (`--no-kak-resynthesis` to opt out).
+  - **Grid & IBM-Style Heavy-Hex Topologies (`27q`, `65q`, `127q`)**: Added `grid:<R>x<C>`, `heavy_hex_27`, `heavy_hex_65`, and `heavy_hex_127` presets with batched SABRE/KAK speedups and truthful `skipped_exceeds_qubit_limit` verification reporting above 16 qubits.
+  - **Isolated PyO3 FFI & Qiskit 2.6 Plugin ([`ADR-0008`](./docs/decisions/ADR-0008-pyo3-qiskit-plugin.md))**: Separate `crates/qcc-python/` workspace exposes in-memory `compile_circuit`, `compile_qasm`, `QccTranspilePass`, `compile_with_qcc`, and `PassManagerStagePlugin` (`routing_method="qcc"`), while keeping root `qcc` 100% pure Rust.
+- **Preserved Historical Baseline (Checkpoint: Phase 59)**: Milestones M1–M6 (Phases 1–59) complete and verified.
+- **Active Engineering Plan (Roadmap v3.1, Phases 60–85)**: Milestones M7–M10 & M12 complete and accepted; Milestone M11 skipped per governance.
 - **Completed v3.1 Milestones**:
   - **Milestone M7 — Independent Verification Oracle v0.2** (Phases 60–70, Sessions 1–5 complete & accepted)
   - **Milestone M8 — Compiler Introspection and Diagnostics** (Phases 71–73 complete & accepted)
@@ -57,52 +61,80 @@ QCC includes an isolated, CI-enforced Qiskit verification oracle under [`tools/i
 
 - **Semantic & Clean-Ancilla Verification**: `1,080 / 1,080` distinct deterministic corpus circuits passed (`836` exhaustive full-$2^m$ unitary comparisons + `244` explicitly labeled non-exhaustive seeded statevector checks; max amplitude error `2.29e-15`; residual ancilla population `0.0`).
 - **Fault Sensitivity**: `40 / 40` injected mutations across `17` fault families detected correctly (`0` undetected semantic defects).
-- **Fair Matched-Basis Qiskit Baseline (`18` workloads × `5` trials, basis `{rz, sx, cx}`)**:
-  - Both compilers achieved **`90 / 90 PASS`** independent semantic verification with 100% ADR-0001 clean-ancilla compliance.
-  - **Fairness Disclosures**: `qcc 0.1.0` (v0.3.0 release) runs deterministic SABRE by default (`B=1`); `qiskit 2.6.2` (`optimization_level=2`, seeds `1000..1004`) runs **20 internal randomized SABRE layout/swap trials** per call (`equal_internal_compute_budget = false`). Wall-clock timing is informational only (QCC CLI subprocess spawn vs. in-process Qiskit `PassManager.run()`).
-  - **Overall Progress**: Across all 18 workloads, `v0.3.0` default (`elide_swaps=true`, $B=1$) reduces physical CX count from **378 CX to 330 CX** (-48 CX, closing 41.0% of the entire QCC-vs-Qiskit CX deficit with 0 regressions). Multi-candidate search ($B=4, B=16$) further reduces CX to **321 CX** and **318 CX** (closing 48.7% and 51.3% of the deficit). QCC ties Qiskit on **7 workloads** (up from 5 in v0.2.0).
+- **Fair Matched-Basis In-Process Qiskit Benchmark (`18` workloads × `5` trials, basis `{rz, sx, cx}`)**:
+  - Measured in-process via `compile_with_qcc` (`qcc-py 0.4.0` PyO3 release wheel) vs. `qiskit.transpile(..., optimization_level=2)` (`qiskit 2.6.2`). Both compilers achieved **`100% PASS`** (`18 / 18` workloads, `90 / 90` trials) with strict ADR-0001 clean-ancilla compliance.
+  - **Fairness Disclosures**: QCC default (`B=1`) runs deterministic SABRE; `qiskit 2.6.2` (`optimization_level=2`, seeds `1000..1004`) runs **20 internal randomized SABRE layout/swap trials** per call (`equal_internal_compute_budget = false`).
+  - **CX, Depth & Latency Summary**:
+    - `v0.3.0` (`B=1`, `kak=False`): **330 CX**, depth **690**, median `4.20 ms` pure Rust (`4.74 ms` full Python), `2.87x` / `2.54x` faster than Qiskit O2 (`12.04 ms`), W/T/L `0 / 7 / 11`.
+    - `v0.4.0` Default (`B=1`, `kak=True`): **293 CX** (**-37 CX / -11.2%** vs `v0.3.0`, **0 regressions**), depth **774**, median `4.39 ms` pure Rust (`4.98 ms` full Python), **`2.74x` / `2.42x` faster** than Qiskit O2 (`12.04 ms`), W/T/L **`0 / 10 / 8`**.
+    - Opt-in `KAK + B=4` (`routing_objective="min-swaps"`): **278 CX** (**-52 CX / -15.8%** vs `v0.3.0`), depth **730**, median `11.28 ms` pure Rust (`11.91 ms` full Python), `1.07x` / `1.01x` faster than Qiskit O2, W/T/L **`0 / 12 / 6`**.
+    - Qiskit O2 (`20` internal trials): **261 CX**, depth **568**, median `12.04 ms` (`208.27 ms` total across 18 workloads vs. `177.43 ms` pure Rust / `190.16 ms` Python for `v0.4.0` `B=1`).
 
-| Workload ID | Target | Width ($n \to m$) | v0.2.0 Baseline CX | v0.3.0 Default CX (`elide`, $B=1$) | Opt-in $B=4$ CX | Opt-in $B=16$ CX | Qiskit O2 Med CX | Best QCC vs Qiskit Delta |
-|---|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `02_cx_both_directions` | linear | $2 \to 2$ | 2 | 2 | 2 | 2 | 1 | +1 |
-| `03_bell_pair` | linear | $2 \to 2$ | 1 | 1 | 1 | 1 | 1 | **0 (TIE)** |
-| `04_logical_swap` | linear | $2 \to 2$ | 3 | 0 | 0 | 0 | 0 | **0 (TIE)** |
-| `05_nontrivial_routing` | linear | $3 \to 3$ | 6 | 6 | 6 | 6 | 4 | +2 |
-| `06_nonzero_global_phase_spare_ancilla` | linear | $1 \to 2$ | 0 | 0 | 0 | 0 | 0 | **0 (TIE)** |
-| `07_qft4_showcase_linear` | linear | $4 \to 4$ | 27 | 21 | 21 | 21 | 15 | +6 |
-| `08_qft4_showcase_ring` | ring | $4 \to 4$ | 24 | 18 | 18 | 18 | 16 | +2 |
-| `09_parameterized_bound` | linear | $2 \to 2$ | 2 | 2 | 2 | 2 | 2 | **0 (TIE)** |
-| `c0011_qft_like_nonadjacent_4q_ring` | ring | $4 \to 4$ | 24 | 18 | 18 | 18 | 16 | +2 |
-| `c0034_ghz_entanglement_6q_linear` | linear | $6 \to 6$ | 14 | 14 | 14 | 14 | 10 | +4 |
-| `c0036_logical_swap_stress_6q_linear` | linear | $6 \to 6$ | 15 | 12 | 12 | 12 | 12 | **0 (TIE)** |
-| `c0037_random_layered_dense_6q_linear` | linear | $6 \to 6$ | 60 | 60 | 54 | 54 | 48 | +6 |
-| `c0066_ghz_entanglement_4q_linear` | linear | $4 \to 4$ | 3 | 3 | 3 | 3 | 3 | **0 (TIE)** |
-| `c0068_logical_swap_stress_4q_linear` | linear | $4 \to 4$ | 34 | 25 | 25 | 25 | 20 | +5 |
-| `c0069_random_layered_dense_4q_linear` | linear | $4 \to 4$ | 69 | 69 | 66 | 63 | 52 | +11 |
-| `c0074_ghz_entanglement_5q_ring` | ring | $5 \to 5$ | 7 | 7 | 7 | 7 | 7 | **0 (TIE)** |
-| `c0076_logical_swap_stress_5q_ring` | ring | $5 \to 5$ | 41 | 26 | 26 | 26 | 20 | +6 |
-| `c0077_random_layered_dense_5q_ring` | ring | $5 \to 5$ | 46 | 46 | 46 | 46 | 34 | +12 |
-| **Total Physical CX** | — | — | **378** | **330** (-48) | **321** (-57) | **318** (-60) | **261** | **+57 CX** (min) |
+| Workload ID | Target | Width ($n \to m$) | `v0.3.0` $B=1$ CX | `v0.4.0` Default KAK $B=1$ CX | Opt-in KAK $B=4$ CX | Qiskit O2 Med CX | `v0.4.0` $B=1$ Rust ms | Qiskit O2 ms | Best QCC vs Qiskit CX Delta |
+|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `02_cx_both_directions` | linear | $2 \to 2$ | 2 | **1** | 1 | 1 | 0.64 | 4.64 | **0 (TIE)** |
+| `03_bell_pair` | linear | $2 \to 2$ | 1 | 1 | 1 | 1 | 0.19 | 4.31 | **0 (TIE)** |
+| `04_logical_swap` | linear | $2 \to 2$ | 0 | 0 | 0 | 0 | 0.46 | 4.92 | **0 (TIE)** |
+| `05_nontrivial_routing` | linear | $3 \to 3$ | 6 | 6 | 6 | 4 | 0.57 | 9.57 | +2 |
+| `06_nonzero_global_phase_spare_ancilla` | linear | $1 \to 2$ | 0 | 0 | 0 | 0 | 0.28 | 3.85 | **0 (TIE)** |
+| `07_qft4_showcase_linear` | linear | $4 \to 4$ | 21 | **17** | 17 | 15 | 5.92 | 11.91 | +2 |
+| `08_qft4_showcase_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 5.63 | 13.44 | **0 (TIE)** |
+| `09_parameterized_bound` | linear | $3 \to 3$ | 2 | 2 | 2 | 2 | 0.48 | 5.45 | **0 (TIE)** |
+| `c0011_qft_like_nonadjacent_4q_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 6.22 | 14.21 | **0 (TIE)** |
+| `c0034_ghz_entanglement_6q_linear` | linear | $6 \to 6$ | 14 | 14 | 14 | 10 | 2.53 | 12.17 | +4 |
+| `c0036_logical_swap_stress_6q_linear` | linear | $6 \to 6$ | 12 | 12 | 12 | 12 | 8.55 | 14.59 | **0 (TIE)** |
+| `c0037_random_layered_dense_6q_linear` | linear | $6 \to 6$ | 60 | **54** | **48** | 48 | 28.21 | 17.57 | **0 (TIE at B=4)** |
+| `c0066_ghz_entanglement_4q_linear` | linear | $4 \to 4$ | 3 | 3 | 3 | 3 | 1.19 | 6.02 | **0 (TIE)** |
+| `c0068_logical_swap_stress_4q_linear` | linear | $4 \to 4$ | 25 | **23** | 23 | 20 | 8.49 | 15.41 | +3 |
+| `c0069_random_layered_dense_4q_linear` | linear | $4 \to 4$ | 69 | **61** | **52** | 52 | 34.34 | 18.39 | **0 (TIE at B=4)** |
+| `c0074_ghz_entanglement_5q_ring` | ring | $5 \to 5$ | 7 | 7 | 7 | 7 | 3.16 | 11.33 | **0 (TIE)** |
+| `c0076_logical_swap_stress_5q_ring` | ring | $5 \to 5$ | 26 | **22** | 22 | 20 | 19.48 | 17.94 | +2 |
+| `c0077_random_layered_dense_5q_ring` | ring | $5 \to 5$ | 46 | **38** | 38 | 34 | 51.10 | 22.54 | +4 |
+| **Aggregate Total / Median** | — | — | **330** (depth 690) | **293** (-37, depth 774) | **278** (-52, depth 730) | **261** (depth 568) | **4.39 ms med** (177.43 sum) | **12.04 ms med** (208.27 sum) | **+17 CX (B=4)** / **+32 CX (B=1)** |
 
-### Why QCC Lost to Qiskit O2 and What Fixed Part of It
+### Heavy-Hex `27q` / `65q` / `127q` In-Process Scaling (WP8a, 3 Trials Each)
 
-In post-v0.2.0 investigations, we conducted a rigorous diagnosis to understand why QCC emitted +117 excess CX gates (+44.8%) compared to Qiskit O2 on the Phase 70 matched-basis suite:
+Deterministic layered random 2Q circuits compiled on uncalibrated `{rz, sx, cx}` Heavy-Hex coupling maps (`O2`, `elide_swaps=True`, `kak_resynthesis=True`, `B=1`) vs. `qiskit 2.6.2` `O2`:
 
-1. **Root-Cause Breakdown (WP0)**:
-   - **56.4% of the deficit (+66 CX)** came from decomposing 22 explicit logical `swap` gates into $3 \times \text{CX}$ each, instead of eliding them into the layout permutation.
-   - **40.2% of the deficit (+47 CX)** came from SABRE routing differences (Qiskit's 20 randomized internal trials vs QCC's single deterministic pass, plus initial placement differences).
-   - **0.8% of the deficit (+1 CX)** came from 2-qubit unitary / KAK block consolidation on consecutive opposite-direction CX pairs (`02_cx_both_directions`).
-   - **2.6% (+3 CX)** came from residual circuit topology and interaction effects.
+| Topology | Input CX | `v0.4.0` QCC KAK $B=1$ (CX / Depth) | QCC Latency (Rust ms / Python ms) | Qiskit O2 (CX / Depth) | Qiskit O2 ms | QCC vs Qiskit CX Delta | Target Legality |
+|---|---:|---|---:|---|---:|---:|:---:|
+| `heavy_hex_27` ($27$q) | 200 | **1,451** / 665 | 239.1 / 248.5 ms | 1,386 / 523 | 59.9 ms | +65 (+4.7%) | 100% Legal |
+| `heavy_hex_65` ($65$q) | 500 | **6,409** / 1,406 | 1,655.0 / 1,713.0 ms | 6,379 / 1,246 | 160.4 ms | +30 (+0.47%) | 100% Legal |
+| `heavy_hex_127` ($127$q) | 1,000 | **20,004** / 3,425 | 12,355.3 / 12,477.8 ms | 19,634 / 2,480 | 560.3 ms | +370 (+1.88%) | 100% Legal |
 
-2. **What Fixed Part of It**:
-   - **Logical SWAP Elision (ADR-0006, WP1)**: Promoted to default `true` in v0.3.0. Replaces explicit logical SWAP synthesis with zero-cost virtual wire tracking, composing permutations into `final_layout` ($L_{\text{final}} = L_{\text{router}}(\pi_{\text{elided}})$). This eliminated **48 CX** across the suite at $B=1$ with zero regressions and 100% independent oracle pass.
-   - **Diversified Multi-Candidate SABRE (WP2)**: Candidates $i \ge 1$ explore identity and SplitMix64-seeded random initial layouts with varied lookahead sizes, weights, and decay schedules. On dense cases (`c0069`, `c0037`), $B=16$ saves an additional 4 to 12 CX. Per pre-registered adoption rules, because aggregate router SWAP reduction was 5.26% (< 10% threshold), $B=1$ remains the default, keeping multi-candidate routing opt-in (`--routing-candidates <N>`).
+- **Honest Scaling Assessment**: QCC maintains near-parity CX quality (`+0.47%` to `+4.7%`) up to 127 qubits with 100% `TargetLegalityValidator` pass and truthful `verification_status="skipped_exceeds_qubit_limit"`, while Qiskit's compiled Rust routing internals remain `~4.1x` (`27q`), `~10.7x` (`65q`), and `~22.3x` (`127q`) faster in wall-clock time on large Heavy-Hex circuits.
 
-3. **Why QCC Still Loses on 11 Workloads (Honest Qualifications)**:
-   - **No Two-Qubit Block Consolidation / KAK Synthesis**: Qiskit O2 fuses adjacent multi-qubit blocks into arbitrary $\text{SU}(4)$ unitaries and re-synthesizes them with $\le 3$ CX gates. QCC intentionally defers general KAK decomposition to preserve strict analytical provenance, losing gates on workloads with consecutive non-cancelling 2q interactions (`02_cx_both_directions`, `c0077`).
-   - **Entanglement Tree Restructuring**: On GHZ-like workloads (`c0034`), QCC routes the logical star graph sequentially across the linear target (requiring 3 router SWAPs = 9 CX), whereas Qiskit restructures the GHZ entanglement into a nearest-neighbor cascade tree requiring 0 SWAPs.
-   - **Compute Budget Disparity**: Qiskit O2 executes 20 randomized SABRE layout and swap trials internally per transpile invocation, whereas QCC runs 1 fast deterministic pass by default.
-   - **Version Boundary**: The Cargo package version remains `0.1.0` while the Git release tag is `v0.3.0`.
+### Why QCC Closed Most of the Gap — and Where Losses Remain
+
+1. **Logical SWAP Elision ([`ADR-0006`](./docs/decisions/ADR-0006-logical-swap-elision.md), `v0.3.0`)**: Eliminated `-48 CX` by composing explicit logical SWAPs into layout permutations.
+2. **Stage 4.5 Post-Routing KAK $U(4)$ Resynthesis ([`ADR-0007`](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md), `v0.4.0` Default)**: Eliminated another `-37 CX` at $B=1$ (`-2,010 CX` across the 1,080-circuit corpus) by re-synthesizing post-routing multi-CX two-qubit blocks into optimal `0/1/2/3-CX` Cartan decompositions, raising Phase 70 ties from 7 to **10 workloads** (`12` at $B=4$).
+3. **Remaining Honest Trade-Offs**:
+   - **1Q Depth Trade-Off**: Aggregate depth rises from `690` (`v0.3.0`) to `774` (`v0.4.0` $B=1$) because general $SU(2)$ KAK local factors expand into 5-gate `rz·sx·rz·sx·rz` chains.
+   - **Entanglement Tree Restructuring (`c0034`)**: QCC still emits +4 CX on `c0034` where Qiskit restructures the logical GHZ star graph into a linear cascade.
+   - **SABRE Search Gap**: On dense workloads without $B=4$ (`c0068`, `c0076`, `c0077`, `05_nontrivial_routing`), Qiskit's 20 internal randomized trials still find fewer router SWAPs (`equal_internal_compute_budget = false`).
+
+---
+
+## Python & Qiskit 2.6 Integration (`crates/qcc-python`)
+
+`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.4.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
+
+```python
+from qiskit import QuantumCircuit, transpile
+from qiskit.transpiler import CouplingMap
+from qcc_py import compile_with_qcc
+
+qc = QuantumCircuit(4)
+qc.h(0)
+qc.cx(0, 3)
+
+# Direct in-memory compilation with QCC (Stage 4.5 KAK enabled by default)
+cm = CouplingMap.from_line(4, bidirectional=True)
+phys_qc = compile_with_qcc(qc, coupling_map=cm, routing_candidates=4)
+
+# Or use QCC inside Qiskit's PassManager via the registered routing stage plugin
+qiskit_qc = transpile(qc, coupling_map=cm, basis_gates=["rz", "sx", "cx"], routing_method="qcc")
+```
 
 ---
 
@@ -162,7 +194,7 @@ cargo build
 
 # 3. Verify the CLI binary
 cargo run -- --version
-# Output: qcc 0.1.0
+# Output: qcc 0.4.0
 
 # 4. Run the automated test suite (including golden & proptest property tests)
 PATH="$PWD/.venv/bin:$PATH" cargo test
@@ -171,10 +203,11 @@ PATH="$PWD/.venv/bin:$PATH" cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 
-# 6. Compile an OpenQASM 3 file with pass diagnostics
+# 6. Compile an OpenQASM 3 file with pass diagnostics or large topologies
 cargo run -- compile examples/routing.qasm --target linear --pass-summary
-cargo run -- compile examples/routing.qasm --target linear --pass-report target/diagnostics.json
-cargo run -- compile examples/routing.qasm --target linear --inspect-pass inverse_cancellation
+cargo run -- compile examples/routing.qasm --target grid:3x3 --stats
+cargo run -- compile examples/routing.qasm --target heavy_hex_27 --stats
+cargo run -- compile examples/routing.qasm --target linear --no-kak-resynthesis --stats
 
 # 7. Compile with multi-candidate routing search
 cargo run -- compile examples/routing.qasm --target ring --routing-candidates 4 --routing-objective min-swaps
@@ -192,7 +225,9 @@ The `qcc compile` subcommand provides comprehensive per-pass diagnostic and intr
 | Option | Argument | Description | Default |
 |---|---|---|---|
 | `-O, --opt-level` | `<0\|1\|2\|3>` | Optimization aggressiveness level (0 = none, 1 = basic, 2 = standard, 3 = aggressive) | `2` |
-| `--target` | `<TARGET>` | Target hardware topology (`linear`, `ring`, `linear-generic`, `ring-generic`) | `None` (frontend only) |
+| `--target` | `<TARGET>` | Target topology (`linear`, `ring`, `grid:<R>x<C>`, `heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`) | `None` (frontend only) |
+| `--elide-swaps` / `--no-elide-swaps` | *(none)* | Enable or disable logical SWAP elision into layout permutations ([`ADR-0006`](./docs/decisions/ADR-0006-logical-swap-elision.md)) | `true` |
+| `--kak-resynthesis` / `--no-kak-resynthesis` | *(none)* | Enable or disable post-routing KAK two-qubit block resynthesis ([`ADR-0007`](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md)) | `true` (off at `-O0`) |
 | `--pass-report` | `<FILE>` | Export `qcc.pass_diagnostic` JSON report array to `<FILE>` | `None` |
 | `--inspect-pass` | `<ID>` | Print comprehensive human-readable diagnostic report for pass `<ID>` to `stderr` | `None` |
 | `--pass-summary` | *(none)* | Print concise ASCII table of pass order, status, duration, deltas, and verification to `stderr` | `false` |
@@ -261,18 +296,22 @@ Active engineering direction follows **Roadmap v3.1** (`QCC_Quantum_Circuit_Comp
 - [**ADR-0003: Independent Oracle & Manifest Contract**](./docs/decisions/ADR-0003-independent-oracle-and-manifest-contract.md): Oracle isolation, domain boundary, and `qcc.compile_manifest` (`1.0.0`).
 - [**ADR-0004: QASM3 Importer Register Collision Adapter**](./docs/decisions/ADR-0004-qasm3-importer-register-collision-fallback.md): Semantics-preserving AST register alpha-renaming for `qiskit-qasm3-import`.
 - [**ADR-0005: Evidence-Selected Optimizer Priority**](./docs/decisions/ADR-0005-evidence-selected-optimizer-priority.md): Commutative two-qubit cancellation prioritization and proof obligations.
+- [**ADR-0006: Logical SWAP Elision**](./docs/decisions/ADR-0006-logical-swap-elision.md): Zero-cost virtual permutation composition (`--elide-swaps`, default `true`).
+- [**ADR-0007: Pure-Rust KAK Two-Qubit Resynthesis**](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md): Stage 4.5 $U(4)$ Cartan resynthesis (`--kak-resynthesis`, default `true` in `v0.4.0`).
+- [**ADR-0008: Isolated PyO3 FFI & Qiskit 2.6 Plugin**](./docs/decisions/ADR-0008-pyo3-qiskit-plugin.md): Zero-subprocess `crates/qcc-python/` bindings and `PassManagerStagePlugin`.
 
 ---
 
 ## Verification Scope & Limitations (Anti-Overclaim Boundaries)
 
-1. **Finite Verification vs. Formal Proof**: The built-in unitary simulator and independent Qiskit verification oracle validate finite test suites and sampled states up to numerical tolerances ($< 10^{-14}$). These tests provide high confidence in compiler behavior across evaluated workloads, but do not constitute formal machine-checked correctness proofs for infinite circuit classes.
-2. **Empirical Benchmarks vs. Global Optimality**: Routing and optimization algorithms are heuristic. While multi-candidate search and commutative cancellation demonstrate empirical improvements on tested corpora, QCC makes no claim of global optimality across arbitrary quantum circuits.
-3. **Hardware Modeling & Unknown Quantities**: Calibration data, gate fidelities, and execution durations not specified in target models are treated as unknown (`None`), never assumed to be zero.
-4. **Explicitly Deferred Features**:
+1. **Finite Verification vs. Formal Proof**: The built-in unitary simulator and independent Qiskit verification oracle validate finite test suites and sampled states up to numerical tolerances ($< 10^{-12}$ / $< 10^{-14}$). These tests provide high confidence in compiler behavior across evaluated workloads, but do not constitute formal machine-checked correctness proofs for infinite circuit classes.
+2. **Statevector Width Ceiling (`> 16` Qubits)**: For targets above `16` physical qubits (`heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`), `TargetLegalityValidator` remains strictly enforced on every gate and coupling edge, while full-$2^m$ statevector equivalence verification is explicitly skipped and reported as `skipped_exceeds_qubit_limit` (never claimed as verified).
+3. **Empirical Benchmarks vs. Global Optimality**: Routing and optimization algorithms are heuristic. While SWAP elision, multi-candidate search, and KAK resynthesis demonstrate empirical CX reductions on tested corpora, QCC makes no claim of global optimality across arbitrary quantum circuits.
+4. **Hardware Modeling & Unknown Quantities**: Calibration data, gate fidelities, and execution durations not specified in standard topology presets are modeled explicitly as unknown (`None`), never assumed to be zero.
+5. **Explicitly Deferred Features**:
    - Noise simulation and density-matrix state representations.
    - Dynamic control-flow execution (mid-circuit measurement collapse and quantum trajectories).
-   - KAK decomposition and matrix product state (MPS) simulation.
+   - Matrix product state (MPS) simulation.
    - Remote quantum cloud provider adapters and execution services.
 
 ---

@@ -411,10 +411,14 @@ fn test_compile_07_qft4_showcase_linear_reduces_cx() {
     let circuit = parse_qasm_helper("showcase.qasm", &qasm);
     let target = make_test_target("test_linear", 4, false);
 
-    // Opt-out baseline: 27 CX
-    let baseline_res = CompilerPipeline::new(CompilerConfig::default().with_elide_swaps(false))
-        .compile(&circuit, &target)
-        .unwrap();
+    // Opt-out baseline (isolate SWAP elision from KAK): 27 CX
+    let baseline_res = CompilerPipeline::new(
+        CompilerConfig::default()
+            .with_elide_swaps(false)
+            .with_kak_resynthesis(false),
+    )
+    .compile(&circuit, &target)
+    .unwrap();
     let baseline_cx = baseline_res
         .physical_circuit
         .graph
@@ -425,8 +429,8 @@ fn test_compile_07_qft4_showcase_linear_reduces_cx() {
         .count();
     assert_eq!(baseline_cx, 27);
 
-    // Default (elide-swaps): 21 CX (-6 CX)
-    let elide_cfg = CompilerConfig::default();
+    // Elide-swaps without KAK: 21 CX (-6 CX)
+    let elide_cfg = CompilerConfig::default().with_kak_resynthesis(false);
     let elide_res = CompilerPipeline::new(elide_cfg)
         .compile(&circuit, &target)
         .unwrap();
@@ -451,10 +455,14 @@ fn test_compile_08_qft4_showcase_ring_reduces_cx() {
     let circuit = parse_qasm_helper("showcase.qasm", &qasm);
     let target = make_test_target("test_ring", 4, true);
 
-    // Opt-out baseline: 24 CX
-    let baseline_res = CompilerPipeline::new(CompilerConfig::default().with_elide_swaps(false))
-        .compile(&circuit, &target)
-        .unwrap();
+    // Opt-out baseline (isolate SWAP elision from KAK): 24 CX
+    let baseline_res = CompilerPipeline::new(
+        CompilerConfig::default()
+            .with_elide_swaps(false)
+            .with_kak_resynthesis(false),
+    )
+    .compile(&circuit, &target)
+    .unwrap();
     let baseline_cx = baseline_res
         .physical_circuit
         .graph
@@ -465,8 +473,8 @@ fn test_compile_08_qft4_showcase_ring_reduces_cx() {
         .count();
     assert_eq!(baseline_cx, 24);
 
-    // Default (elide-swaps): 18 CX (-6 CX)
-    let elide_cfg = CompilerConfig::default();
+    // Elide-swaps without KAK: 18 CX (-6 CX)
+    let elide_cfg = CompilerConfig::default().with_kak_resynthesis(false);
     let elide_res = CompilerPipeline::new(elide_cfg)
         .compile(&circuit, &target)
         .unwrap();

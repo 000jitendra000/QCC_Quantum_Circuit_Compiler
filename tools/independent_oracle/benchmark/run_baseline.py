@@ -308,7 +308,7 @@ def run_benchmark_baseline(
     qcc_routing_candidates: int | None = None,
     qcc_routing_objective: str | None = None,
     qcc_elide_swaps: bool = False,
-    qcc_kak_resynthesis: bool = False,
+    qcc_kak_resynthesis: bool = True,
     qcc_extra_args: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run paired QCC-vs-Qiskit benchmark trials with semantic verification."""
@@ -409,8 +409,10 @@ def run_benchmark_baseline(
             extra_cmd_args = list(qcc_extra_args or [])
             if qcc_elide_swaps and "--elide-swaps" not in extra_cmd_args:
                 extra_cmd_args.append("--elide-swaps")
-            if qcc_kak_resynthesis and "--kak-resynthesis" not in extra_cmd_args:
+            if qcc_kak_resynthesis and "--kak-resynthesis" not in extra_cmd_args and "--no-kak-resynthesis" not in extra_cmd_args:
                 extra_cmd_args.append("--kak-resynthesis")
+            elif not qcc_kak_resynthesis and "--no-kak-resynthesis" not in extra_cmd_args and "--kak-resynthesis" not in extra_cmd_args:
+                extra_cmd_args.append("--no-kak-resynthesis")
 
             # --- QCC Trials (repeated deterministic executions for wall-clock repeatability) ---
             for t_idx in range(trials_per_compiler):
@@ -708,7 +710,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qcc-routing-candidates", type=int, default=None)
     parser.add_argument("--qcc-routing-objective", type=str, default=None)
     parser.add_argument("--qcc-elide-swaps", action="store_true", default=False)
-    parser.add_argument("--qcc-kak-resynthesis", action="store_true", default=False)
+    parser.add_argument(
+        "--qcc-kak-resynthesis",
+        dest="qcc_kak_resynthesis",
+        action="store_true",
+        default=True,
+    )
+    parser.add_argument(
+        "--no-qcc-kak-resynthesis",
+        dest="qcc_kak_resynthesis",
+        action="store_false",
+    )
     args = parser.parse_args(argv)
 
     check_pinned_environment()

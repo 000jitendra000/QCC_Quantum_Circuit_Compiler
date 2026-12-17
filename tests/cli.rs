@@ -1809,13 +1809,14 @@ fn test_cli_compile_enable_commutative_cancellation_target() {
     let src = "OPENQASM 3.0;\nqubit[2] q;\ncx q[0], q[1];\nrz(0.3) q[0];\ncx q[0], q[1];\n";
     fs::write(input_path, src).expect("write input");
 
-    // Control: target compilation without flag
+    // Control: target compilation without flag (isolate from Stage 4.5 KAK)
     let output_ctrl = Command::new(QCC_BIN)
         .args([
             "compile",
             input_path,
             "--target",
             "linear",
+            "--no-kak-resynthesis",
             "--emit-manifest",
             out_manifest_ctrl,
         ])
@@ -1826,13 +1827,14 @@ fn test_cli_compile_enable_commutative_cancellation_target() {
     let ctrl_man: serde_json::Value = serde_json::from_str(&ctrl_man_str).unwrap();
     let ctrl_gates = ctrl_man["metrics"]["total_gate_count"].as_u64().unwrap();
 
-    // Treatment: target compilation with flag
+    // Treatment: target compilation with flag (isolate from Stage 4.5 KAK)
     let output_treat = Command::new(QCC_BIN)
         .args([
             "compile",
             input_path,
             "--target",
             "linear",
+            "--no-kak-resynthesis",
             "--enable-commutative-cancellation",
             "--emit-manifest",
             out_manifest_treat,
@@ -1982,38 +1984,38 @@ fn test_cli_compile_kak_resynthesis_flag_and_pass_report() {
     let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nrz(pi / 3) q[0];\nrx(pi / 2) q[1];\ncx q[0], q[1];\nh q[0];\nrz(-pi / 4) q[1];\ncx q[1], q[0];\ns q[0];\n";
     fs::write(input_path, src).expect("write input");
 
-    // Control: default (KAK disabled) -> 2 CX
+    // Control: explicit opt-out (--no-kak-resynthesis) -> 2 CX
     let out_ctrl = Command::new(QCC_BIN)
         .args([
             "compile",
             input_path,
             "--target",
             "linear",
+            "--no-kak-resynthesis",
             "--emit-manifest",
             manifest_ctrl,
         ])
         .output()
-        .expect("compile default control");
+        .expect("compile opt-out control");
     assert_eq!(out_ctrl.status.code(), Some(0));
     let ctrl_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(manifest_ctrl).unwrap()).unwrap();
     assert_eq!(ctrl_json["metrics"]["cx_count"], 2);
 
-    // Treatment: --kak-resynthesis -> 1 CX + pass_report diagnostics
+    // Treatment: default (KAK enabled in v0.4.0+) -> 1 CX + pass_report diagnostics
     let out_treat = Command::new(QCC_BIN)
         .args([
             "compile",
             input_path,
             "--target",
             "linear",
-            "--kak-resynthesis",
             "--emit-manifest",
             manifest_treat,
             "--pass-report",
             report_path,
         ])
         .output()
-        .expect("compile with --kak-resynthesis");
+        .expect("compile with default KAK enabled");
     assert_eq!(out_treat.status.code(), Some(0));
     let treat_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(manifest_treat).unwrap()).unwrap();

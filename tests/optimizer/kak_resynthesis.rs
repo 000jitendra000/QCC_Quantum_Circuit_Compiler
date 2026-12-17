@@ -98,18 +98,18 @@ fn test_kak_resynthesis_02_cx_both_directions_drops_2_to_1_cx() {
     let circuit = parse_qasm("02_cx_both_directions", qasm);
     let target = make_standard_rz_sx_cx_target("linear_2", 2, false, false);
 
-    // Baseline (kak_resynthesis = false by default)
-    let baseline_cfg = CompilerConfig::default();
+    // Baseline with KAK explicitly disabled
+    let baseline_cfg = CompilerConfig::default().with_kak_resynthesis(false);
     assert!(!baseline_cfg.kak_resynthesis);
     let baseline_res = CompilerPipeline::new(baseline_cfg)
         .compile(&circuit, &target)
         .expect("baseline compile");
     assert_eq!(count_cx(&baseline_res.physical_circuit), 2);
 
-    // With Stage 4.5 KAK resynthesis enabled
-    let kak_cfg = CompilerConfig::default()
-        .with_kak_resynthesis(true)
-        .with_diagnostics(PassDiagnosticConfig::basic());
+    // Default (v0.4.0+ has kak_resynthesis = true)
+    let default_cfg = CompilerConfig::default();
+    assert!(default_cfg.kak_resynthesis);
+    let kak_cfg = default_cfg.with_diagnostics(PassDiagnosticConfig::basic());
     let kak_res = CompilerPipeline::new(kak_cfg)
         .compile(&circuit, &target)
         .expect("KAK compile");
@@ -145,13 +145,13 @@ fn test_kak_resynthesis_qft4_showcase_linear_and_ring() {
     {
         let target = make_standard_rz_sx_cx_target(name, 4, is_ring, false);
 
-        let base_res = CompilerPipeline::new(CompilerConfig::default())
+        let base_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(false))
             .compile(&circuit, &target)
             .expect("baseline compile");
         let base_cx = count_cx(&base_res.physical_circuit);
         assert_eq!(base_cx, expected_base_cx);
 
-        let kak_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        let kak_res = CompilerPipeline::new(CompilerConfig::default())
             .compile(&circuit, &target)
             .expect("KAK compile");
         let kak_cx = count_cx(&kak_res.physical_circuit);
@@ -244,28 +244,31 @@ fn test_kak_resynthesis_adr0001_clean_ancillas_and_default_off_invariance() {
     let circuit = parse_qasm("ancilla_kak", qasm);
     let target = make_standard_rz_sx_cx_target("linear_4", 4, false, false);
 
-    // Verify default (kak_resynthesis = false) emits identical QASM with diagnostic Skipped
-    let default_cfg = CompilerConfig::default().with_diagnostics(PassDiagnosticConfig::basic());
-    let default_res1 = CompilerPipeline::new(default_cfg.clone())
+    // Verify explicit opt-out (kak_resynthesis = false) gives diagnostic Skipped
+    let optout_cfg = CompilerConfig::default()
+        .with_kak_resynthesis(false)
+        .with_diagnostics(PassDiagnosticConfig::basic());
+    let optout_res = CompilerPipeline::new(optout_cfg)
         .compile(&circuit, &target)
         .unwrap();
-    let default_res2 = CompilerPipeline::new(default_cfg.with_kak_resynthesis(false))
-        .compile(&circuit, &target)
-        .unwrap();
-    let qasm1 = emit_openqasm(&default_res1.physical_circuit).unwrap();
-    let qasm2 = emit_openqasm(&default_res2.physical_circuit).unwrap();
-    assert_eq!(qasm1, qasm2);
-    let skipped_diag = default_res1
+    assert_eq!(count_cx(&optout_res.physical_circuit), 2);
+    let skipped_diag = optout_res
         .pass_diagnostics
         .iter()
         .find(|d| d.pass_id == "kak_resynthesis")
         .unwrap();
     assert_eq!(skipped_diag.status, PassStatus::Skipped);
 
-    // With KAK enabled: reduces 2 CX -> 1 CX and satisfies ADR-0001 clean ancilla check
+    // Default (kak_resynthesis = true) matches explicit with_kak_resynthesis(true) and satisfies ADR-0001
+    let default_res = CompilerPipeline::new(CompilerConfig::default())
+        .compile(&circuit, &target)
+        .unwrap();
     let kak_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
         .compile(&circuit, &target)
         .unwrap();
+    let qasm_default = emit_openqasm(&default_res.physical_circuit).unwrap();
+    let qasm_explicit = emit_openqasm(&kak_res.physical_circuit).unwrap();
+    assert_eq!(qasm_default, qasm_explicit);
     assert_eq!(count_cx(&kak_res.physical_circuit), 1);
     assert_eq!(
         kak_res.layout.final_layout().unused_physical_qubits().len(),

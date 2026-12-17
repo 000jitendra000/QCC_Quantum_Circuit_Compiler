@@ -5,7 +5,7 @@ Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
 Active Roadmap: Roadmap v3.1 (Phases 60–85, Milestones M7–M12 Complete; previous 105-phase roadmap superseded)
-Active Next Task: Roadmap v3.1 Complete — Milestone M12 Accepted (All Authorized Phases 60–85 Complete; M11 Skipped)
+Active Next Task: v0.4.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post-v0.2.0 Optimization & Scaling WP0–WP8 Complete)
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Roadmap v3.1 Complete — Milestone M12 Accepted (All Authoriz
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Roadmap v3.1 Closeout Complete**
-- **Latest Accepted Checkpoint**: **Phase 85 Accepted** (`Phases 60–81` and `Phase 85` complete; Milestone M11 skipped).
+- **Active Next Action**: **v0.4.0 Release Baseline Verified & Tagged**
+- **Latest Accepted Checkpoint**: **WP8b (`v0.4.0`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP8` complete; Milestone M11 skipped).
 
 ---
 
@@ -1150,6 +1150,67 @@ Active Next Task: Roadmap v3.1 Complete — Milestone M12 Accepted (All Authoriz
 - **Completion Date**: 2026-11-14
 - **Status**: Completed & Accepted (Release `v0.3.0`)
 - **Scope**: Promoted `elide_swaps` to default `true` across `CompilerConfig`, `OptimizerConfig`, and CLI; added `--no-elide-swaps` for explicit opt-out; refreshed `README.md` and documentation; validated all Rust and Oracle CI gates; tagged `v0.3.0` locally.
+
+---
+
+## Post-v0.3.0 KAK Resynthesis, Large Topologies & PyO3 Integration (WP5–WP8 / `v0.4.0`)
+
+### WP5a — Read-Only Post-v0.3.0 Re-Entry & KAK 2Q Block Audit
+- **Completion Date**: 2026-12-17
+- **Status**: Completed (Read-Only Audit)
+- **Key Findings**:
+  - Post-routing Stage 4.5 (after router SWAP expansion and direction correction) yielded `81` contiguous `>= 2-CX` two-qubit blocks across 13/18 Phase 70 workloads (`240 -> 203 CX`, `-37 CX` / `-11.2%` theoretical yield vs. only `6 CX` pre-routing).
+  - Verified little-endian `|q1, q0>` matrix convention in `src/quantum/gate_matrix.rs` (`kron_2x2(q1_mat, q0_mat)`).
+
+### WP6a — Pure-Rust U(4) KAK Decomposition Core (`ADR-0007`)
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Committed (`2798750`)
+- **Key Deliverables**:
+  - Authored `docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md`.
+  - Extended `Matrix4x4` (`det`, `scale`, `sub`, `transpose`, `is_finite`) with zero new Cargo dependencies.
+  - Implemented `src/synthesis/kak.rs` (`KakSynthesizer`) with $U(4) \to SU(4)$ normalization, Magic-basis $4 \times 4$ Jacobi joint diagonalization (handling degenerate eigenspaces cleanly), Weyl chamber canonicalization, `0/1/2/3-CX` directed synthesis (`C0T1`/`C1T0`), and fail-closed `4x4` verification (`<= 1e-11`).
+  - Verified all boundary gate classes (`I`, `CX`, `CZ`, `iSWAP`, `SWAP`, `sqrt(SWAP)`, `02_cx_both_directions`) and `>= 500` `proptest` $U(4)$ circuits (worst max-element error `1.000376e-14`) across `1,624` Rust tests.
+
+### WP6b — Stage 4.5 Post-Routing KAK 2Q Block Consolidation (`--kak-resynthesis`)
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Committed (`43212bc`)
+- **Key Deliverables**:
+  - Implemented `KakResynthesisPass` (`src/optimizer/passes/kak_resynthesis.rs`) collecting maximal convex 2Q blocks (fail-closed on hazards, non-unitaries, and third-qubit dependencies) and wired Stage 4.5 in `src/compiler/pipeline.rs` (`--kak-resynthesis`, initially opt-in `false`).
+  - Verified full 1,080-circuit Qiskit oracle sweep with `--kak-resynthesis`: `1,080 / 1,080 PASS`, `-2,010 CX` total saved (`0` regressions), 100% ADR-0001 clean ancillas.
+
+### WP7a — Grid & Heavy-Hex `27q`/`65q`/`127q` Presets + >16q Verification Handling
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Committed (`7c3dc81`)
+- **Key Deliverables**:
+  - Added deterministic graph-verified topology builders (`grid_coupling`, `heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`) in `src/target/topologies.rs` and CLI presets (`grid:<R>x<C>`, `heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`) with unknown calibration/timing kept `None`.
+  - Fixed `> 16` qubit verification handling (`skipped_exceeds_qubit_limit` rather than `Passed`, panic, or OOM) while keeping `TargetLegalityValidator` mandatory, plus batched KAK and SABRE speedups.
+
+### WP7b — Isolated PyO3 FFI Crate & Qiskit 2.6 `PassManagerStagePlugin` (`ADR-0008`)
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Committed (`3b8f4f6`)
+- **Key Deliverables**:
+  - Authored `docs/decisions/ADR-0008-pyo3-qiskit-plugin.md`.
+  - Created standalone `crates/qcc-python/` (`[workspace]` isolated `cdylib` crate + `qcc_py` Python package) exposing `compile_circuit`, `compile_qasm`, `CompiledCircuitResult`, `QccTranspilePass`, `compile_with_qcc`, and `QccRoutingStagePlugin` (`routing_method="qcc"`), leaving root `qcc` 100% pure Rust.
+  - Verified all 18 Phase 70 workloads (`max_err < 1e-12`), `routing_method="qcc"`, fail-closed guards, and 27q/65q in-process compilation.
+
+### WP8a — Apples-to-Apples In-Process Benchmarks & Full Oracle Campaign
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Verified
+- **Key Findings**:
+  - **Phase 70 Matched-Basis (`18` workloads × `5` trials, in-process `{rz, sx, cx}`)**:
+    - `v0.3.0` (`B=1`, `kak=False`): `330 CX`, depth `690`, `4.20 ms` med rust (`4.74 ms` full Python), W/T/L `0/7/11`, `100%` oracle pass.
+    - `v0.4.0` (`B=1`, `kak=True`): `293 CX` (`-37 CX`, `-11.2%`, `0` regressions), depth `774`, `4.39 ms` med rust (`4.98 ms` full Python, `1.05x` baseline; `2.74x` / `2.42x` faster than Qiskit O2 `12.04 ms`), W/T/L `0/10/8`, `100%` oracle pass.
+    - Opt-in `KAK B=4`: `278 CX` (`-52 CX`), depth `730`, `11.28 ms` med rust (`11.91 ms` Python), W/T/L `0/12/6`, `100%` oracle pass.
+  - **Heavy-Hex `27q` / `65q` / `127q` In-Process Scaling (`3` trials each)**:
+    - `heavy_hex_27` (`200` in CX): QCC KAK `1,451 CX` / `248.5 ms` Python (`239.1 ms` rust) vs. Qiskit O2 `1,386 CX` / `59.9 ms` (`+4.7%` CX).
+    - `heavy_hex_65` (`500` in CX): QCC KAK `6,409 CX` / `1,713.0 ms` Python (`1,655.0 ms` rust) vs. Qiskit O2 `6,379 CX` / `160.4 ms` (`+0.47%` CX).
+    - `heavy_hex_127` (`1,000` in CX): QCC KAK `20,004 CX` / `12,477.8 ms` Python (`12,355.3 ms` rust) vs. Qiskit O2 `19,634 CX` / `560.3 ms` (`+1.88%` CX).
+  - Pre-registered ADR-0007 promotion rule satisfied on all 4 criteria.
+
+### WP8b — Default Promotion (`kak_resynthesis = true`), Version Alignment (`0.4.0`) & Tag `v0.4.0`
+- **Completion Date**: 2026-12-17
+- **Status**: Completed & Accepted (Release `v0.4.0`)
+- **Scope**: Promoted `kak_resynthesis` to default `true` (`false` at `-O0` / `O0` unless requested; `--no-kak-resynthesis` opt-out); aligned root `qcc` and `crates/qcc-python` versions to `0.4.0`; updated `ADR-0007`, `README.md`, and `progress.md`; passed all 6 verification gates; committed and tagged `v0.4.0` locally.
 
 
 

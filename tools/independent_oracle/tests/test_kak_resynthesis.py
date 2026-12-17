@@ -69,7 +69,11 @@ class TestKakResynthesisOracle(unittest.TestCase):
                     lref = run_logical_reference(case, compute_operator=True)
                     self.assertTrue(lref.ok, f"Logical reference failed: {lref.error_detail}")
 
-                    base_exec = run_qcc_compile(case, tmp_root / "base" / case.case_id)
+                    base_exec = run_qcc_compile(
+                        case,
+                        tmp_root / "base" / case.case_id,
+                        extra_args=["--no-kak-resynthesis"],
+                    )
                     self.assertTrue(base_exec.ok, f"Baseline compile failed: {base_exec.stderr}")
                     base_phys = load_and_simulate_physical(base_exec.manifest_path)
                     self.assertTrue(base_phys.ok, f"Baseline import failed: {base_phys.error_detail}")
@@ -78,7 +82,6 @@ class TestKakResynthesisOracle(unittest.TestCase):
                     kak_exec = run_qcc_compile(
                         case,
                         tmp_root / "kak" / case.case_id,
-                        extra_args=["--kak-resynthesis"],
                     )
                     self.assertTrue(kak_exec.ok, f"KAK compile failed: {kak_exec.stderr}")
                     kak_phys = load_and_simulate_physical(

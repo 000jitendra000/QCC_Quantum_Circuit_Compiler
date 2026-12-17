@@ -287,7 +287,7 @@ class QccTranspilePass(TransformationPass):
         *,
         opt_level: int = 2,
         elide_swaps: bool = True,
-        kak_resynthesis: bool = False,
+        kak_resynthesis: bool = True,
         routing_candidates: int = 1,
         routing_objective: str = "min-swaps",
         verification_enabled: bool = True,
@@ -388,7 +388,7 @@ def compile_with_qcc(
     target: Target | None = None,
     opt_level: int = 2,
     elide_swaps: bool = True,
-    kak_resynthesis: bool = False,
+    kak_resynthesis: bool = True,
     routing_candidates: int = 1,
     routing_objective: str = "min-swaps",
     verification_enabled: bool = True,
@@ -417,7 +417,7 @@ class QccRoutingStagePlugin(PassManagerStagePlugin):
         optimization_level: int | None = None,
     ) -> PassManager:
         opt = 2 if optimization_level is None else int(optimization_level)
-        kak = opt >= 3
+        kak = opt >= 1
         return PassManager(
             [
                 QccTranspilePass(

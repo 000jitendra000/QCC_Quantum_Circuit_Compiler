@@ -92,12 +92,13 @@ fn test_cli_acceptance_ex3_ex4_optimizer_default_vs_enabled() {
     let _ = fs::remove_file(control_manifest_path);
     let _ = fs::remove_file(treatment_manifest_path);
 
-    // EX-4: Control - pass disabled by default
+    // EX-4: Control - commutative cancellation disabled (isolate from Stage 4.5 KAK)
     let control_output = Command::new(QCC_BIN)
         .arg("compile")
         .arg("examples/commutative_cancellation.qasm")
         .arg("--target")
         .arg("linear")
+        .arg("--no-kak-resynthesis")
         .arg("--emit-manifest")
         .arg(control_manifest_path)
         .output()
@@ -119,12 +120,13 @@ fn test_cli_acceptance_ex3_ex4_optimizer_default_vs_enabled() {
         Some(4)
     );
 
-    // EX-3: Treatment - pass explicitly enabled
+    // EX-3: Treatment - pass explicitly enabled (isolate from Stage 4.5 KAK)
     let treatment_output = Command::new(QCC_BIN)
         .arg("compile")
         .arg("examples/commutative_cancellation.qasm")
         .arg("--target")
         .arg("linear")
+        .arg("--no-kak-resynthesis")
         .arg("--enable-commutative-cancellation")
         .arg("--emit-manifest")
         .arg(treatment_manifest_path)

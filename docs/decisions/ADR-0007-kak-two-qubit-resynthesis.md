@@ -1,7 +1,7 @@
 # ADR-0007: Pure-Rust KAK (Cartan) Two-Qubit Block Resynthesis (`--kak-resynthesis`)
 
 ## Status
-Accepted (WP6 — Post-v0.3.0)
+Accepted; Promoted to Default `true` in `v0.4.0` (WP8)
 
 ## Context
 Following the `v0.3.0` release (logical SWAP elision enabled by default, WP3), work package WP5a audited the remaining two-qubit entangling gate (`cx`) redundancy across the 18 Phase 70 matched-basis workloads (`linear` and `ring` topologies, native basis `{rz, sx, cx}`, `O2` default pipeline, `B=1`):
@@ -52,16 +52,16 @@ QCC adopts **Pure-Rust $U(4)$ KAK (Cartan) Decomposition and Optimal 0/1/2/3-CX 
 
 ### 3. Pipeline Integration Target & Pre-Registered Adoption Rule (WP6b / WP8)
 - **Pipeline Stage (WP6b)**: Stage 4.5 in `CompilerPipeline::compile` — post-routing, immediately after Stage 4 (`TwoQubitDirectionCorrector`, `BasisTranslationEngine` expanding router `SWAP`s into 3 `cx` gates, and `cleanup_consecutive_rotations`), and strictly **before** Stage 5 (`TargetLegalityValidator`).
-- **Initial Default**: Opt-in behind `--kak-resynthesis` and `CompilerConfig.kak_resynthesis: bool` (`default: false`).
-- **Pre-Registered Promotion Rule (WP8)**: Promote `kak_resynthesis` to default `true` in WP8 **only if** full Phase 70 matched-basis validation demonstrates:
-  1. Net `cx` reduction across the 18 Phase 70 workloads,
-  2. **Zero** `cx` regressions on any individual workload,
-  3. **100%** independent Qiskit oracle pass rate (including strict ADR-0001 clean-ancilla checks and common global phase), and
-  4. Median compile wall-clock time $\le 1.5\times$ the `v0.3.0` baseline.
+- **Initial Default & Promotion (WP6b -> WP8)**: Introduced opt-in behind `--kak-resynthesis` and `CompilerConfig.kak_resynthesis: bool` (`default: false`), then promoted to default `true` in `v0.4.0` (`--no-kak-resynthesis` opt-out; `OptimizationLevel::O0` keeps KAK off unless explicitly requested) after passing all four criteria of the pre-registered adoption rule:
+  1. Net `cx` reduction across the 18 Phase 70 workloads (`330 CX -> 293 CX`, `-37 CX`, `-11.2%` at $B=1$; `278 CX`, `-52 CX`, `-15.8%` at $B=4$; plus `-2,010 CX` across the 1,080-circuit WP6b corpus sweep),
+  2. **Zero** `cx` regressions on any individual workload (`9` improved / `9` tied on Phase 70; `0` regressions across 1,080 corpus circuits),
+  3. **100%** independent Qiskit oracle pass rate (18/18 Phase 70 workloads × 5 trials in WP8a and 1,080/1,080 corpus circuits in WP6b, with strict ADR-0001 clean-ancilla compliance and single common global phase `< 1e-12`), and
+  4. Median compile wall-clock time `1.05x` the `v0.3.0` baseline (`4.39 ms / 4.20 ms` pure Rust; `4.98 ms / 4.74 ms` full Python), well under the $\le 1.5\times$ threshold.
 
 ---
 
 ## Consequences
-- **Positive**: Captures routing-induced two-qubit gate cancellations (`-37 CX` theoretical across 18 workloads) without adding any external linear algebra crates or touching `qcc-core`'s minimal dependency footprint.
-- **Neutral**: Isolated synthesis math (WP6a) can be verified with exhaustive boundary tests and `proptest` $U(4)$ fuzzing before wiring into the compiler pipeline (WP6b).
+- **Positive**: Captures routing-induced two-qubit gate cancellations (`-37 CX` on Phase 70 at $B=1$, `-2,010 CX` on the 1,080-circuit corpus) without adding any external linear algebra crates or touching `qcc-core`'s minimal dependency footprint.
+- **Depth Trade-Off**: Aggregate circuit depth across the 18 Phase 70 workloads increases from `690` (`v0.3.0`) to `774` (`v0.4.0` $B=1$) because general $SU(2)$ pre/post local factors around KAK blocks lower conservatively to `{rz, sx}` (`Rz·Sx·Rz·Sx·Rz`), prioritizing two-qubit `cx` minimization over 1Q depth.
+- **Neutral**: Isolated synthesis math (WP6a) is verified by exhaustive boundary tests and `proptest` $U(4)$ fuzzing (`500+` cases, worst error `1.000376e-14`), while post-routing pipeline consolidation (Stage 4.5) respects convexity, hazards, directed couplings, and ADR-0001 ancillas.
 - **Risk Mitigation**: Any numerical edge case in degenerate eigenspaces or near-boundary Weyl coordinates is caught fail-closed by the built-in $4 \times 4$ reconstruction check (`<= 1e-11`).

@@ -228,16 +228,15 @@ def test_phase70_all_18_workloads_statevector_equivalence():
         logical_qc = ref.circuit
         cm = _build_qiskit_coupling_map(case.target, max(case.logical_qubits, 2))
 
-        # Mode 1: Default B=1, no KAK
-        tqc_default = compile_with_qcc(logical_qc, coupling_map=cm, kak_resynthesis=False)
-        err1 = _assert_unitary_statevector_equiv(logical_qc, tqc_default, tol=1e-12)
+        # Mode 1: Explicit KAK opt-out B=1
+        tqc_no_kak = compile_with_qcc(logical_qc, coupling_map=cm, kak_resynthesis=False)
+        err1 = _assert_unitary_statevector_equiv(logical_qc, tqc_no_kak, tol=1e-12)
         worst_err_default = max(worst_err_default, err1)
 
-        # Mode 2: KAK + B=4
+        # Mode 2: Default KAK (v0.4.0+) + B=4
         tqc_kak_b4 = compile_with_qcc(
             logical_qc,
             coupling_map=cm,
-            kak_resynthesis=True,
             routing_candidates=4,
             routing_objective="min-swaps",
         )
@@ -393,7 +392,7 @@ def test_large_scale_heavy_hex_27_and_65_in_process():
         cm = CouplingMap(edges)
         cm.make_symmetric()
 
-        qcc_pass = QccTranspilePass(coupling_map=cm, kak_resynthesis=True)
+        qcc_pass = QccTranspilePass(coupling_map=cm)
         tqc = PassManager([qcc_pass]).run(qc)
         res = qcc_pass.last_result
         assert res is not None
