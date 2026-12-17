@@ -216,10 +216,15 @@ pub struct CompilationReport {
 }
 
 impl CompilationReport {
-    /// Returns `true` if compilation succeeded, target legality passed, and any requested
-    /// verification confirmed semantic equivalence.
+    /// Returns `true` if compilation succeeded, target legality passed, and semantic
+    /// verification did not detect a mismatch (may be skipped when non-unitary, disabled,
+    /// or above the statevector qubit limit).
     pub fn is_successful(&self) -> bool {
-        self.legality.is_legal && self.verification.is_equivalent
+        self.legality.is_legal
+            && !matches!(
+                self.verification.status,
+                VerificationStatus::VerifiedNotEquivalent { .. }
+            )
     }
 
     /// Serializes this report to JSON.

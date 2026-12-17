@@ -727,7 +727,7 @@ impl CompilerPipeline {
         let verification_report = if !self.config.verification.enabled {
             VerificationStageReport {
                 status: VerificationStatus::Disabled,
-                is_equivalent: true,
+                is_equivalent: false,
                 phase_difference: None,
                 max_amplitude_diff: None,
             }
@@ -735,7 +735,7 @@ impl CompilerPipeline {
             // Milestone M7 scope: dynamic/measurement verification
             VerificationStageReport {
                 status: VerificationStatus::SkippedNonUnitary,
-                is_equivalent: true,
+                is_equivalent: false,
                 phase_difference: None,
                 max_amplitude_diff: None,
             }
@@ -745,7 +745,7 @@ impl CompilerPipeline {
                     qubit_count: num_physical,
                     max_allowed: self.config.verification.max_qubits,
                 },
-                is_equivalent: true,
+                is_equivalent: false,
                 phase_difference: None,
                 max_amplitude_diff: None,
             }
@@ -827,7 +827,10 @@ impl CompilerPipeline {
             final_depth,
             makespan_ns: scheduling_report.as_ref().map(|s| s.makespan_ns),
             is_legal: legality_report.is_valid(),
-            is_verified: verification_report.is_equivalent,
+            is_verified: matches!(
+                verification_report.status,
+                VerificationStatus::VerifiedEquivalent
+            ),
         };
 
         let opt_stage_report = opt_report.as_ref().map(|r| OptimizationStageReport {

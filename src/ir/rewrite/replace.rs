@@ -153,3 +153,73 @@ pub(crate) fn stage_replace_sequence(
     candidate.rebuild_graph(nodes)?;
     Ok(new_ids)
 }
+
+/// Replaces multiple mutually disjoint convex sequences of operations in a single DAG rebuild.
+///
+/// Each entry `(targets, anchor_id, replacement_ops)` replaces `targets` with `replacement_ops`
+/// inserted at `anchor_id`'s position in deterministic topological order (preserving wire order
+/// when every `targets` block is convex and anchored at an internal shared-qubit operation).
+pub(crate) fn stage_replace_sequences_batch(
+    candidate: &mut Circuit,
+    batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)>,
+) -> Result<(Vec<OperationId>, Vec<OperationId>), RewriteError> {
+    if batches.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut all_removed = Vec::new();
+    let mut removed_set: HashSet<OperationId> = HashSet::new();
+    let mut anchor_replacements: std::collections::HashMap<OperationId, Vec<NodeData>> =
+        std::collections::HashMap::with_capacity(batches.len());
+    let mut all_added = Vec::new();
+
+    for (targets, anchor_id, replacement_ops) in batches {
+        if targets.is_empty() {
+            return Err(RewriteError::InvalidFusion {
+                reason: "targets list cannot be empty".to_string(),
+            });
+        }
+        let mut local_anchor_present = false;
+        for &id in &targets {
+            if !candidate.graph.contains_operation(id) {
+                return Err(RewriteError::OperationNotFound { id });
+            }
+            if !removed_set.insert(id) {
+                return Err(RewriteError::InvalidFusion {
+                    reason: format!("overlapping target operation {id} in batch replacement"),
+                });
+            }
+            if id == anchor_id {
+                local_anchor_present = true;
+            }
+            all_removed.push(id);
+        }
+        if !local_anchor_present {
+            return Err(RewriteError::InvalidFusion {
+                reason: format!("anchor operation {anchor_id} is not in block targets"),
+            });
+        }
+
+        let mut new_nodes = Vec::with_capacity(replacement_ops.len());
+        for op in replacement_ops {
+            candidate.check_operation_wire_bounds(&op)?;
+            let new_id = candidate.graph.allocate_operation_id();
+            all_added.push(new_id);
+            new_nodes.push(NodeData::with_provenance(new_id, 0, op, targets.clone()));
+        }
+        anchor_replacements.insert(anchor_id, new_nodes);
+    }
+
+    let nodes = candidate.graph.ordered_nodes()?;
+    let mut rebuilt = Vec::with_capacity(nodes.len() + all_added.len());
+    for node in nodes {
+        if let Some(repl) = anchor_replacements.remove(&node.id) {
+            rebuilt.extend(repl);
+        } else if !removed_set.contains(&node.id) {
+            rebuilt.push(node);
+        }
+    }
+
+    candidate.rebuild_graph(rebuilt)?;
+    Ok((all_removed, all_added))
+}

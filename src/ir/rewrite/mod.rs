@@ -182,6 +182,18 @@ impl<'a> CircuitTransaction<'a> {
         Ok(ids)
     }
 
+    /// Replaces multiple mutually disjoint convex sequences in a single DAG rebuild.
+    pub(crate) fn replace_sequences_batch(
+        &mut self,
+        batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)>,
+    ) -> Result<(), RewriteError> {
+        let (removed, added) =
+            replace::stage_replace_sequences_batch(&mut self.candidate, batches)?;
+        self.removed.extend(removed);
+        self.added.extend(added);
+        Ok(())
+    }
+
     /// Expands a single target operation into a sequence of replacement operations.
     pub fn expand_operation(
         &mut self,

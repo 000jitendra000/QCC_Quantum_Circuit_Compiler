@@ -30,6 +30,7 @@ use crate::routing::sabre::scoring::ScoreComponents;
 use crate::routing::sabre::SabreFrontierState;
 use crate::target::connectivity::CouplingGraph;
 use crate::target::model::Target;
+use crate::target::operation::PhysicalQubitId;
 
 /// Default lookahead weight multiplier ($W$) in SABRE literature.
 pub const DEFAULT_LOOKAHEAD_WEIGHT: f64 = 0.5;
@@ -207,64 +208,119 @@ impl SabreHeuristic {
     ///
     /// # Safety and Immutability
     /// Does NOT mutate `state`, its active layout, or the heuristic's decay table.
-    /// Evaluates distances strictly on a cloned hypothetical layout $\pi' = \text{swap}(\pi, u, v)$.
+    /// Computes scores identically to swapping `(u, v)` on a cloned layout without allocating.
     pub fn score_candidate(
         &self,
         candidate: CandidateSwap,
         state: &SabreFrontierState,
     ) -> Result<ScoreComponents, RoutingError> {
-        // 1. Create hypothetical layout by applying the candidate swap
-        let mut hypothetical_layout = state.layout().clone();
-        hypothetical_layout
-            .swap_physical(candidate.u, candidate.v)
-            .map_err(|e| RoutingError::Layout(e.to_string()))?;
+        let front_pairs = Self::resolve_op_physical_pairs(
+            state
+                .front_layer()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+        let lookahead_pairs = Self::resolve_op_physical_pairs(
+            state
+                .lookahead()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+        self.score_candidate_with_pairs(candidate, &front_pairs, &lookahead_pairs, state)
+    }
+
+    #[inline]
+    fn resolve_op_physical_pairs<I>(
+        logical_pairs: I,
+        state: &SabreFrontierState,
+    ) -> Result<Vec<(PhysicalQubitId, PhysicalQubitId)>, RoutingError>
+    where
+        I: IntoIterator<Item = (crate::ir::wire::QubitId, crate::ir::wire::QubitId)>,
+    {
+        let mut pairs = Vec::new();
+        let layout = state.layout();
+        for (q1, q2) in logical_pairs {
+            let p1 = layout
+                .get_physical(q1)
+                .ok_or_else(|| RoutingError::Layout(format!("qubit {q1} not assigned")))?;
+            let p2 = layout
+                .get_physical(q2)
+                .ok_or_else(|| RoutingError::Layout(format!("qubit {q2} not assigned")))?;
+            pairs.push((p1, p2));
+        }
+        Ok(pairs)
+    }
+
+    fn score_candidate_with_pairs(
+        &self,
+        candidate: CandidateSwap,
+        front_pairs: &[(PhysicalQubitId, PhysicalQubitId)],
+        lookahead_pairs: &[(PhysicalQubitId, PhysicalQubitId)],
+        state: &SabreFrontierState,
+    ) -> Result<ScoreComponents, RoutingError> {
+        let n_phys = state.layout().num_physical();
+        let u = candidate.u;
+        let v = candidate.v;
+        if u.index() >= n_phys || v.index() >= n_phys {
+            let bad = if u.index() >= n_phys { u } else { v };
+            return Err(RoutingError::Layout(format!(
+                "physical qubit {bad} is out of bounds for physical capacity {n_phys}"
+            )));
+        }
 
         let penalty = self.distances.disconnected_penalty();
 
-        // 2. Compute normalized Front-Layer distance under hypothetical layout
-        let front_ops = state.front_layer().operations();
-        let front_cost = if front_ops.is_empty() {
+        #[inline]
+        fn apply_virtual_swap(
+            p: PhysicalQubitId,
+            u: PhysicalQubitId,
+            v: PhysicalQubitId,
+        ) -> PhysicalQubitId {
+            if p == u {
+                v
+            } else if p == v {
+                u
+            } else {
+                p
+            }
+        }
+
+        // Compute normalized Front-Layer distance under virtual swap (u, v)
+        let front_cost = if front_pairs.is_empty() {
             0.0
         } else {
             let mut sum = 0usize;
-            for op in front_ops {
-                let (q1, q2) = op.logical_operands();
-                let p1 = hypothetical_layout
-                    .get_physical(q1)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q1} not assigned")))?;
-                let p2 = hypothetical_layout
-                    .get_physical(q2)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q2} not assigned")))?;
-                sum += self.distances.distance_or(p1, p2, penalty);
+            for &(p1, p2) in front_pairs {
+                let mp1 = apply_virtual_swap(p1, u, v);
+                let mp2 = apply_virtual_swap(p2, u, v);
+                sum += self.distances.distance_or(mp1, mp2, penalty);
             }
-            sum as f64 / front_ops.len() as f64
+            sum as f64 / front_pairs.len() as f64
         };
 
-        // 3. Compute normalized Extended-Lookahead distance under hypothetical layout
-        let lookahead_ops = state.lookahead().operations();
-        let lookahead_cost = if lookahead_ops.is_empty() {
+        // Compute normalized Extended-Lookahead distance under virtual swap (u, v)
+        let lookahead_cost = if lookahead_pairs.is_empty() {
             0.0
         } else {
             let mut sum = 0usize;
-            for op in lookahead_ops {
-                let (q1, q2) = op.logical_operands();
-                let p1 = hypothetical_layout
-                    .get_physical(q1)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q1} not assigned")))?;
-                let p2 = hypothetical_layout
-                    .get_physical(q2)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q2} not assigned")))?;
-                sum += self.distances.distance_or(p1, p2, penalty);
+            for &(p1, p2) in lookahead_pairs {
+                let mp1 = apply_virtual_swap(p1, u, v);
+                let mp2 = apply_virtual_swap(p2, u, v);
+                sum += self.distances.distance_or(mp1, mp2, penalty);
             }
-            sum as f64 / lookahead_ops.len() as f64
+            sum as f64 / lookahead_pairs.len() as f64
         };
 
-        // 4. Combine basic distance cost
+        // Combine basic distance cost
         let w = self.config.lookahead_weight;
         let weighted_lookahead_cost = w * lookahead_cost;
         let basic_cost = front_cost + weighted_lookahead_cost;
 
-        // 5. Apply decay factor for candidate physical qubits
+        // Apply decay factor for candidate physical qubits
         let decay_factor = self.decay.decay_factor(candidate);
         let total_score = decay_factor * basic_cost;
 
@@ -290,10 +346,60 @@ impl SabreHeuristic {
     pub fn evaluate_and_rank_candidates(
         &self,
         state: &SabreFrontierState,
-        target: &Target,
+        _target: &Target,
     ) -> Result<Vec<ScoreComponents>, RoutingError> {
-        let coupling = target.combined_coupling_graph();
-        self.evaluate_and_rank_candidates_with_coupling(state, &coupling)
+        for op in state.front_layer().operations() {
+            let (p1, p2) = op.physical_operands();
+            if self.distances.distance(p1, p2).is_none() {
+                return Err(RoutingError::DisconnectedTopology { src: p1, dst: p2 });
+            }
+        }
+
+        // `self.distances` was precomputed directly from the target's undirected coupling edges,
+        // so generating candidates via `self.distances.neighbors` is identical to `combined_coupling_graph()`
+        // without rebuilding the coupling edge set on every SWAP iteration.
+        let mut candidate_set = std::collections::BTreeSet::new();
+        for op in state.front_layer().operations() {
+            let (p1, p2) = op.physical_operands();
+            let dist = self.distances.distance(p1, p2);
+            if dist == Some(1) || dist == Some(0) || dist.is_none() {
+                continue;
+            }
+            for &neighbor in self.distances.neighbors(p1) {
+                candidate_set.insert(CandidateSwap::new(p1, neighbor));
+            }
+            for &neighbor in self.distances.neighbors(p2) {
+                candidate_set.insert(CandidateSwap::new(p2, neighbor));
+            }
+        }
+
+        let front_pairs = Self::resolve_op_physical_pairs(
+            state
+                .front_layer()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+        let lookahead_pairs = Self::resolve_op_physical_pairs(
+            state
+                .lookahead()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+
+        let mut scored = Vec::with_capacity(candidate_set.len());
+        for cand in candidate_set {
+            let score =
+                self.score_candidate_with_pairs(cand, &front_pairs, &lookahead_pairs, state)?;
+            scored.push(score);
+        }
+
+        let seed = self.seed;
+        scored.sort_unstable_by(|a, b| a.cmp_deterministic_with_seed(b, seed));
+        Ok(scored)
     }
 
     /// Evaluates and ranks candidate SWAPs using a standalone [`CouplingGraph`].
@@ -321,9 +427,27 @@ impl SabreHeuristic {
             &self.distances,
         );
 
+        let front_pairs = Self::resolve_op_physical_pairs(
+            state
+                .front_layer()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+        let lookahead_pairs = Self::resolve_op_physical_pairs(
+            state
+                .lookahead()
+                .operations()
+                .iter()
+                .map(|op| op.logical_operands()),
+            state,
+        )?;
+
         let mut scored = Vec::with_capacity(candidates.len());
         for cand in candidates {
-            let score = self.score_candidate(cand, state)?;
+            let score =
+                self.score_candidate_with_pairs(cand, &front_pairs, &lookahead_pairs, state)?;
             scored.push(score);
         }
 

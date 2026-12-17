@@ -577,7 +577,7 @@ fn test_independent_representation_of_three_mandatory_constraints() {
 }
 
 #[test]
-fn test_no_unvalidated_candidate_is_returned_by_pipeline() {
+fn test_large_target_candidate_requires_legality_and_reports_skipped_statevector() {
     let target = make_18q_linear_target(); // > 16 qubits
     let mut builder = CircuitBuilder::new("circ_18q");
     let q = builder.add_quantum_register("q", 2).unwrap();
@@ -592,31 +592,26 @@ fn test_no_unvalidated_candidate_is_returned_by_pipeline() {
         .unwrap();
 
     let runner = MultiCandidateSearchRunner::new(&circuit, &target, &cfg);
-    let err = runner
+    let report = runner
         .run()
-        .expect_err("Targets > 16 qubits cannot validate semantic equivalence");
+        .expect("Targets > 16 qubits must pass TargetLegality and skip statevector without rejecting candidates");
 
-    match err {
-        RoutingSearchExecutionError::NoValidCandidates {
-            total_executed,
-            report,
-        } => {
-            assert_eq!(total_executed, 1);
-            let cand = &report.candidates[0];
-            assert_eq!(cand.validation.target_legality, CheckStatus::Passed);
-            // Must be truthfully reported as Unexecuted
-            assert!(matches!(
-                cand.validation.semantic_equivalence,
-                CheckStatus::Unexecuted { .. }
-            ));
-            assert!(matches!(
-                cand.validation.ancilla_zero_state,
-                CheckStatus::Unexecuted { .. }
-            ));
-            assert!(!cand.validation.is_fully_validated());
-        }
-        other => panic!("Expected NoValidCandidates, got: {other:?}"),
-    }
+    assert_eq!(report.total_executed, 1);
+    assert_eq!(report.total_succeeded, 1);
+    assert_eq!(report.total_validated, 0);
+    let cand = &report.candidates[0];
+    assert_eq!(cand.validation.target_legality, CheckStatus::Passed);
+    // Must be truthfully reported as SkippedUnsupported, never Passed
+    assert!(matches!(
+        cand.validation.semantic_equivalence,
+        CheckStatus::SkippedUnsupported { .. }
+    ));
+    assert!(matches!(
+        cand.validation.ancilla_zero_state,
+        CheckStatus::SkippedUnsupported { .. }
+    ));
+    assert!(!cand.validation.is_fully_validated());
+    assert!(cand.validation.is_eligible_for_target(&target));
 }
 
 #[test]

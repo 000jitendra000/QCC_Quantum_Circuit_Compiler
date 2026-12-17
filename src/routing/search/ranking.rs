@@ -232,7 +232,7 @@ impl RankingEngine {
 
                     // Check mandatory hard constraints
                     let hard_constraint_disqualification =
-                        Self::check_hard_constraints(&cand.validation);
+                        Self::check_hard_constraints(&cand.validation, target);
 
                     if let Some(disq_reason) = hard_constraint_disqualification {
                         initial_evaluations.push((
@@ -538,10 +538,15 @@ impl RankingEngine {
 
     /// Verifies all three mandatory hard constraints against the candidate validation record.
     ///
-    /// Returns `Some(reason)` if any constraint failed or was unexecuted, or `None` if all passed.
+    /// `TargetLegality` is strictly required (`Passed`) on every target.
+    /// `SemanticEquivalence` and `AncillaZeroState` must be `Passed` for targets with `<= 16` qubits,
+    /// and may be `SkippedUnsupported` only when `target.num_qubits() > 16`.
     fn check_hard_constraints(
         validation: &crate::routing::search::runner::CandidateValidationRecord,
+        target: &Target,
     ) -> Option<String> {
+        let large_target = target.num_qubits() > 16;
+
         match &validation.target_legality {
             CheckStatus::Failed { reason } => {
                 return Some(format!(
@@ -551,6 +556,11 @@ impl RankingEngine {
             CheckStatus::Unexecuted { reason } => {
                 return Some(format!(
                     "Mandatory hard constraint 'TargetLegality' unexecuted: {reason}"
+                ));
+            }
+            CheckStatus::SkippedUnsupported { reason } => {
+                return Some(format!(
+                    "Mandatory hard constraint 'TargetLegality' cannot be skipped: {reason}"
                 ));
             }
             CheckStatus::Passed => {}
@@ -567,6 +577,13 @@ impl RankingEngine {
                     "Mandatory hard constraint 'SemanticEquivalence' unexecuted: {reason}"
                 ));
             }
+            CheckStatus::SkippedUnsupported { reason } => {
+                if !large_target {
+                    return Some(format!(
+                        "Mandatory hard constraint 'SemanticEquivalence' unexecuted on <=16q target: {reason}"
+                    ));
+                }
+            }
             CheckStatus::Passed => {}
         }
 
@@ -580,6 +597,13 @@ impl RankingEngine {
                 return Some(format!(
                     "Mandatory hard constraint 'AncillaZeroState' (ADR-0001) unexecuted: {reason}"
                 ));
+            }
+            CheckStatus::SkippedUnsupported { reason } => {
+                if !large_target {
+                    return Some(format!(
+                        "Mandatory hard constraint 'AncillaZeroState' (ADR-0001) unexecuted on <=16q target: {reason}"
+                    ));
+                }
             }
             CheckStatus::Passed => {}
         }

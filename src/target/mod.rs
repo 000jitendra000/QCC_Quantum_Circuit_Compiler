@@ -29,6 +29,7 @@ pub mod query;
 pub mod resources;
 pub mod synthesis_basis;
 pub mod timing;
+pub mod topologies;
 
 pub use calibration::{
     parse_timestamp_to_epoch_seconds, Provenance, QubitCalibration, QubitCalibrationEntry,
@@ -57,4 +58,8 @@ pub use synthesis_basis::SingleQubitBasis;
 pub use timing::{
     DurationUnit, HardwareDuration, OperationDuration, ReadoutTiming, ReadoutTimingEntry,
     ResetTiming, ResetTimingEntry, TimingModel, TupleDurationEntry,
+};
+pub use topologies::{
+    analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,
+    heavy_hex_27, heavy_hex_27_coupling, heavy_hex_65, heavy_hex_65_coupling, TopologyGraphSummary,
 };

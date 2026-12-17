@@ -189,6 +189,8 @@ pub use synthesis::{
     DEFAULT_KAK_WEYL_TOLERANCE,
 };
 pub use target::{
+    analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,
+    heavy_hex_27, heavy_hex_27_coupling, heavy_hex_65, heavy_hex_65_coupling,
     parse_timestamp_to_epoch_seconds, CircuitCost, CostModel, CostWeights, CouplingEdge,
     CouplingGraph, DirectionError, DirectionStatus, Directionality, DurationCost, DurationUnit,
     ErrorCost, ExclusionCondition, HardwareDuration, LegalityError, MetricKind, MetricValue,
@@ -199,7 +201,8 @@ pub use target::{
     TargetBuilder, TargetCalibration, TargetError, TargetLegalityError, TargetLegalityPass,
     TargetLegalityReport, TargetLegalityValidator, TargetOpId, TargetOperationBuilder,
     TargetOperationDescriptor, TargetQuery, TargetResult, TargetViolation, TimingModel,
-    TupleCalibration, TupleCalibrationEntry, TupleDurationEntry, TupleResourceRequirementEntry,
+    TopologyGraphSummary, TupleCalibration, TupleCalibrationEntry, TupleDurationEntry,
+    TupleResourceRequirementEntry,
 };
 pub use translation::{
     verify_cx_reversal_matrix_c0_t1, verify_cx_reversal_matrix_c1_t0, BasisTranslationEngine,

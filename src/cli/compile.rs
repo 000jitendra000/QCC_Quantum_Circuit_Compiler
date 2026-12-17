@@ -134,7 +134,9 @@ pub fn print_compile_help() {
     println!("      --measure-syntax <SYN>   Measurement syntax: 'assign' (default) or 'arrow'");
     println!("  -b, --bind <NAME=VAL>        Bind parameter symbol to a numerical value");
     println!("  -O, --opt-level <LEVEL>      Optimization level: '0', '1', '2' (default), '3'");
-    println!("      --target <TARGET>        Compile for target topology: 'linear', 'ring'");
+    println!(
+        "      --target <TARGET>        Compile for target topology: 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127'"
+    );
     println!(
         "      --stats                  Print compilation statistics (gate count, depth, SWAPs)"
     );
@@ -858,17 +860,10 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
     let (frontend_circuit, compilation_result): (Option<_>, Option<CompilationResult>) =
         if let Some(target_name) = &opts.target {
             let num_qubits = circuit.num_qubits().max(2);
-            let target = match target_name.to_lowercase().as_str() {
-                "linear" | "line" => create_standard_target("linear_target", num_qubits, false),
-                "ring" => create_standard_target("ring_target", num_qubits, true),
-                "linear-generic" => {
-                    create_generic_target("linear_generic_target", num_qubits, false)
-                }
-                "ring-generic" => create_generic_target("ring_generic_target", num_qubits, true),
-                other => {
-                    eprintln!(
-                        "error: unsupported target topology '{other}'; supported: 'linear', 'ring', 'linear-generic', 'ring-generic'"
-                    );
+            let target = match resolve_cli_target(target_name, num_qubits) {
+                Ok(t) => t,
+                Err(msg) => {
+                    eprintln!("{msg}");
                     return CliExitCode::CliError;
                 }
             };
@@ -1157,6 +1152,69 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
     }
 
     CliExitCode::Success
+}
+
+/// Resolves a CLI `--target` specification string into a concrete hardware [`Target`].
+fn resolve_cli_target(target_spec: &str, circuit_min_qubits: usize) -> Result<Target, String> {
+    let normalized = target_spec.trim().to_lowercase();
+    match normalized.as_str() {
+        "linear" | "line" => Ok(create_standard_target(
+            "linear_target",
+            circuit_min_qubits,
+            false,
+        )),
+        "ring" => Ok(create_standard_target(
+            "ring_target",
+            circuit_min_qubits,
+            true,
+        )),
+        "linear-generic" => Ok(create_generic_target(
+            "linear_generic_target",
+            circuit_min_qubits,
+            false,
+        )),
+        "ring-generic" => Ok(create_generic_target(
+            "ring_generic_target",
+            circuit_min_qubits,
+            true,
+        )),
+        "heavy_hex_27" | "heavy-hex-27" => Ok(crate::target::heavy_hex_27()),
+        "heavy_hex_65" | "heavy-hex-65" => Ok(crate::target::heavy_hex_65()),
+        "heavy_hex_127" | "heavy-hex-127" => Ok(crate::target::heavy_hex_127()),
+        spec if spec.starts_with("grid:") => {
+            let dims = &spec["grid:".len()..];
+            let Some((r_str, c_str)) = dims.split_once('x') else {
+                return Err(format!(
+                    "error: invalid grid target specification '{target_spec}'; expected 'grid:<rows>x<cols>' (e.g. 'grid:4x4')"
+                ));
+            };
+            let rows: usize = r_str.parse().map_err(|_| {
+                format!(
+                    "error: invalid grid row count '{r_str}' in '{target_spec}'; expected positive integer"
+                )
+            })?;
+            let cols: usize = c_str.parse().map_err(|_| {
+                format!(
+                    "error: invalid grid column count '{c_str}' in '{target_spec}'; expected positive integer"
+                )
+            })?;
+            if rows == 0 || cols == 0 {
+                return Err(format!(
+                    "error: invalid grid dimensions '{rows}x{cols}' in '{target_spec}'; rows and columns must be >= 1"
+                ));
+            }
+            if rows.checked_mul(cols).is_none() {
+                return Err(format!(
+                    "error: grid dimensions '{rows}x{cols}' in '{target_spec}' overflow usize"
+                ));
+            }
+            crate::target::grid_target(rows, cols)
+                .map_err(|e| format!("error: failed to build grid target '{target_spec}': {e}"))
+        }
+        other => Err(format!(
+            "error: unsupported target topology '{other}'; supported: 'linear', 'ring', 'linear-generic', 'ring-generic', 'grid:<rows>x<cols>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127'"
+        )),
+    }
 }
 
 /// Helper building a standard target topology with strict hardware-native basis {RZ, SX, CX}.

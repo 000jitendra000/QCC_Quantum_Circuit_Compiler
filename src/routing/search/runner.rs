@@ -31,7 +31,13 @@ pub enum CheckStatus {
     },
     /// Check was not executed / skipped due to documented hardware or boundary limits.
     Unexecuted {
-        /// Explanation why the check was unexecuted (e.g. target width exceeds statevector limit).
+        /// Explanation why the check was unexecuted (e.g. missing required verifier run).
+        reason: String,
+    },
+    /// Check was skipped because the target or circuit exceeds a documented verifier capability limit
+    /// (for example `> 16` physical qubits for dense statevector verification).
+    SkippedUnsupported {
+        /// Explanation why the check is unsupported at this scale or circuit class.
         reason: String,
     },
 }
@@ -56,9 +62,9 @@ pub struct CandidateValidationRecord {
 }
 
 impl CandidateValidationRecord {
-    /// A candidate is eligible for selection ONLY when all three mandatory checks are genuinely `Passed`.
+    /// A candidate is fully validated ONLY when all three mandatory checks are genuinely `Passed`.
     ///
-    /// If any check is `Failed` or `Unexecuted`, returns `false`.
+    /// If any check is `Failed`, `Unexecuted`, or `SkippedUnsupported`, returns `false`.
     #[inline]
     pub fn is_fully_validated(&self) -> bool {
         matches!(
@@ -73,6 +79,31 @@ impl CandidateValidationRecord {
                 CheckStatus::Passed
             )
         )
+    }
+
+    /// Returns `true` if the candidate satisfies mandatory hard eligibility for `target`.
+    ///
+    /// - `target_legality` MUST be `CheckStatus::Passed` on all targets.
+    /// - When `target.num_qubits() <= 16`, `semantic_equivalence` and `ancilla_zero_state`
+    ///   MUST also be `CheckStatus::Passed`.
+    /// - When `target.num_qubits() > 16`, `SkippedUnsupported` is accepted for statevector
+    ///   equivalence and ADR-0001 ancilla checks without falsifying `is_fully_validated()`.
+    #[inline]
+    pub fn is_eligible_for_target(&self, target: &Target) -> bool {
+        if !self.target_legality.is_passed() {
+            return false;
+        }
+        if target.num_qubits() <= 16 {
+            self.semantic_equivalence.is_passed() && self.ancilla_zero_state.is_passed()
+        } else {
+            matches!(
+                self.semantic_equivalence,
+                CheckStatus::Passed | CheckStatus::SkippedUnsupported { .. }
+            ) && matches!(
+                self.ancilla_zero_state,
+                CheckStatus::Passed | CheckStatus::SkippedUnsupported { .. }
+            )
+        }
     }
 
     /// Creates an empty validation record where all checks are unexecuted.
@@ -608,7 +639,7 @@ impl<'a> MultiCandidateSearchRunner<'a> {
                 // Must find and validate the designated baseline candidate
                 let baseline = report.candidates.iter().find(|c| c.is_baseline);
                 match baseline {
-                    Some(b) if b.validation.is_fully_validated() => {
+                    Some(b) if b.validation.is_eligible_for_target(self.target) => {
                         let id = b.descriptor.identity.id.clone();
                         report.provisional_candidate_id = Some(id.clone());
                         if let Some(r) = report.ranking.as_mut() {
@@ -728,10 +759,13 @@ impl<'a> MultiCandidateSearchRunner<'a> {
                 }
             }
         } else {
-            let r = "statevector simulation limited to <= 16 physical qubits".to_string();
+            let r = format!(
+                "exceeds max_statevector_qubits ({} > 16)",
+                self.target.num_qubits()
+            );
             (
-                CheckStatus::Unexecuted { reason: r.clone() },
-                CheckStatus::Unexecuted { reason: r },
+                CheckStatus::SkippedUnsupported { reason: r.clone() },
+                CheckStatus::SkippedUnsupported { reason: r },
             )
         };
 

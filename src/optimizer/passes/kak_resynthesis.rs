@@ -6,7 +6,7 @@
 //! atomically via [`CircuitTransaction::replace_sequence`] **only when** KAK strictly reduces
 //! the two-qubit gate count (`result.cx_count < block_two_q_count`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
 use crate::gate_catalog::GateCatalog;
@@ -16,7 +16,7 @@ use crate::ir::graph::CircuitGraph;
 use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
-use crate::ir::rewrite::{check_convexity, CircuitTransaction};
+use crate::ir::rewrite::CircuitTransaction;
 use crate::ir::wire::{QubitId, WireId};
 use crate::quantum::gate_matrix::{
     kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_swap, matrix_sx, matrix_u3,
@@ -128,8 +128,8 @@ impl KakResynthesisPass {
         let mut tx = CircuitTransaction::begin(circuit);
         let mut skipped_seed_2q_ids: HashSet<OperationId> = HashSet::new();
 
-        // Fixed-point loop: each accepted replacement strictly decreases 2Q gate count by >= 1,
-        // guaranteeing deterministic termination.
+        // Fixed-point loop: each sweep collects mutually disjoint improving blocks across the DAG
+        // and applies them in a single graph rebuild, strictly reducing 2Q gate count until convergence.
         loop {
             let ordered_nodes =
                 tx.circuit().graph.ordered_nodes().map_err(|e| {
@@ -142,10 +142,17 @@ impl KakResynthesisPass {
                 topo_pos.insert(n.id, idx);
             }
 
-            let mut replaced_any = false;
+            let mut consumed_in_sweep: HashSet<OperationId> = HashSet::new();
+            let mut pending_batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
+                Vec::new();
+            let mut created_zero_cx_hole = false;
+            let mut pending_phase_delta = 0.0f64;
+            let mut pending_phase_adjustments = 0usize;
+            let mut pending_removed = 0usize;
+            let mut pending_added = 0usize;
 
             for node in &ordered_nodes {
-                if skipped_seed_2q_ids.contains(&node.id) {
+                if consumed_in_sweep.contains(&node.id) || skipped_seed_2q_ids.contains(&node.id) {
                     continue;
                 }
 
@@ -171,6 +178,10 @@ impl KakResynthesisPass {
                     continue;
                 };
 
+                if block_ids.iter().any(|id| consumed_in_sweep.contains(id)) {
+                    continue;
+                }
+
                 block_ids.sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
 
                 // Count 2Q unitary gates in the collected block and check >= 2.
@@ -192,8 +203,8 @@ impl KakResynthesisPass {
 
                 stats.blocks_examined += 1;
 
-                // Verify DAG convexity before synthesis/replacement.
-                if check_convexity(&tx.circuit().graph, &block_ids).is_err() {
+                // Verify DAG convexity strictly within [min_topo, max_topo] window.
+                if !check_convexity_bounded(&tx.circuit().graph, &block_ids, &topo_pos) {
                     stats.blocks_failed_verification += 1;
                     for id in block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
@@ -278,36 +289,48 @@ impl KakResynthesisPass {
 
                 let rem_count = block_ids.len();
                 let add_count = kak_res.operations.len();
+                let kak_cx_count = kak_res.cx_count;
                 let phase_rad = kak_res.global_phase.angle().radians();
+                let anchor_id = block_2q_ids[0];
 
-                if tx.replace_sequence(&block_ids, kak_res.operations).is_err() {
-                    stats.blocks_failed_verification += 1;
-                    for id in block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
-                    continue;
+                for &id in &block_ids {
+                    consumed_in_sweep.insert(id);
                 }
 
                 let norm_phase = phase_rad.rem_euclid(2.0 * PI);
                 let is_zero_phase = norm_phase <= self.config.verification_tolerance
                     || (2.0 * PI - norm_phase) <= self.config.verification_tolerance;
                 if !is_zero_phase {
-                    tx.add_global_phase(ParameterExpr::constant(norm_phase));
-                    stats.global_phase_adjustments += 1;
+                    pending_phase_delta += norm_phase;
+                    pending_phase_adjustments += 1;
                 }
 
-                stats.blocks_resynthesized += 1;
-                stats.operations_removed += rem_count;
-                stats.operations_added += add_count;
+                pending_removed += rem_count;
+                pending_added += add_count;
+                if kak_cx_count == 0 {
+                    created_zero_cx_hole = true;
+                }
+                pending_batches.push((block_ids, anchor_id, kak_res.operations));
+            }
 
-                // New operations were allocated; clear skipped set so adjacent blocks can coalesce.
-                skipped_seed_2q_ids.clear();
-                replaced_any = true;
+            if pending_batches.is_empty() {
                 break;
             }
 
-            if !replaced_any {
-                break;
+            let batch_count = pending_batches.len();
+            tx.replace_sequences_batch(pending_batches)
+                .map_err(|e| format!("KAK batch replacement failed: {e}"))?;
+
+            if pending_phase_adjustments > 0 {
+                tx.add_global_phase(ParameterExpr::constant(pending_phase_delta));
+                stats.global_phase_adjustments += pending_phase_adjustments;
+            }
+            stats.blocks_resynthesized += batch_count;
+            stats.operations_removed += pending_removed;
+            stats.operations_added += pending_added;
+
+            if created_zero_cx_hole {
+                skipped_seed_2q_ids.clear();
             }
         }
 
@@ -321,6 +344,66 @@ impl KakResynthesisPass {
         stats.cx_after = count_cx_gates(circuit);
         Ok(stats)
     }
+}
+
+/// Verifies DAG convexity of `targets` strictly within `[min_topo, max_topo]`, avoiding
+/// full-circuit ancestor/descendant traversals on large DAGs.
+fn check_convexity_bounded(
+    graph: &CircuitGraph,
+    targets: &[OperationId],
+    topo_pos: &HashMap<OperationId, usize>,
+) -> bool {
+    if targets.len() <= 1 {
+        return !targets.is_empty();
+    }
+
+    let mut min_pos = usize::MAX;
+    let mut max_pos = 0usize;
+    let mut target_set = HashSet::with_capacity(targets.len());
+    for &id in targets {
+        if !target_set.insert(id) {
+            return false;
+        }
+        let Some(&pos) = topo_pos.get(&id) else {
+            return false;
+        };
+        if pos < min_pos {
+            min_pos = pos;
+        }
+        if pos > max_pos {
+            max_pos = pos;
+        }
+    }
+
+    let mut descendants = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<OperationId> = targets.iter().copied().collect();
+    while let Some(curr) = queue.pop_front() {
+        for (succ, _) in graph.successors(curr) {
+            if topo_pos.get(&succ).copied().unwrap_or(usize::MAX) <= max_pos && visited.insert(succ)
+            {
+                if !target_set.contains(&succ) {
+                    descendants.insert(succ);
+                }
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    visited.clear();
+    queue.extend(targets.iter().copied());
+    while let Some(curr) = queue.pop_front() {
+        for (pred, _) in graph.predecessors(curr) {
+            if topo_pos.get(&pred).copied().unwrap_or(0) >= min_pos && visited.insert(pred) {
+                if !target_set.contains(&pred) && descendants.contains(&pred) {
+                    return false;
+                }
+                queue.push_back(pred);
+            }
+        }
+    }
+
+    true
 }
 
 /// Returns `(q0, q1)` if `op` is an eligible unitary 2-qubit gate on distinct qubits.

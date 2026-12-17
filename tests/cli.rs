@@ -2035,3 +2035,75 @@ fn test_cli_compile_kak_resynthesis_flag_and_pass_report() {
     let _ = fs::remove_file(manifest_treat);
     let _ = fs::remove_file(report_path);
 }
+
+#[test]
+fn test_cli_compile_grid_and_heavy_hex_presets() {
+    let input_path = "target/test_preset_cli_input.qasm";
+    let manifest_grid = "target/test_preset_grid_manifest.json";
+    let manifest_hh27 = "target/test_preset_hh27_manifest.json";
+
+    // Simple 4-qubit diagonal entangling circuit that triggers non-trivial routing on 3x3 grid & heavy_hex_27
+    let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[4] q;\nh q[0];\ncx q[0], q[1];\ncx q[0], q[2];\ncx q[0], q[3];\ncx q[1], q[3];\n";
+    fs::write(input_path, src).expect("write preset CLI input");
+
+    // 1. --target grid:3x3 (9 physical qubits -> internal statevector runs!)
+    let out_grid = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "grid:3x3",
+            "--emit-manifest",
+            manifest_grid,
+        ])
+        .output()
+        .expect("compile grid:3x3");
+    assert_eq!(out_grid.status.code(), Some(0));
+    let grid_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_grid).unwrap()).unwrap();
+    assert_eq!(grid_json["target"]["name"], "grid_3x3");
+    assert_eq!(grid_json["physical_qubits"], 9);
+    assert_eq!(grid_json["legality"]["is_legal"], true);
+    assert_eq!(
+        grid_json["internal_verification"]["status"],
+        "verified_equivalent"
+    );
+    assert_eq!(grid_json["internal_verification"]["is_equivalent"], true);
+
+    // 2. --target heavy_hex_27 (27 physical qubits -> skips statevector truthfully!)
+    let out_hh27 = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "heavy_hex_27",
+            "--routing-candidates",
+            "4",
+            "--emit-manifest",
+            manifest_hh27,
+        ])
+        .output()
+        .expect("compile heavy_hex_27");
+    assert_eq!(out_hh27.status.code(), Some(0));
+    let hh27_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_hh27).unwrap()).unwrap();
+    assert_eq!(hh27_json["target"]["name"], "heavy_hex_27");
+    assert_eq!(hh27_json["physical_qubits"], 27);
+    assert_eq!(hh27_json["legality"]["is_legal"], true);
+    assert_eq!(
+        hh27_json["internal_verification"]["status"],
+        "skipped_exceeds_qubit_limit"
+    );
+    assert_eq!(hh27_json["internal_verification"]["is_equivalent"], false);
+
+    // 3. Invalid grid dimensions fail cleanly with CLI error (exit code 1)
+    let out_bad_grid = Command::new(QCC_BIN)
+        .args(["compile", input_path, "--target", "grid:0x3"])
+        .output()
+        .expect("compile invalid grid:0x3");
+    assert_eq!(out_bad_grid.status.code(), Some(1));
+
+    let _ = fs::remove_file(input_path);
+    let _ = fs::remove_file(manifest_grid);
+    let _ = fs::remove_file(manifest_hh27);
+}
