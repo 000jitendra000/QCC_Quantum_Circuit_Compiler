@@ -81,6 +81,8 @@ pub struct CompileOptions {
     pub enable_commutative_cancellation: bool,
     /// Whether logical SWAP operations are elided into output wire permutations (ADR-0006, default: true).
     pub elide_swaps: bool,
+    /// Whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007, default: false).
+    pub kak_resynthesis: bool,
     /// Number of routing candidates to explore (default: 1).
     pub routing_candidates: usize,
     /// Optional routing objective specification ("min-swaps", "min-depth", "min-cx", "min-gates").
@@ -109,6 +111,7 @@ impl Default for CompileOptions {
             opt_level: OptimizationLevel::O2,
             enable_commutative_cancellation: false,
             elide_swaps: true,
+            kak_resynthesis: false,
             routing_candidates: 1,
             routing_objective: None,
         }
@@ -167,6 +170,9 @@ pub fn print_compile_help() {
     );
     println!(
         "      --no-elide-swaps         Disable logical SWAP elision into layout permutations"
+    );
+    println!(
+        "      --kak-resynthesis        Enable post-routing KAK two-qubit block resynthesis (ADR-0007, default: false)"
     );
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
@@ -700,6 +706,9 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
             "--no-elide-swaps" => {
                 opts.elide_swaps = false;
             }
+            "--kak-resynthesis" => {
+                opts.kak_resynthesis = true;
+            }
             "-O" | "--opt-level" => {
                 i += 1;
                 if i >= args.len() {
@@ -871,6 +880,7 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             }
             compiler_config.elide_swaps = opts.elide_swaps;
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
+            compiler_config.kak_resynthesis = opts.kak_resynthesis;
             if opts.routing_candidates > 1 {
                 let mut builder = MultiCandidateRoutingConfig::builder()
                     .candidate_count(opts.routing_candidates)

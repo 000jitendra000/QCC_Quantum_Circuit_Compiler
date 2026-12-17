@@ -22,7 +22,9 @@ use crate::ir::circuit::Circuit;
 use crate::opt::context::PassContext;
 use crate::opt::pass::{CompilerPass, PassId};
 use crate::optimizer::config::OptimizationLevel;
-use crate::optimizer::passes::{elide_logical_swaps, RotationMergePass};
+use crate::optimizer::passes::{
+    elide_logical_swaps, KakResynthesisConfig, KakResynthesisPass, RotationMergePass,
+};
 use crate::optimizer::pipeline::{is_unitary_eligible, OptimizerError, OptimizerPipeline};
 use crate::optimizer::report::CircuitMetrics;
 use crate::routing::greedy::BaselineRouter;
@@ -507,6 +509,98 @@ impl CompilerPipeline {
             })?;
         }
 
+        // --------------------------------------------------------------------
+        // 4.5 Post-Routing KAK Two-Qubit Block Consolidation (ADR-0007)
+        // --------------------------------------------------------------------
+        let kak_diag = if self.config.kak_resynthesis {
+            let kak_start = if self.config.diagnostics.enabled {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let circuit_before_kak = if self.config.diagnostics.enabled {
+                Some(final_phys_circuit.clone())
+            } else {
+                None
+            };
+
+            let kak_cfg = KakResynthesisConfig {
+                symbol_env: self.config.optimization.symbol_env.clone(),
+                ..Default::default()
+            };
+            let kak_stats = KakResynthesisPass::with_config(kak_cfg)
+                .run(&mut final_phys_circuit, target)
+                .map_err(|reason| CompilerError::Optimization {
+                    source: Box::new(OptimizerError::PassExecution {
+                        pass_id: PassId::new("kak_resynthesis"),
+                        reason,
+                    }),
+                    diagnostics: opt_context.diagnostic_reports().to_vec(),
+                })?;
+
+            cleanup_consecutive_rotations(&mut final_phys_circuit)?;
+
+            if self.config.verify_each_stage {
+                final_phys_circuit.validate().map_err(|e| {
+                    CompilerError::InvalidInput(format!(
+                        "graph invalid after Stage 4.5 KAK resynthesis: {e}"
+                    ))
+                })?;
+            }
+
+            let duration_ms = kak_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
+            if self.config.diagnostics.enabled {
+                let mut pass_config = BTreeMap::new();
+                pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(true));
+                pass_config.insert(
+                    "blocks_examined".to_string(),
+                    serde_json::json!(kak_stats.blocks_examined),
+                );
+                pass_config.insert(
+                    "blocks_resynthesized".to_string(),
+                    serde_json::json!(kak_stats.blocks_resynthesized),
+                );
+                pass_config.insert(
+                    "cx_before".to_string(),
+                    serde_json::json!(kak_stats.cx_before),
+                );
+                pass_config.insert(
+                    "cx_after".to_string(),
+                    serde_json::json!(kak_stats.cx_after),
+                );
+                let before_ref = circuit_before_kak
+                    .as_ref()
+                    .expect("captured when diagnostics enabled");
+                Some(build_ran_pass_report(
+                    "kak_resynthesis",
+                    "KAK Two-Qubit Block Resynthesis",
+                    0,
+                    pass_config,
+                    before_ref,
+                    &final_phys_circuit,
+                    duration_ms,
+                    vec![],
+                    PassVerification::not_run(),
+                    &self.config.diagnostics,
+                ))
+            } else {
+                None
+            }
+        } else if self.config.diagnostics.enabled {
+            let mut pass_config = BTreeMap::new();
+            pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(false));
+            Some(build_skipped_pass_report(
+                "kak_resynthesis",
+                "KAK Two-Qubit Block Resynthesis",
+                0,
+                pass_config,
+                Some(&final_phys_circuit),
+                &self.config.diagnostics,
+            ))
+        } else {
+            None
+        };
+
         let post_routing_report = PostRoutingTranslationReport {
             directions_examined: dir_report
                 .as_ref()
@@ -775,6 +869,12 @@ impl CompilerPipeline {
             .unwrap_or_default();
 
         if let Some(mut diag) = elision_diag {
+            diag.execution_order = pass_diagnostics.len();
+            pass_diagnostics.push(diag.clone());
+            opt_context.push_diagnostic_report(diag);
+        }
+
+        if let Some(mut diag) = kak_diag {
             diag.execution_order = pass_diagnostics.len();
             pass_diagnostics.push(diag.clone());
             opt_context.push_diagnostic_report(diag);

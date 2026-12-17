@@ -124,6 +124,9 @@ pub struct CompilerConfig {
     /// Whether logical SWAP operations are elided into output wire permutations (ADR-0006).
     /// Defaults to `true` following WP3 benchmark evidence (-48 CX at B=1, 0 regressions, 100% oracle pass).
     pub elide_swaps: bool,
+    /// Whether post-routing KAK two-qubit block consolidation and resynthesis is enabled (ADR-0007).
+    /// Remains opt-in (`default: false`) pending WP8 evaluation against the pre-registered adoption rule.
+    pub kak_resynthesis: bool,
     /// Configuration for per-pass diagnostic instrumentation.
     pub diagnostics: PassDiagnosticConfig,
 }
@@ -141,6 +144,7 @@ impl Default for CompilerConfig {
             validate_target_legality: true,
             verify_each_stage: false,
             elide_swaps: true,
+            kak_resynthesis: false,
             diagnostics: PassDiagnosticConfig::default(),
         }
     }
@@ -254,6 +258,12 @@ impl CompilerConfig {
     pub fn with_elide_swaps(mut self, elide: bool) -> Self {
         self.elide_swaps = elide;
         self.optimization.elide_swaps = elide;
+        self
+    }
+
+    /// Configures whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007).
+    pub fn with_kak_resynthesis(mut self, enabled: bool) -> Self {
+        self.kak_resynthesis = enabled;
         self
     }
 

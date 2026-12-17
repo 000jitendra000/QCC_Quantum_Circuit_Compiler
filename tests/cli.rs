@@ -1971,3 +1971,67 @@ fn test_cli_compile_elide_swaps_pass_report() {
     let _ = fs::remove_file(input_path);
     let _ = fs::remove_file(report_path);
 }
+
+#[test]
+fn test_cli_compile_kak_resynthesis_flag_and_pass_report() {
+    let input_path = "target/test_kak_cli_input.qasm";
+    let manifest_ctrl = "target/test_kak_cli_ctrl.json";
+    let manifest_treat = "target/test_kak_cli_treat.json";
+    let report_path = "target/test_kak_cli_report.json";
+
+    let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nrz(pi / 3) q[0];\nrx(pi / 2) q[1];\ncx q[0], q[1];\nh q[0];\nrz(-pi / 4) q[1];\ncx q[1], q[0];\ns q[0];\n";
+    fs::write(input_path, src).expect("write input");
+
+    // Control: default (KAK disabled) -> 2 CX
+    let out_ctrl = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "linear",
+            "--emit-manifest",
+            manifest_ctrl,
+        ])
+        .output()
+        .expect("compile default control");
+    assert_eq!(out_ctrl.status.code(), Some(0));
+    let ctrl_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_ctrl).unwrap()).unwrap();
+    assert_eq!(ctrl_json["metrics"]["cx_count"], 2);
+
+    // Treatment: --kak-resynthesis -> 1 CX + pass_report diagnostics
+    let out_treat = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "linear",
+            "--kak-resynthesis",
+            "--emit-manifest",
+            manifest_treat,
+            "--pass-report",
+            report_path,
+        ])
+        .output()
+        .expect("compile with --kak-resynthesis");
+    assert_eq!(out_treat.status.code(), Some(0));
+    let treat_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_treat).unwrap()).unwrap();
+    assert_eq!(treat_json["metrics"]["cx_count"], 1);
+
+    let reports: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(report_path).unwrap()).unwrap();
+    let kak_rep = reports
+        .iter()
+        .find(|r| r["pass_id"] == "kak_resynthesis")
+        .expect("pass report must include kak_resynthesis");
+    assert_eq!(kak_rep["status"], "ran");
+    assert_eq!(kak_rep["pass_config"]["blocks_resynthesized"], 1);
+    assert_eq!(kak_rep["pass_config"]["cx_before"], 2);
+    assert_eq!(kak_rep["pass_config"]["cx_after"], 1);
+
+    let _ = fs::remove_file(input_path);
+    let _ = fs::remove_file(manifest_ctrl);
+    let _ = fs::remove_file(manifest_treat);
+    let _ = fs::remove_file(report_path);
+}

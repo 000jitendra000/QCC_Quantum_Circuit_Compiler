@@ -308,6 +308,7 @@ def run_benchmark_baseline(
     qcc_routing_candidates: int | None = None,
     qcc_routing_objective: str | None = None,
     qcc_elide_swaps: bool = False,
+    qcc_kak_resynthesis: bool = False,
     qcc_extra_args: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run paired QCC-vs-Qiskit benchmark trials with semantic verification."""
@@ -344,6 +345,7 @@ def run_benchmark_baseline(
         "routing_candidates": effective_candidates,
         "routing_objective": qcc_routing_objective if qcc_routing_objective is not None else "min-swaps",
         "elide_swaps": bool(qcc_elide_swaps),
+        "kak_resynthesis": bool(qcc_kak_resynthesis),
     }
     qiskit_config_observed: dict[str, Any] = {
         "qiskit_version": qiskit.__version__,
@@ -407,6 +409,8 @@ def run_benchmark_baseline(
             extra_cmd_args = list(qcc_extra_args or [])
             if qcc_elide_swaps and "--elide-swaps" not in extra_cmd_args:
                 extra_cmd_args.append("--elide-swaps")
+            if qcc_kak_resynthesis and "--kak-resynthesis" not in extra_cmd_args:
+                extra_cmd_args.append("--kak-resynthesis")
 
             # --- QCC Trials (repeated deterministic executions for wall-clock repeatability) ---
             for t_idx in range(trials_per_compiler):
@@ -704,6 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qcc-routing-candidates", type=int, default=None)
     parser.add_argument("--qcc-routing-objective", type=str, default=None)
     parser.add_argument("--qcc-elide-swaps", action="store_true", default=False)
+    parser.add_argument("--qcc-kak-resynthesis", action="store_true", default=False)
     args = parser.parse_args(argv)
 
     check_pinned_environment()
@@ -715,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
         qcc_routing_candidates=args.qcc_routing_candidates,
         qcc_routing_objective=args.qcc_routing_objective,
         qcc_elide_swaps=args.qcc_elide_swaps,
+        qcc_kak_resynthesis=args.qcc_kak_resynthesis,
     )
     os_sum = agg["overall_summary"]
     fd = agg["fairness_disclosures"]

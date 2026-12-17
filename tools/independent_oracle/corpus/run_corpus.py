@@ -35,9 +35,9 @@ from verify_case import verify_canonical_case  # noqa: E402
 
 
 def _run_one_case_worker(
-    payload: tuple[dict[str, Any], str | None],
+    payload: tuple[dict[str, Any], str | None, list[str] | None],
 ) -> dict[str, Any]:
-    raw_case, failure_root_str = payload
+    raw_case, failure_root_str, qcc_extra_args = payload
     from cases_loader import load_canonical_case_from_dict
 
     case = load_canonical_case_from_dict(raw_case)
@@ -47,6 +47,7 @@ def _run_one_case_worker(
             case,
             work_root=pathlib.Path(tmp),
             failure_artifacts_root=failure_root,
+            qcc_extra_args=qcc_extra_args,
         )
 
 
@@ -58,6 +59,7 @@ def execute_corpus(
     failure_artifacts_root: pathlib.Path | None = None,
     limit: int | None = None,
     workers: int | None = None,
+    qcc_extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run corpus cases and return merged schema-validated execution summary."""
     cases: list[CanonicalCase] = load_canonical_cases_jsonl(corpus_jsonl)
@@ -72,7 +74,11 @@ def execute_corpus(
 
     worker_count = workers or min(max(1, (os.cpu_count() or 2) - 2), 12)
     payloads = [
-        (c.raw_json, str(failure_artifacts_root) if failure_artifacts_root else None)
+        (
+            c.raw_json,
+            str(failure_artifacts_root) if failure_artifacts_root else None,
+            qcc_extra_args,
+        )
         for c in cases
     ]
 
@@ -163,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--failure-dir", type=pathlib.Path, default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--kak-resynthesis", action="store_true", default=False)
     args = parser.parse_args(argv)
 
     installed = check_pinned_environment()
@@ -170,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         f"Running corpus against Qiskit={installed['qiskit']}, "
         f"qasm3-import={installed['qiskit-qasm3-import']}"
     )
+    extra_args = ["--kak-resynthesis"] if args.kak_resynthesis else None
     report = execute_corpus(
         corpus_jsonl=args.corpus_jsonl,
         generation_summary_path=args.summary_in,
@@ -177,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         failure_artifacts_root=args.failure_dir,
         limit=args.limit,
         workers=args.workers,
+        qcc_extra_args=extra_args,
     )
     es = report["execution_summary"]
     print(

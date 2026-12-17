@@ -46,6 +46,7 @@ def verify_canonical_case(
     failure_artifacts_root: pathlib.Path | None = None,
     qcc_binary: pathlib.Path | None = None,
     tolerances: OracleTolerances = OracleTolerances(),
+    qcc_extra_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run independent logical reference, QCC compile + physical simulation, and compare."""
     compute_op = case.verification_mode == "exhaustive_unitary"
@@ -70,7 +71,12 @@ def verify_canonical_case(
 
     # Step 2: Black-box QCC compilation + independent physical simulation
     case_work = work_root / case.case_id
-    compile_exec = run_qcc_compile(case, case_work, qcc_binary=qcc_binary)
+    compile_exec = run_qcc_compile(
+        case,
+        case_work,
+        qcc_binary=qcc_binary,
+        extra_args=qcc_extra_args,
+    )
     if not compile_exec.ok:
         failed_phys = PhysicalCircuitResult(
             ok=False,

@@ -1,0 +1,660 @@
+//! Post-routing KAK two-qubit block consolidation and resynthesis pass (ADR-0007).
+//!
+//! Collects maximal convex contiguous two-qubit unitary blocks acting strictly on an adjacent
+//! physical qubit pair `{p_a, p_b}` (`local_0 = min(p_a, p_b)` LSB, `local_1 = max(p_a, p_b)` MSB),
+//! synthesizes each block with `>= 2` two-qubit gates via [`KakSynthesizer`], and replaces the block
+//! atomically via [`CircuitTransaction::replace_sequence`] **only when** KAK strictly reduces
+//! the two-qubit gate count (`result.cx_count < block_two_q_count`).
+
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+use crate::gate_catalog::GateCatalog;
+use crate::ir::circuit::Circuit;
+use crate::ir::edge::DependencyKind;
+use crate::ir::graph::CircuitGraph;
+use crate::ir::node::OperationId;
+use crate::ir::operation::Operation;
+use crate::ir::parameter::ParameterExpr;
+use crate::ir::rewrite::{check_convexity, CircuitTransaction};
+use crate::ir::wire::{QubitId, WireId};
+use crate::quantum::gate_matrix::{
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_swap, matrix_sx, matrix_u3,
+    Matrix2x2, Matrix4x4,
+};
+use crate::quantum::parameter::Angle;
+use crate::synthesis::kak::{
+    KakCxDirection, KakSynthesizer, DEFAULT_KAK_UNITARY_TOLERANCE,
+    DEFAULT_KAK_VERIFICATION_TOLERANCE, DEFAULT_KAK_WEYL_TOLERANCE,
+};
+use crate::target::model::Target;
+use crate::target::operation::PhysicalQubitId;
+use crate::translation::rules::check_operation_legality_with_exprs;
+
+/// Configuration for [`KakResynthesisPass`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct KakResynthesisConfig {
+    /// Unitarity check tolerance for $4 \times 4$ block matrices.
+    pub unitary_tolerance: f64,
+    /// Weyl coordinate threshold for 0/1/2/3-CX classification.
+    pub weyl_tolerance: f64,
+    /// Fail-closed max-element matrix equivalence tolerance.
+    pub verification_tolerance: f64,
+    /// Runtime symbol environment for evaluating parameterized operations.
+    pub symbol_env: HashMap<String, f64>,
+}
+
+impl Default for KakResynthesisConfig {
+    fn default() -> Self {
+        Self {
+            unitary_tolerance: DEFAULT_KAK_UNITARY_TOLERANCE,
+            weyl_tolerance: DEFAULT_KAK_WEYL_TOLERANCE,
+            verification_tolerance: DEFAULT_KAK_VERIFICATION_TOLERANCE,
+            symbol_env: HashMap::new(),
+        }
+    }
+}
+
+/// Telemetry collected during a [`KakResynthesisPass`] execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KakResynthesisStats {
+    /// Total multi-CX contiguous 2-qubit blocks examined.
+    pub blocks_examined: usize,
+    /// Number of blocks successfully replaced with fewer CX gates.
+    pub blocks_resynthesized: usize,
+    /// Total `cx` gates in the circuit before resynthesis.
+    pub cx_before: usize,
+    /// Total `cx` gates in the circuit after resynthesis.
+    pub cx_after: usize,
+    /// Total operations removed across replaced blocks.
+    pub operations_removed: usize,
+    /// Total operations inserted across replaced blocks.
+    pub operations_added: usize,
+    /// Number of non-zero circuit global phase adjustments applied.
+    pub global_phase_adjustments: usize,
+    /// Blocks skipped because KAK did not strictly reduce two-qubit gate count.
+    pub blocks_skipped_no_gain: usize,
+    /// Blocks skipped because target coupling, direction, or 1Q basis was unsupported.
+    pub blocks_skipped_illegal: usize,
+    /// Blocks rolled back due to failed KAK synthesis/verification or convexity checks.
+    pub blocks_failed_verification: usize,
+}
+
+impl KakResynthesisStats {
+    /// Returns the net `cx` reduction (`cx_before.saturating_sub(cx_after)`).
+    #[inline]
+    pub fn net_cx_reduction(&self) -> isize {
+        self.cx_before as isize - self.cx_after as isize
+    }
+}
+
+/// Target-aware post-routing two-qubit block consolidation and KAK resynthesis pass.
+#[derive(Clone, Debug)]
+pub struct KakResynthesisPass {
+    config: KakResynthesisConfig,
+}
+
+impl Default for KakResynthesisPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KakResynthesisPass {
+    /// Creates a new KAK resynthesis pass with default strict tolerances.
+    pub fn new() -> Self {
+        Self {
+            config: KakResynthesisConfig::default(),
+        }
+    }
+
+    /// Creates a new KAK resynthesis pass with custom configuration.
+    pub fn with_config(config: KakResynthesisConfig) -> Self {
+        Self { config }
+    }
+
+    /// Executes KAK two-qubit block consolidation on `circuit` respecting all `target` legality
+    /// and directionality rules.
+    pub fn run(
+        &self,
+        circuit: &mut Circuit,
+        target: &Target,
+    ) -> Result<KakResynthesisStats, String> {
+        let mut stats = KakResynthesisStats {
+            cx_before: count_cx_gates(circuit),
+            ..Default::default()
+        };
+
+        let mut tx = CircuitTransaction::begin(circuit);
+        let mut skipped_seed_2q_ids: HashSet<OperationId> = HashSet::new();
+
+        // Fixed-point loop: each accepted replacement strictly decreases 2Q gate count by >= 1,
+        // guaranteeing deterministic termination.
+        loop {
+            let ordered_nodes =
+                tx.circuit().graph.ordered_nodes().map_err(|e| {
+                    format!("failed to order DAG nodes during KAK resynthesis: {e}")
+                })?;
+
+            let mut topo_pos: HashMap<OperationId, usize> =
+                HashMap::with_capacity(ordered_nodes.len());
+            for (idx, n) in ordered_nodes.iter().enumerate() {
+                topo_pos.insert(n.id, idx);
+            }
+
+            let mut replaced_any = false;
+
+            for node in &ordered_nodes {
+                if skipped_seed_2q_ids.contains(&node.id) {
+                    continue;
+                }
+
+                // Seed collection from an eligible 2-qubit unitary gate.
+                let (q_a, q_b) = match extract_two_qubit_pair(&node.operation) {
+                    Some(pair) => pair,
+                    None => continue,
+                };
+                let (local_0, local_1) = if q_a.0 < q_b.0 {
+                    (q_a, q_b)
+                } else {
+                    (q_b, q_a)
+                };
+
+                let Some(mut block_ids) = collect_maximal_convex_2q_block(
+                    &tx.circuit().graph,
+                    node.id,
+                    local_0,
+                    local_1,
+                    &self.config.symbol_env,
+                ) else {
+                    skipped_seed_2q_ids.insert(node.id);
+                    continue;
+                };
+
+                block_ids.sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
+
+                // Count 2Q unitary gates in the collected block and check >= 2.
+                let mut block_2q_ids = Vec::new();
+                for &id in &block_ids {
+                    if let Some(n) = tx.circuit().graph.get_node(id) {
+                        if n.operation.qubits().len() == 2 {
+                            block_2q_ids.push(id);
+                        }
+                    }
+                }
+                let block_2q_count = block_2q_ids.len();
+                if block_2q_count < 2 {
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                stats.blocks_examined += 1;
+
+                // Verify DAG convexity before synthesis/replacement.
+                if check_convexity(&tx.circuit().graph, &block_ids).is_err() {
+                    stats.blocks_failed_verification += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                // Query Target for legal CX direction and common 1Q synthesis basis.
+                let p0 = PhysicalQubitId(local_0.0 as u32);
+                let p1 = PhysicalQubitId(local_1.0 as u32);
+                let direction = if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
+                    KakCxDirection::C0T1
+                } else if target.check_operand_legality("cx", &[p1, p0]).is_ok() {
+                    KakCxDirection::C1T0
+                } else {
+                    stats.blocks_skipped_illegal += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                };
+
+                let Some(common_basis) = target
+                    .supported_single_qubit_bases(p0)
+                    .into_iter()
+                    .find(|b| b.is_supported_by(target, p1))
+                else {
+                    stats.blocks_skipped_illegal += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                };
+
+                // Accumulate exact 4x4 block unitary in topological left-multiplication order.
+                let Some(block_unitary) = accumulate_block_matrix(
+                    &tx.circuit().graph,
+                    &block_ids,
+                    local_0,
+                    local_1,
+                    &self.config.symbol_env,
+                ) else {
+                    stats.blocks_failed_verification += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                };
+
+                let synth = KakSynthesizer::new()
+                    .with_unitary_tolerance(self.config.unitary_tolerance)
+                    .with_weyl_tolerance(self.config.weyl_tolerance)
+                    .with_verification_tolerance(self.config.verification_tolerance)
+                    .with_one_qubit_basis(common_basis);
+
+                let Ok(kak_res) = synth.synthesize(&block_unitary, local_0, local_1, direction)
+                else {
+                    stats.blocks_failed_verification += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                };
+
+                // Only replace if KAK strictly reduces 2Q gate count.
+                if kak_res.cx_count >= block_2q_count {
+                    stats.blocks_skipped_no_gain += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                // Verify every emitted operation is legal on `target` before committing.
+                if !all_operations_legal(target, &kak_res.operations) {
+                    stats.blocks_skipped_illegal += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                let rem_count = block_ids.len();
+                let add_count = kak_res.operations.len();
+                let phase_rad = kak_res.global_phase.angle().radians();
+
+                if tx.replace_sequence(&block_ids, kak_res.operations).is_err() {
+                    stats.blocks_failed_verification += 1;
+                    for id in block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                let norm_phase = phase_rad.rem_euclid(2.0 * PI);
+                let is_zero_phase = norm_phase <= self.config.verification_tolerance
+                    || (2.0 * PI - norm_phase) <= self.config.verification_tolerance;
+                if !is_zero_phase {
+                    tx.add_global_phase(ParameterExpr::constant(norm_phase));
+                    stats.global_phase_adjustments += 1;
+                }
+
+                stats.blocks_resynthesized += 1;
+                stats.operations_removed += rem_count;
+                stats.operations_added += add_count;
+
+                // New operations were allocated; clear skipped set so adjacent blocks can coalesce.
+                skipped_seed_2q_ids.clear();
+                replaced_any = true;
+                break;
+            }
+
+            if !replaced_any {
+                break;
+            }
+        }
+
+        if stats.blocks_resynthesized > 0 {
+            tx.commit()
+                .map_err(|e| format!("KAK resynthesis transaction commit failed: {e}"))?;
+        } else {
+            tx.rollback();
+        }
+
+        stats.cx_after = count_cx_gates(circuit);
+        Ok(stats)
+    }
+}
+
+/// Returns `(q0, q1)` if `op` is an eligible unitary 2-qubit gate on distinct qubits.
+fn extract_two_qubit_pair(op: &Operation) -> Option<(QubitId, QubitId)> {
+    match op {
+        Operation::Gate { qubits, .. } if qubits.len() == 2 && qubits[0] != qubits[1] => {
+            Some((qubits[0], qubits[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a node is an eligible unitary gate acting solely within `{local_0, local_1}` with no
+/// classical dependencies/hazards and finite parameters.
+fn is_eligible_block_node(
+    graph: &CircuitGraph,
+    id: OperationId,
+    local_0: QubitId,
+    local_1: QubitId,
+    symbol_env: &HashMap<String, f64>,
+) -> bool {
+    let Some(node) = graph.get_node(id) else {
+        return false;
+    };
+
+    // Reject any node with classical dependencies or hazards (RAW/WAR/WAW).
+    for (_, dep) in graph.predecessors(id) {
+        if matches!(
+            dep.kind,
+            DependencyKind::ClassicalRaw
+                | DependencyKind::ClassicalWar
+                | DependencyKind::ClassicalWaw
+        ) || !matches!(dep.wire, WireId::Quantum(_))
+        {
+            return false;
+        }
+    }
+    for (_, dep) in graph.successors(id) {
+        if matches!(
+            dep.kind,
+            DependencyKind::ClassicalRaw
+                | DependencyKind::ClassicalWar
+                | DependencyKind::ClassicalWaw
+        ) || !matches!(dep.wire, WireId::Quantum(_))
+        {
+            return false;
+        }
+    }
+
+    match &node.operation {
+        Operation::Gate {
+            gate_name,
+            qubits,
+            parameters,
+        } => {
+            // Finite parameter check
+            let mut eval_params = Vec::with_capacity(parameters.len());
+            for p in parameters {
+                let Ok(val) = p.eval(symbol_env) else {
+                    return false;
+                };
+                if !val.is_finite() {
+                    return false;
+                }
+                eval_params.push(val);
+            }
+
+            match qubits.len() {
+                1 => {
+                    let q = qubits[0];
+                    (q == local_0 || q == local_1)
+                        && eval_1q_matrix(gate_name, &eval_params).is_some()
+                }
+                2 => {
+                    let q0 = qubits[0];
+                    let q1 = qubits[1];
+                    q0 != q1
+                        && ((q0 == local_0 && q1 == local_1) || (q0 == local_1 && q1 == local_0))
+                        && eval_2q_matrix(gate_name, q0, q1, local_0, local_1).is_some()
+                }
+                _ => false,
+            }
+        }
+        Operation::Barrier { .. }
+        | Operation::Measure { .. }
+        | Operation::Reset { .. }
+        | Operation::Classical { .. } => false,
+    }
+}
+
+/// Collects a maximal convex contiguous 2-qubit block on `{local_0, local_1}` seeded at `seed_id`.
+fn collect_maximal_convex_2q_block(
+    graph: &CircuitGraph,
+    seed_id: OperationId,
+    local_0: QubitId,
+    local_1: QubitId,
+    symbol_env: &HashMap<String, f64>,
+) -> Option<Vec<OperationId>> {
+    if !is_eligible_block_node(graph, seed_id, local_0, local_1, symbol_env) {
+        return None;
+    }
+
+    let mut block_set: HashSet<OperationId> = HashSet::new();
+    block_set.insert(seed_id);
+
+    // 1. Absorb contiguous 1Q gates immediately preceding `seed_id` on `local_0` and `local_1`.
+    for wire_q in [local_0, local_1] {
+        let mut curr = seed_id;
+        while let Some(pred_id) = direct_quantum_predecessor(graph, curr, wire_q) {
+            if block_set.contains(&pred_id) {
+                break;
+            }
+            let Some(pred_node) = graph.get_node(pred_id) else {
+                break;
+            };
+            if pred_node.operation.qubits().len() != 1
+                || !is_eligible_block_node(graph, pred_id, local_0, local_1, symbol_env)
+            {
+                break;
+            }
+            block_set.insert(pred_id);
+            curr = pred_id;
+        }
+    }
+
+    // 2. Grow forward along `local_0` and `local_1`, absorbing 1Q gates and matching 2Q gates
+    // on `{local_0, local_1}` whenever both frontiers meet at the exact same 2Q node.
+    let mut tail_0 = seed_id;
+    let mut tail_1 = seed_id;
+
+    loop {
+        let mut progressed = false;
+
+        while let Some(succ_0) = direct_quantum_successor(graph, tail_0, local_0) {
+            if block_set.contains(&succ_0) {
+                break;
+            }
+            let Some(succ_node) = graph.get_node(succ_0) else {
+                break;
+            };
+            if succ_node.operation.qubits().len() == 1
+                && is_eligible_block_node(graph, succ_0, local_0, local_1, symbol_env)
+            {
+                block_set.insert(succ_0);
+                tail_0 = succ_0;
+                progressed = true;
+            } else {
+                break;
+            }
+        }
+
+        while let Some(succ_1) = direct_quantum_successor(graph, tail_1, local_1) {
+            if block_set.contains(&succ_1) {
+                break;
+            }
+            let Some(succ_node) = graph.get_node(succ_1) else {
+                break;
+            };
+            if succ_node.operation.qubits().len() == 1
+                && is_eligible_block_node(graph, succ_1, local_0, local_1, symbol_env)
+            {
+                block_set.insert(succ_1);
+                tail_1 = succ_1;
+                progressed = true;
+            } else {
+                break;
+            }
+        }
+
+        let next_0 = direct_quantum_successor(graph, tail_0, local_0);
+        let next_1 = direct_quantum_successor(graph, tail_1, local_1);
+        if let (Some(n0), Some(n1)) = (next_0, next_1) {
+            if n0 == n1
+                && !block_set.contains(&n0)
+                && is_eligible_block_node(graph, n0, local_0, local_1, symbol_env)
+            {
+                block_set.insert(n0);
+                tail_0 = n0;
+                tail_1 = n0;
+                progressed = true;
+            }
+        }
+
+        if !progressed {
+            break;
+        }
+    }
+
+    Some(block_set.into_iter().collect())
+}
+
+fn direct_quantum_successor(
+    graph: &CircuitGraph,
+    node_id: OperationId,
+    qubit: QubitId,
+) -> Option<OperationId> {
+    let wire = WireId::Quantum(qubit);
+    let mut succ = None;
+    for (succ_id, dep) in graph.successors(node_id) {
+        if dep.wire == wire {
+            if succ.is_some() {
+                return None;
+            }
+            succ = Some(succ_id);
+        }
+    }
+    succ
+}
+
+fn direct_quantum_predecessor(
+    graph: &CircuitGraph,
+    node_id: OperationId,
+    qubit: QubitId,
+) -> Option<OperationId> {
+    let wire = WireId::Quantum(qubit);
+    let mut pred = None;
+    for (pred_id, dep) in graph.predecessors(node_id) {
+        if dep.wire == wire {
+            if pred.is_some() {
+                return None;
+            }
+            pred = Some(pred_id);
+        }
+    }
+    pred
+}
+
+fn eval_1q_matrix(name: &str, params: &[f64]) -> Option<Matrix2x2> {
+    if name.eq_ignore_ascii_case("sx") && params.is_empty() {
+        return Some(matrix_sx());
+    }
+    if (name.eq_ignore_ascii_case("u3") || name.eq_ignore_ascii_case("u")) && params.len() == 3 {
+        return Some(matrix_u3(
+            Angle::from_radians(params[0]),
+            Angle::from_radians(params[1]),
+            Angle::from_radians(params[2]),
+        ));
+    }
+    let sig = GateCatalog::lookup(name)?;
+    if !sig.is_single_qubit() || sig.parameter_count != params.len() {
+        return None;
+    }
+    GateCatalog::matrix_for_gate_1q(sig.id, params)
+}
+
+fn eval_2q_matrix(
+    name: &str,
+    q_a: QubitId,
+    q_b: QubitId,
+    local_0: QubitId,
+    local_1: QubitId,
+) -> Option<Matrix4x4> {
+    if name.eq_ignore_ascii_case("cx") {
+        if q_a == local_0 && q_b == local_1 {
+            Some(matrix_cx_c0_t1())
+        } else if q_a == local_1 && q_b == local_0 {
+            Some(matrix_cx_c1_t0())
+        } else {
+            None
+        }
+    } else if name.eq_ignore_ascii_case("cz") {
+        Some(matrix_cz())
+    } else if name.eq_ignore_ascii_case("swap") {
+        Some(matrix_swap())
+    } else {
+        None
+    }
+}
+
+fn accumulate_block_matrix(
+    graph: &CircuitGraph,
+    ordered_block_ids: &[OperationId],
+    local_0: QubitId,
+    local_1: QubitId,
+    symbol_env: &HashMap<String, f64>,
+) -> Option<Matrix4x4> {
+    let mut acc = Matrix4x4::identity();
+    for &id in ordered_block_ids {
+        let node = graph.get_node(id)?;
+        let Operation::Gate {
+            gate_name,
+            qubits,
+            parameters,
+        } = &node.operation
+        else {
+            return None;
+        };
+
+        let mut params = Vec::with_capacity(parameters.len());
+        for p in parameters {
+            let val = p.eval(symbol_env).ok()?;
+            if !val.is_finite() {
+                return None;
+            }
+            params.push(val);
+        }
+
+        let op_mat = match qubits.len() {
+            1 => {
+                let m2 = eval_1q_matrix(gate_name, &params)?;
+                if qubits[0] == local_0 {
+                    kron_2x2(&Matrix2x2::identity(), &m2)
+                } else if qubits[0] == local_1 {
+                    kron_2x2(&m2, &Matrix2x2::identity())
+                } else {
+                    return None;
+                }
+            }
+            2 => eval_2q_matrix(gate_name, qubits[0], qubits[1], local_0, local_1)?,
+            _ => return None,
+        };
+        acc = op_mat.matmul(&acc);
+    }
+    Some(acc)
+}
+
+fn all_operations_legal(target: &Target, operations: &[Operation]) -> bool {
+    for op in operations {
+        let phys: Vec<PhysicalQubitId> = op
+            .qubits()
+            .iter()
+            .map(|q| PhysicalQubitId(q.0 as u32))
+            .collect();
+        if check_operation_legality_with_exprs(target, op.name(), &phys, op.parameters()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn count_cx_gates(circuit: &Circuit) -> usize {
+    circuit
+        .graph
+        .nodes()
+        .filter(|n| n.operation.name().eq_ignore_ascii_case("cx"))
+        .count()
+}
