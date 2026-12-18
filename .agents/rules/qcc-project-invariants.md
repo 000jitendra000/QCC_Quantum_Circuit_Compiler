@@ -78,29 +78,25 @@ Every agent session working on the **QCC (Quantum Circuit Compiler)** codebase m
 
 ---
 
-## 5. Engineering Governance & Execution Boundary (Roadmap v3.1)
+## 5. Engineering Governance, `v0.4.0+` Baseline & Two-Tier Verification
 
 1. **Stable Rust Toolchain**:
    - Implement strictly in stable Rust. No nightly features, no unverified unsafe code.
-2. **Authoritative Plan & Superseded History**:
-   - **Roadmap v3.1** (Phases 60–85, Milestones M7–M12) is the authoritative engineering plan.
-   - Phases 1–59 (Milestones M1–M6) are preserved at the **Phase 59 historical checkpoint**.
-   - The previous 105-phase roadmap (old Phases 60–105) is **superseded** and must never be used to select future tasks.
-   - When asked to continue QCC, the default next task is **M7 Session 1 — Contract and manifest-first Rust work**.
-3. **Strict Task & Milestone Bounding**:
-   - Work on one defined task/session at a time; check every task against the active v3.1 roadmap and `docs/project-state/progress.md`.
-   - Do not invent phases, milestones, features, or parallel project directions.
-   - Do not skip acceptance gates: do not begin M8 before M7/v0.2 acceptance; do not begin M10 optimizer improvements before benchmark evidence identifies a concrete gap; M11 hardware profiles are optional and require a documented go/no-go review after M10.
-   - Noise simulation, density-matrix simulation, dynamic CFG execution, KAK, MPS, and remote provider adapters remain deferred unless explicitly requested by the user.
-   - Do not modify established architectural contracts or historical decisions without explicit review, and do not push commits unless explicitly requested.
-4. **M7 Independent Oracle & Manifest Rules**:
-   - The first Rust implementation deliverable in M7 is a versioned, machine-readable compilation manifest generated directly from actual compiler result data (never reconstructed from terminal stdout).
-   - Qiskit and Python tooling live exclusively in `tools/independent_oracle/` for development/CI; **never** add Qiskit/Python as a dependency of `qcc-core` or normal Rust execution.
-   - The oracle must independently construct the logical reference and must **never** call QCC's own equivalence checker to establish oracle pass/fail. Keep semantic verification separate from Qiskit's transpiler cost comparison.
-   - Test actual QCC-emitted OpenQASM 3 against the pinned Qiskit importer; never silently drop phase or operations on unsupported constructs.
-   - Keep common-global-phase semantic equivalence authoritative, and keep the strict phase-accounting diagnostic informational until independently substantiated (`PASS`, `MISMATCH`, or `UNVERIFIED`).
-5. **Exit Gates & Checkpoints**:
-   - M7 (Phases 60–70) executes as **five implementation sessions** (Sessions 1–5) while preserving Phase IDs 60–70 for traceability.
-   - A session or phase is not complete until its explicit exit gate passes with automated test proof.
-   - Update `docs/project-state/progress.md` only with verified test evidence.
+2. **Authoritative Baseline (`v0.4.0+`) & Superseded History**:
+   - Phases 1–59 (M1–M6) and Roadmap v3.1 baseline capabilities through `v0.4.0+` are shipped and preserved cleanly:
+     - Independent Qiskit oracle (`tools/independent_oracle/`, dev/CI only), per-pass diagnostics (M8), multi-candidate routing (M9), logical SWAP elision (ADR-0006), pure-Rust post-routing KAK resynthesis (`default: true`, ADR-0007), 27q–127q Grid/Heavy-Hex presets, the isolated `crates/qcc-python/` PyO3 + Qiskit 2.6 plugin (ADR-0008), and WP10/WP11 routing/optimizer speedups.
+   - The old 105-phase roadmap (`docs/source/original-roadmap.docx` Phases 60–105) remains **superseded** and must never be used to select future tasks.
+   - Check `docs/project-state/progress.md` and the user's explicit request to determine the active work package or milestone unit.
+3. **Strict Scope & Isolation Boundaries**:
+   - Work on one defined work package/task at a time; do not invent unrelated features or parallel project directions.
+   - Noise simulation, density-matrix simulation, dynamic CFG execution (mid-circuit measurement collapse/trajectories), MPS, and remote provider adapters remain deferred unless explicitly requested by the user.
+   - **Pure-Rust Root Isolation**: Root `qcc` must remain 100% pure Rust with zero Python, PyO3, or Qiskit runtime/build dependencies. Python bindings belong exclusively in `crates/qcc-python/`, and verification oracle tooling belongs exclusively in `tools/independent_oracle/` (never called inside normal Rust compilation paths, and never calling QCC's internal equivalence checker to determine oracle pass/fail).
+   - Do not modify established architectural contracts or historical decisions (Phases 1–59, ADR-0001..ADR-0008) without explicit review, and do not push commits unless explicitly requested.
+4. **Oracle & Phase Verification Rules**:
+   - Emitted manifests must be generated directly from actual compiler result data (`CompilationResult`), never reconstructed from terminal stdout.
+   - Keep common-global-phase semantic equivalence authoritative, enforce ADR-0001 clean ancillas across the full $2^{n_{\text{phys}}}$ physical state, and handle unsupported QASM constructs transparently without silently dropping phases or operations.
+5. **Two-Tier Verification & Exit Gates**:
+   - **Tier 1 — Fast Iteration Gate (Default for all intermediate phases / work packages)**: Run `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, and **targeted tests** for touched modules (plus `pytest` only when `crates/qcc-python/` changes). Do **NOT** run the full 42-binary `cargo test` suite, `cargo doc`, `ci_check.py --stage core`, or `ci_check.py --stage campaign` during intermediate phases unless explicitly requested; note clearly when Tier 2 is deferred to milestone end.
+   - **Tier 2 — Full Milestone / Release Gate (Run once at milestone end or before tagging/pushing a release)**: Run full `cargo test --offline`, `cargo doc --no-deps`, `crates/qcc-python` `maturin` + `pytest`, `ci_check.py --stage core`, and `ci_check.py --stage campaign`.
+   - A work package or milestone is not complete until its applicable tier gate passes with verified command output. Update `docs/project-state/progress.md` only with verified evidence.
 

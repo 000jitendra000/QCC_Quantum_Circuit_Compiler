@@ -2,36 +2,23 @@
 
 Welcome to the **QCC (Quantum Circuit Compiler)** codebase.
 
-QCC is a high-rigor Rust compiler engineering project. **Phases 1 through 59 (Milestones M1–M6)** are completed historical baseline work preserved at the **Phase 59 integrated compilation pipeline checkpoint**. The previous 105-phase roadmap (old Phases 60–105) is **superseded** and must not be used to select future work.
+QCC is a high-rigor Rust compiler engineering project. **Phases 1 through 59 (Milestones M1–M6)** and the **`v0.4.0+` Roadmap v3.1 continuation** are shipped on `main` (including the independent Qiskit verification oracle, per-pass diagnostics, multi-candidate routing, logical SWAP elision [ADR-0006], pure-Rust post-routing KAK resynthesis enabled by default [ADR-0007], 27q–127q Grid/Heavy-Hex presets, the isolated `crates/qcc-python/` PyO3 + Qiskit 2.6 plugin [ADR-0008], and WP10/WP11 routing/optimizer speedups). The previous 105-phase roadmap (old Phases 60–105) is **superseded** and must not be used to select future work.
 
-The active engineering plan is **Roadmap v3.1** (`QCC_Quantum_Circuit_Compiler_Engineering_Roadmap_v3.1.docx`, 12 November 2026), covering **Phases 60–85 (Milestones M7–M12)**:
-- **M7 — Independent Verification Oracle v0.2 (Phases 60–70)** *(First priority; executed in 5 implementation sessions)*
-- **M8 — Compiler Introspection and Diagnostics (Phases 71–73)**
-- **M9 — Multi-Candidate Routing Improvements (Phases 74–77)**
-- **M10 — Evidence-Selected Optimizer Improvements (Phases 78–81)**
-- **Optional M11 — Bounded Hardware Profiles (Phases 82–84; optional, requires explicit go/no-go review after M10)**
-- **M12 — Integrated Upgrade Acceptance (Phase 85)**
-
-**Default Next Task**: When asked to continue QCC, the default next task is **M7 Session 1 — Contract and manifest-first Rust work** (not Phase 60 interpreted in isolation, and never a continuation of the superseded 105-phase roadmap).
-
-Every future agent session must treat this document and the associated documentation in `docs/` and `.agents/` as the authoritative source of truth.
+Check [`docs/project-state/progress.md`](./docs/project-state/progress.md) and the user's explicit request for the active work package or milestone unit. Every future agent session must treat this document and the associated documentation in `docs/` and `.agents/` as the authoritative source of truth.
 
 ---
 
-## Mandatory Roadmap Governance Rules (Prevent Roadmap Drift)
+## Mandatory Governance Rules (Prevent Scope & Roadmap Drift)
 
-1. **v3.1 Is Authoritative**: The v3.1 roadmap is the authoritative engineering plan for all work beyond Phase 59.
+1. **v0.4.0+ Baseline & Active Plan**: Select tasks from the current [`docs/project-state/progress.md`](./docs/project-state/progress.md) state, active ADRs (`docs/decisions/`), and user-authorized work packages (with [`docs/roadmap/phases-060-085.md`](./docs/roadmap/phases-060-085.md) as the Roadmap v3.1 reference).
 2. **Old 105-Phase Roadmap Is Superseded**: The old 105-phase roadmap (old Phases 60–105) is superseded and must not be used to select future tasks.
 3. **No Invented Scope**: Do not invent phases, milestones, features, or parallel project directions.
-4. **One Defined Unit at a Time**: Work on one defined task/session at a time (M7 uses **5 sessions** rather than 11 isolated commits; retain Phase IDs 60–70 for traceability).
-5. **Check Active Plan Before Acting**: Before proposing or implementing a task, check it against the active v3.1 roadmap (`docs/roadmap/phases-060-085.md`) and the current checkpoint (`docs/project-state/progress.md`).
-6. **Never Skip Acceptance Gates**: Do not proceed past a session/phase boundary without verified exit-gate evidence.
-7. **M7/v0.2 First**: Do not begin M8 (or routing, optimizer, or hardware profile work) before **M7/v0.2** has passed its acceptance gate.
-8. **Evidence-Selected Optimization**: Do not begin M10 optimizer improvements before M7/M9 benchmark evidence identifies a concrete gap.
-9. **Optional M11 Go/No-Go**: M11 bounded hardware profiles are optional and require a documented go/no-go decision after M10.
-10. **Explicitly Deferred Scope**: Noise simulation, density-matrix simulation, dynamic CFG execution (mid-circuit measurement collapse/trajectories), KAK, MPS, and remote provider adapters remain deferred unless the user explicitly changes the project direction.
-11. **Preserve Established Contracts**: Do not modify established architecture contracts or historical decisions (Phases 1–59, ADR-0001, ADR-0002) without explicit review.
-12. **No Unrequested Pushes**: Do not push commits unless the user explicitly requests it.
+4. **One Defined Unit at a Time**: Execute one well-bounded work package or milestone unit at a time.
+5. **Pure-Rust Root Isolation**: Root `qcc` must remain 100% pure Rust (Python bindings live only in `crates/qcc-python/`, and independent verification oracle scripts live only in `tools/independent_oracle/`).
+6. **Never Skip Tier Gates**: Do not mark a work package or milestone done without passing its applicable verification tier (Tier 1 for intermediate work packages; Tier 2 for milestone end / release gating).
+7. **Explicitly Deferred Scope**: Noise simulation, density-matrix simulation, dynamic CFG execution (mid-circuit measurement collapse/trajectories), MPS, and remote provider adapters remain deferred unless the user explicitly changes the project direction.
+8. **Preserve Established Contracts**: Do not modify established architecture contracts or historical decisions (Phases 1–59, ADR-0001..ADR-0008) without explicit review.
+9. **No Unrequested Pushes**: Do not push commits unless the user explicitly requests it.
 
 ---
 
@@ -60,7 +47,9 @@ Every future agent session must treat this document and the associated documenta
    - Never call QccIR "Microsoft QIR".
    - Qiskit/Python belong in `tools/independent_oracle/` as optional dev/CI tooling only; never add Qiskit/Python as a `qcc-core` or normal Rust runtime dependency.
 5. **Write Tests and Documentation**: Every session/phase requires automated tests (unit, property, golden, fault-injection where applicable) and rustdoc comments on public items.
-6. **Run Verification Commands**: Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (plus oracle checks once M7 tooling is added). All must pass with zero errors and zero warnings.
+6. **Run Two-Tier Verification Commands**:
+   - **Tier 1 — Fast Iteration Gate (Default for intermediate phases / work packages)**: Run `cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, and targeted `cargo test --offline` suites covering the touched modules (plus `pytest` only when `crates/qcc-python/` changes). Skip the full 42-binary `cargo test` suite, `cargo doc`, `ci_check.py --stage core`, and `ci_check.py --stage campaign` unless explicitly requested, and note in the report that Tier 2 is deferred to release gating.
+   - **Tier 2 — Full Milestone / Release Gate (Once at milestone end or before tagging/pushing a release)**: Run full `cargo test --offline`, `cargo doc --no-deps`, `crates/qcc-python` `maturin` + `pytest`, `ci_check.py --stage core`, and `ci_check.py --stage campaign`. All executed commands must pass with zero errors and zero warnings.
 7. **Update Progress Ledger Only With Evidence**: Update [`docs/project-state/progress.md`](./docs/project-state/progress.md) only after test output proves the session/phase exit gate is met.
 8. **Report Incomplete Work Honestly**: If an exit gate fails, a correctness-critical bug surfaces, or a dependency is unresolved, stop and report it candidly.
 9. **Follow the Standard Execution Workflow**: Always follow [`.agents/workflows/qcc-phase-execution.md`](./.agents/workflows/qcc-phase-execution.md).

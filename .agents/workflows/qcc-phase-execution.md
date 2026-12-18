@@ -5,11 +5,8 @@ description: Step-by-step workflow for implementing and verifying QCC Roadmap v3
 # QCC Phase & Session Execution Workflow
 
 > [!NOTE]
-> **Active Engineering Plan (Roadmap v3.1)**:
-> Phases 1–59 (Milestones M1–M6) are preserved at the **Phase 59 checkpoint**. The previous 105-phase roadmap (old Phases 60–105) is **superseded**.
-> Active continuation follows **Roadmap v3.1 (Phases 60–85, Milestones M7–M12)**, starting with **M7 — Independent Verification Oracle v0.2** executed in **five implementation sessions**.
->
-> **Default Next Task**: **M7 Session 1 — Contract and manifest-first Rust work**.
+> **Active Baseline (`v0.4.0+`) & Engineering Plan (Roadmap v3.1+)**:
+> Phases 1–59 (M1–M6) and Roadmap v3.1 Phases 60–85 (M7–M12) up through `v0.4.0+` are complete and preserved cleanly. Current active capabilities include pure-Rust post-routing KAK resynthesis (`default: true`, ADR-0007), 27q–127q Grid/Heavy-Hex presets, the isolated `crates/qcc-python/` PyO3 + Qiskit 2.6 plugin (`ADR-0008`; root `qcc` stays 100% pure Rust), and WP10/WP11 routing and batched-rewrite optimizations. Check [`docs/project-state/progress.md`](../../docs/project-state/progress.md) and the user's explicit task prompt for the next active work package or milestone unit.
 
 This workflow governs the execution of any implementation session or phase in the **QCC (Quantum Circuit Compiler)** project. Future agent sessions must execute these steps sequentially and adhere strictly to milestone, session, and phase boundaries.
 
@@ -41,9 +38,9 @@ For **Milestone M7 (Independent Verification Oracle v0.2)**, Phase IDs `60`–`7
 
 ## Step 1: Identify Active Unit & Verify Governance Boundaries
 
-1. Confirm the active unit requested by the user. If the user asks to continue QCC without specifying a unit, check [`docs/project-state/progress.md`](../../docs/project-state/progress.md); at the Phase 59 checkpoint, the default next task is **M7 Session 1**.
-2. Locate the specification in `docs/roadmap/`:
-   - Active continuation (Phases 60–85 / M7–M12): [`docs/roadmap/phases-060-085.md`](../../docs/roadmap/phases-060-085.md)
+1. Confirm the active work package or milestone unit requested by the user, inspecting [`docs/project-state/progress.md`](../../docs/project-state/progress.md) and recent commits for the current `v0.4.0+` baseline.
+2. Locate the relevant specification or ADR in `docs/roadmap/` or `docs/decisions/`:
+   - Roadmap v3.1 continuation reference (Phases 60–85 / M7–M12): [`docs/roadmap/phases-060-085.md`](../../docs/roadmap/phases-060-085.md)
    - Preserved historical baseline (Phases 1–59 / M1–M6):
      - Phases 1–11: [`docs/roadmap/phases-001-011.md`](../../docs/roadmap/phases-001-011.md)
      - Phases 12–27: [`docs/roadmap/phases-012-027.md`](../../docs/roadmap/phases-012-027.md)
@@ -51,12 +48,10 @@ For **Milestone M7 (Independent Verification Oracle v0.2)**, Phase IDs `60`–`7
      - Phases 37–43: [`docs/roadmap/phases-037-043.md`](../../docs/roadmap/phases-037-043.md)
      - Phases 44–53: [`docs/roadmap/phases-044-053.md`](../../docs/roadmap/phases-044-053.md)
      - Phases 54–59: [`docs/roadmap/phases-054-059.md`](../../docs/roadmap/phases-054-059.md)
-3. Enforce roadmap sequencing guards:
+3. Enforce roadmap governance guards:
    - Never use the superseded 105-phase roadmap (`docs/source/original-roadmap.docx` Phases 60–105).
-   - Do not begin **M8** until **M7/v0.2** has passed its acceptance gate.
-   - Do not begin **M10** optimizer improvements before M7/M9 benchmark evidence identifies a concrete gap.
-   - Do not begin **Optional M11** without an explicit post-M10 go/no-go review.
-   - Never introduce deferred features (noise/density-matrix simulation, dynamic CFG execution, KAK, MPS, provider adapters) unless explicitly requested by the user.
+   - Keep root `qcc` 100% pure Rust (no Python/PyO3/Qiskit runtime or build dependencies outside `crates/qcc-python/` and `tools/independent_oracle/`).
+   - Keep explicitly deferred tracks (noise simulation, density-matrix simulation, dynamic CFG mid-circuit execution/trajectories, MPS, and remote provider adapters) out of scope unless explicitly requested by the user.
 4. Read every field of the relevant phase/session specification: Objective, Prerequisites, Ordered Tasks, Files, Tests, Definition of Done, Failure Modes, and Exit Gate.
 
 ---
@@ -102,32 +97,54 @@ For **Milestone M7 (Independent Verification Oracle v0.2)**, Phase IDs `60`–`7
 
 ---
 
-## Step 7: Run Mandatory Verification Pipeline
+## Step 7 & Step 8: Two-Tier Verification Policy
 
-Execute the standard Rust verification checks (and oracle checks once `tools/independent_oracle/` exists):
+Verification follows a strict **Two-Tier Verification Policy** so intermediate work packages iterate rapidly without sacrificing full milestone/release rigor:
+
+### Tier 1 — Fast Iteration Gate (Default for ALL Intermediate Phases / Work Packages)
+
+Unless the user explicitly requests a full regression sweep, run **ONLY** formatting, strict Clippy lints, and targeted tests covering the modified modules:
 
 ```bash
 # 1. Formatting check
 cargo fmt --check
 
 # 2. Linter / Clippy with zero warnings
-cargo clippy --all-targets -- -D warnings
+cargo clippy --offline --all-targets -- -D warnings
 
-# 3. Test execution
-cargo test
-
-# 4. Documentation build
-cargo doc --no-deps
+# 3. Targeted Rust tests for the touched crate/module(s)
+cargo test --offline --test <touched_suite>   # or cargo test --offline --lib <module>
 ```
 
-All commands must exit cleanly with code `0`. Note that Rust-only builds and `cargo test` must continue to pass without requiring Python or Qiskit.
+- Run `pytest` (`crates/qcc-python/tests/`) **only** when `crates/qcc-python/` or its FFI contract changes (re-running `cargo fmt --manifest-path crates/qcc-python/Cargo.toml --check` and `cargo clippy --manifest-path crates/qcc-python/Cargo.toml --offline --all-targets -- -D warnings` as well).
+- Do **NOT** run the full 42-binary `cargo test` suite, `cargo doc`, `ci_check.py --stage core`, or `ci_check.py --stage campaign` during intermediate phases unless explicitly requested by the user.
+- If Tier 2 checks are deferred under this policy, state explicitly in your completion report which Tier 1 checks ran and that Tier 2 full-suite regression verification is deferred to milestone end / release gating.
 
----
+### Tier 2 — Full Milestone / Release Gate (Run ONCE at Milestone End or Pre-Release)
 
-## Step 8: Regression Verification
+Run **once** when closing a milestone or before tagging/pushing a release (or when explicitly requested):
 
-1. Confirm all previously implemented suites pass with zero regressions.
-2. If oracle tooling is active, verify no unexplained semantic equivalence failures exist.
+```bash
+# 1. Formatting & strict Clippy (root + Python crate)
+cargo fmt --check
+cargo fmt --manifest-path crates/qcc-python/Cargo.toml --check
+cargo clippy --offline --all-targets -- -D warnings
+cargo clippy --manifest-path crates/qcc-python/Cargo.toml --offline --all-targets -- -D warnings
+
+# 2. Full Rust test & documentation build (must pass without requiring Python/Qiskit)
+cargo test --offline
+cargo doc --no-deps
+
+# 3. Python FFI build + Qiskit plugin tests (when Python tooling is present)
+maturin develop --release --manifest-path crates/qcc-python/Cargo.toml -- --offline
+pytest crates/qcc-python/tests/test_qiskit_plugin.py -v
+
+# 4. Independent Qiskit oracle core & campaign suites
+python3 tools/independent_oracle/ci_check.py --stage core --artifact-dir target/release_oracle_core
+python3 tools/independent_oracle/ci_check.py --stage campaign --benchmark-trials 2 --artifact-dir target/release_oracle_campaign
+```
+
+All executed commands must exit cleanly with code `0`, with zero unexplained semantic equivalence failures.
 
 ---
 
