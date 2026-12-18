@@ -484,9 +484,8 @@ fn is_eligible_block_node(
         } => {
             // Finite parameter check (stack-allocated for <= 4 params)
             let mut param_buf = [0.0f64; 4];
-            let eval_params: &[f64];
             let mut heap_params = Vec::new();
-            if parameters.len() <= 4 {
+            let eval_params: &[f64] = if parameters.len() <= 4 {
                 for (i, p) in parameters.iter().enumerate() {
                     let Ok(val) = p.eval(symbol_env) else {
                         return false;
@@ -496,7 +495,7 @@ fn is_eligible_block_node(
                     }
                     param_buf[i] = val;
                 }
-                eval_params = &param_buf[..parameters.len()];
+                &param_buf[..parameters.len()]
             } else {
                 heap_params.reserve(parameters.len());
                 for p in parameters {
@@ -508,8 +507,8 @@ fn is_eligible_block_node(
                     }
                     heap_params.push(val);
                 }
-                eval_params = &heap_params;
-            }
+                &heap_params
+            };
 
             match qubits.len() {
                 1 => {
