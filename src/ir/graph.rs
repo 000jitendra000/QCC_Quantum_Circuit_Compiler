@@ -556,7 +556,7 @@ impl CircuitGraph {
 
     /// Computes a strictly deterministic topological ordering of all operations in the graph.
     ///
-    /// Uses Kahn's algorithm with a [`BTreeSet`] min-priority queue ordered by [`OperationId`].
+    /// Uses Kahn's algorithm with a [`BinaryHeap`] min-priority queue ordered by [`OperationId`].
     /// Any tie-break is resolved deterministically by operation ID sequence number, guaranteeing
     /// identical output sequences across repeated executions and platforms.
     ///

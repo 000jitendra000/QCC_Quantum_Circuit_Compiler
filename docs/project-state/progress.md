@@ -5,7 +5,7 @@ Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
 Active Roadmap: Roadmap v3.1 (Phases 60–85, Milestones M7–M12 Complete; previous 105-phase roadmap superseded)
-Active Next Task: v0.4.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post-v0.2.0 Optimization & Scaling WP0–WP8 Complete)
+Active Next Task: v0.5.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post-v0.2.0 Optimization & Scaling WP0–WP12 Complete)
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: v0.4.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **v0.4.0 Release Baseline Verified & Tagged**
-- **Latest Accepted Checkpoint**: **WP8b (`v0.4.0`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP8` complete; Milestone M11 skipped).
+- **Active Next Action**: **v0.5.0 Release Baseline Verified & Tagged**
+- **Latest Accepted Checkpoint**: **WP12 (`v0.5.0`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP12` complete; Milestone M11 skipped).
 
 ---
 
@@ -1210,7 +1210,55 @@ Active Next Task: v0.4.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post
 ### WP8b — Default Promotion (`kak_resynthesis = true`), Version Alignment (`0.4.0`) & Tag `v0.4.0`
 - **Completion Date**: 2026-12-17
 - **Status**: Completed & Accepted (Release `v0.4.0`)
-- **Scope**: Promoted `kak_resynthesis` to default `true` (`false` at `-O0` / `O0` unless requested; `--no-kak-resynthesis` opt-out); aligned root `qcc` and `crates/qcc-python` versions to `0.4.0`; updated `ADR-0007`, `README.md`, and `progress.md`; passed all 6 verification gates; committed and tagged `v0.4.0` locally.
+- **Scope**: Promoted `kak_resynthesis` to default `true` (`false` at `-O0` / `O0` unless requested; `--no-kak-resynthesis` opt-out); aligned root `qcc` and `crates/qcc-python` versions to `0.4.0`; updated `ADR-0007`, `README.md`, and `progress.md`; passed all 6 verification gates; committed (`1fafedb`) and tagged `v0.4.0` locally.
+
+---
+
+## Post-v0.4.0 Large-Circuit Performance Overhaul (WP9–WP12 / `v0.5.0`)
+
+### WP9 — Read-Only Stage & Inner-Loop Latency Profiling (`27q` / `65q` / `127q`)
+- **Completion Date**: 2026-12-17
+- **Status**: Completed (Read-Only Profiling)
+- **Key Findings**:
+  - Identified that Stage 3 (`Placement + SABRE`) consumed `85.05%` (`12,172 ms`) of `heavy_hex_127` compile time (`WeightedPlacer`: `7,597.59 ms` / `53.09%`; 6-pass SABRE loop: `5,003.77 ms` / `34.96%` due to per-SWAP `target.combined_coupling_graph()`, `StableDiGraph` mutation inside discarded rounds, per-gate `SabreFrontier` cloning in `LookaheadSet::build`, and `BTreeMap`/`BTreeSet` inner loops).
+  - Identified Stage 1 `O2` (`1,874.74 ms`) and Stage 4.5 `cleanup_consecutive_rotations` (`RotationMergePass` + `OneQubitFusionPass` per-window `StableDiGraph` rebuilds) as the remaining post-routing bottleneck.
+
+### WP10 & WP10b — Flat-Array Placement, Zero-Clone SABRE & Audit Fixes
+- **Completion Date**: 2026-12-18
+- **Status**: Completed & Committed (`7e661fb`)
+- **Key Deliverables**:
+  - Rewrote `WeightedPlacer` (`src/routing/placement/weighted.rs`) using reusable dense `Vec` buffers (`PlacementScratch`) and incremental `logical_affinity` updates without inner-loop `BTreeMap`/`BTreeSet` allocations.
+  - Added `src/routing/sabre/fast.rs` (`FastTargetCache`, `FastIndexedCircuit`, `fast_route_single_pass`, `evaluate_metrics_from_events`, `materialize_routed_circuit`) with flat-array frontiers, epoch-stamped zero-clone `LookaheadSet` traversal, in-place dense layout tracking, and deferred DAG materialization exclusively for the winning forward pass; removed `target.combined_coupling_graph()` from `src/routing/swap_insertion.rs`.
+  - Resolved WP10-Audit items: fixed trailing 0-qubit `Operation::Classical` depth in `evaluate_metrics_from_events`, documented dual-implementation parity in `src/routing/sabre/mod.rs`, added differential parity + hazard + strictly directed target tests (`tests/routing/fast_sabre.rs`), and verified `36/36` byte-identical QASM/layout outputs on Phase 70 (`1,640` Rust tests, `82` Python oracle tests).
+  - Reduced `heavy_hex_127` total CLI compile time from `v0.4.0` to `3,022.27 ms` (`Stage 3 = 465.07 ms`, `Stage 1 = 1,874.74 ms`, `Stage 4.5 = 395.45 ms`).
+
+### WP11 — Batched Stage 1/2/4/4.5 DAG Rewrites & Zero-Clone Scans
+- **Completion Date**: 2026-12-18
+- **Status**: Completed & Committed (`907a1ef`)
+- **Key Deliverables**:
+  - Batched disjoint rewrites into single `CircuitTransaction::replace_sequences_batch` rebuilds with lazy transaction creation across `RotationMergePass`, `OneQubitFusionPass`, `IdentityEliminationPass`, `InverseCancellationPass`, and `KakResynthesisPass`.
+  - Threaded `CircuitMetrics` across `OptimizerPipeline` steps, skipping redundant `validate()` / `CircuitMetrics::compute` / cloning when passes are unmodified.
+  - Optimized `CircuitGraph` (`deterministic_topological_order` via dense `Vec` + `BinaryHeap<Reverse<OperationId>>`, zero-alloc `adjacent_quantum_successor` / `adjacent_quantum_predecessor` / `validate_wire_edges` / `critical_path_depth`, pre-sized `rebuild_from_ordered_nodes`, zero-`HashSet` `<=2q` gate checks in `validation.rs`), added fast-path skips for zero-SWAP `elide_logical_swaps` and all-legal Stage 4 `TwoQubitDirectionCorrector` / `BasisTranslationEngine` passes, and added `tests/optimizer/batched_rewrites.rs`.
+  - Achieved uncontended pure-Rust release compile times of `33.18 ms` (`heavy_hex_27`), `152.75 ms` (`heavy_hex_65`), and `621.72 ms` (`heavy_hex_127`, `23x` vs WP9 `v0.4.0`), passing `1,644 / 1,644` Rust tests, `7 / 7` pytest, and `82 / 82` Python oracle unit tests.
+
+### WP11.5 — Two-Tier Verification Policy & Post-v0.4.0 Rules Refresh
+- **Completion Date**: 2026-12-18
+- **Status**: Completed & Committed (`7c84b00`)
+- **Scope**: Updated `.agents/workflows/qcc-phase-execution.md`, `.agents/rules/qcc-project-invariants.md`, and `AGENTS.md` to establish Tier 1 (fast iteration gate: `fmt`, `clippy`, targeted module tests) vs. Tier 2 (full milestone/release gate: full 42-binary `cargo test`, `cargo doc`, `maturin` + `pytest`, `ci_check.py --stage core`, `ci_check.py --stage campaign`) and refreshed governance rules to the `v0.4.0+` baseline.
+
+### WP12 — Version `0.5.0`, Final In-Process Benchmarks, Tier 2 Release Gate & Tag `v0.5.0`
+- **Completion Date**: 2026-12-18
+- **Status**: Completed & Accepted (Release `v0.5.0`)
+- **Key Deliverables & Evidence**:
+  - Aligned root `qcc` and `crates/qcc-python` (`qcc-py`) package versions to `0.5.0` and rebuilt release artifacts (`qcc 0.5.0`, `qcc-py 0.5.0`).
+  - **Suite 1 (Phase 70, 18 workloads × 5 trials, `qcc-py 0.5.0` vs. Qiskit `2.6.2` O2)**:
+    - `QCC B=1 (KAK ON)` preserved exact `293 CX` (`18/18` PASS, worst error `8.51e-16`), achieving `2.92 ms` median pure Rust (`3.55 ms` Python; `83.45 ms` / `99.13 ms` sum) vs. `14.18 ms` median (`223.88 ms` sum) for Qiskit O2 (`4.86x` / `3.99x` faster median).
+    - `QCC B=4 (KAK ON)` preserved `278 CX` (`18/18` PASS, worst error `8.85e-16`) at `6.52 ms` median rust (`7.20 ms` Python).
+  - **Suite 2 (Heavy-Hex `27q` / `65q` / `127q` × 3 trials, `qcc-py 0.5.0` vs. Qiskit `2.6.2` O2)**:
+    - `heavy_hex_27`: `1,451 CX`, `45.1 ms` rust / `59.7 ms` Python (`5.30x` vs `v0.4.0` `239.1 ms`, faster than Qiskit O2 `65.1 ms`), `100%` legal.
+    - `heavy_hex_65`: `6,409 CX`, `186.2 ms` rust / `236.5 ms` Python (`8.89x` vs `v0.4.0` `1,655.0 ms`, faster pure-Rust than Qiskit O2 `193.1 ms`), `100%` legal.
+    - `heavy_hex_127`: `20,004 CX`, `855.8 ms` rust / `1,028.6 ms` Python (`14.44x` vs `v0.4.0` `12,355.3 ms`; Qiskit O2 `792.6 ms`), `100%` legal.
+  - Refreshed `README.md` and `docs/project-state/progress.md`, executed the full Tier 2 Release Gate, committed locally, and created annotated tag `v0.5.0`.
 
 
 
