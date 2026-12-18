@@ -9,10 +9,13 @@ use qcc::compiler::pipeline::CompilerPipeline;
 use qcc::frontend::{OpenQasmFrontend, SourceBuffer};
 use qcc::gate_signature::ParameterDomain;
 use qcc::ir::circuit::Circuit;
-use qcc::optimizer::passes::KakResynthesisPass;
+use qcc::opt::context::PassContext;
+use qcc::opt::pass::CompilerPass;
+use qcc::optimizer::passes::{KakResynthesisPass, OneQubitFusionPass, RotationMergePass};
 use qcc::target::connectivity::OperationConnectivity;
 use qcc::target::model::{Target, TargetBuilder};
 use qcc::target::operation::{PhysicalQubitId, TargetOperationBuilder};
+use qcc::target::synthesis_basis::SingleQubitBasis;
 use qcc::verification::layout_equivalence::LayoutEquivalenceChecker;
 
 fn parse_qasm(name: &str, qasm: &str) -> Circuit {
@@ -281,4 +284,163 @@ fn test_kak_resynthesis_adr0001_clean_ancillas_and_default_off_invariance() {
         .unwrap();
     assert!(verdict.is_equivalent);
     assert!(verdict.max_amplitude_difference < 1e-12);
+}
+
+#[test]
+fn test_post_kak_1q_fusion_collapses_adjacent_block_tails_and_preserves_phase() {
+    // Two adjacent 2Q KAK blocks sharing q[1] with heavy 1Q rotations that collide post-KAK.
+    let qasm = "\
+OPENQASM 3.0;
+include \"stdgates.inc\";
+qubit[3] q;
+rz(0.7) q[0];
+ry(1.1) q[1];
+cx q[0], q[1];
+h q[0];
+rx(0.8) q[1];
+cx q[1], q[0];
+ry(0.9) q[1];
+rz(0.4) q[1];
+ry(1.3) q[1];
+cx q[1], q[2];
+h q[2];
+rx(0.5) q[1];
+cx q[2], q[1];
+rz(0.6) q[1];
+";
+    let circuit = parse_qasm("colliding_kak_1q", qasm);
+    let target = make_standard_rz_sx_cx_target("linear_3", 3, false, false);
+
+    // Compile end-to-end (with Stage 4.5 KAK + batched native-RzSx 1Q fusion enabled).
+    let cfg = CompilerConfig::default().with_kak_resynthesis(true);
+    let res = CompilerPipeline::new(cfg)
+        .compile(&circuit, &target)
+        .expect("compile with KAK + post-KAK 1Q fusion");
+    assert!(res.legality_report.is_valid());
+    assert_eq!(count_cx(&res.physical_circuit), 2);
+
+    // Verify no qubit in the final physical circuit has > 2 consecutive sx gates or > 5 consecutive 1Q gates.
+    let nodes = res.physical_circuit.graph.ordered_nodes().unwrap();
+    let mut run_len = [0usize; 3];
+    let mut run_sx = [0usize; 3];
+    for node in &nodes {
+        let qs = node.operation.qubits();
+        if qs.len() == 1 {
+            let q = qs[0].0;
+            run_len[q] += 1;
+            if node.operation.name() == "sx" {
+                run_sx[q] += 1;
+            }
+            assert!(
+                run_len[q] <= 5,
+                "post-KAK 1Q chain on q[{q}] was not collapsed (len = {})",
+                run_len[q]
+            );
+            assert!(
+                run_sx[q] <= 2,
+                "post-KAK 1Q chain on q[{q}] has > 2 sx gates ({})",
+                run_sx[q]
+            );
+        } else {
+            for q in qs {
+                run_len[q.0] = 0;
+                run_sx[q.0] = 0;
+            }
+        }
+    }
+
+    // Verify exact statevector + global phase equivalence (< 1e-12).
+    let verdict = LayoutEquivalenceChecker::new()
+        .check_layout_equivalence(&circuit, &res.physical_circuit, &res.layout)
+        .unwrap();
+    assert!(verdict.is_equivalent);
+    assert!(
+        verdict.max_amplitude_difference < 1e-12,
+        "max diff = {:e}",
+        verdict.max_amplitude_difference
+    );
+
+    // Directly test OneQubitFusionPass in native RzSx mode collapsing a colliding 10-gate
+    // 1Q chain across a two-block tail/head collision into <= 5 gates (<= 2 sx) while
+    // strictly stopping at barriers.
+    let build_manual_chain = |name: &str| {
+        let mut b = qcc::builder::CircuitBuilder::new(name);
+        let _ = b.add_quantum_register("q", 1).unwrap();
+        let q = qcc::ir::wire::QubitId(0);
+        let mut c = b.finish().unwrap();
+        let rz = |ang: f64| {
+            qcc::ir::operation::Operation::custom_gate(
+                "rz",
+                vec![q],
+                vec![qcc::ir::parameter::ParameterExpr::constant(ang)],
+            )
+        };
+        let sx = || qcc::ir::operation::Operation::custom_gate("sx", vec![q], vec![]);
+        for op in [
+            rz(0.3),
+            sx(),
+            rz(1.2),
+            sx(),
+            rz(0.5),
+            rz(0.7),
+            sx(),
+            rz(1.9),
+            sx(),
+            rz(0.4),
+            qcc::ir::operation::Operation::Barrier { qubits: vec![q] },
+            sx(),
+            sx(),
+            rz(0.2),
+            sx(),
+            sx(),
+        ] {
+            c.add_operation(op).unwrap();
+        }
+        c
+    };
+
+    let mut synthetic = build_manual_chain("manual_chain");
+    let before_ops = synthetic.num_operations();
+    assert_eq!(before_ops, 16);
+    let mut fusion_pass = OneQubitFusionPass::new()
+        .with_native_basis(Some(SingleQubitBasis::RzSx))
+        .with_min_window_size(1);
+    let mut ctx = PassContext::new();
+    let pass_res = fusion_pass.run(&mut synthetic, &mut ctx).unwrap();
+    assert!(pass_res.modified);
+    // Also clean any identity rotations.
+    RotationMergePass::new()
+        .run(&mut synthetic, &mut ctx)
+        .unwrap();
+
+    let after_nodes = synthetic.graph.ordered_nodes().unwrap();
+    assert!(
+        after_nodes
+            .iter()
+            .any(|n| matches!(n.operation, qcc::ir::operation::Operation::Barrier { .. })),
+        "barrier must remain preserved"
+    );
+    let barrier_pos = after_nodes
+        .iter()
+        .position(|n| matches!(n.operation, qcc::ir::operation::Operation::Barrier { .. }))
+        .unwrap();
+    assert!(barrier_pos <= 5, "pre-barrier chain collapsed to <= 5 ops");
+    let post_barrier_sx = after_nodes[barrier_pos + 1..]
+        .iter()
+        .filter(|n| n.operation.name() == "sx")
+        .count();
+    assert!(
+        post_barrier_sx <= 2,
+        "post-barrier chain collapsed to <= 2 sx (got {post_barrier_sx})"
+    );
+
+    // Verify full unitary + global phase equivalence against original circuit.
+    let orig = build_manual_chain("manual_chain_ref");
+    let chain_verdict = qcc::verification::check_equivalence(&orig, &synthetic).unwrap();
+    assert!(chain_verdict.is_equivalent);
+    assert!(
+        chain_verdict.max_amplitude_difference < 1e-12,
+        "chain max diff = {:e}",
+        chain_verdict.max_amplitude_difference
+    );
 }

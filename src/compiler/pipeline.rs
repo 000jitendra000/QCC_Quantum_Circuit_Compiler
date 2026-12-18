@@ -23,7 +23,8 @@ use crate::opt::context::PassContext;
 use crate::opt::pass::{CompilerPass, PassId};
 use crate::optimizer::config::OptimizationLevel;
 use crate::optimizer::passes::{
-    elide_logical_swaps, KakResynthesisConfig, KakResynthesisPass, RotationMergePass,
+    elide_logical_swaps, KakResynthesisConfig, KakResynthesisPass, OneQubitFusionPass,
+    RotationMergePass,
 };
 use crate::optimizer::pipeline::{is_unitary_eligible, OptimizerError, OptimizerPipeline};
 use crate::optimizer::report::CircuitMetrics;
@@ -537,6 +538,11 @@ impl CompilerPipeline {
                     diagnostics: opt_context.diagnostic_reports().to_vec(),
                 })?;
 
+            cleanup_native_single_qubit_chains(
+                &mut final_phys_circuit,
+                target,
+                &self.config.optimization.symbol_env,
+            )?;
             cleanup_consecutive_rotations(&mut final_phys_circuit)?;
 
             if self.config.verify_each_stage {
@@ -955,6 +961,28 @@ fn count_circuit_swaps(circuit: &Circuit) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+/// Helper executing batched native-basis 1Q fusion after Stage 4.5 KAK consolidation.
+fn cleanup_native_single_qubit_chains(
+    circuit: &mut Circuit,
+    target: &Target,
+    symbol_env: &std::collections::HashMap<String, f64>,
+) -> Result<(), CompilerError> {
+    let mut pass = OneQubitFusionPass::new()
+        .with_target(target.clone())
+        .with_min_window_size(1)
+        .with_symbol_env(symbol_env.clone());
+    let mut context = PassContext::new();
+    pass.run(circuit, &mut context)
+        .map_err(|e| CompilerError::Optimization {
+            source: Box::new(OptimizerError::PassExecution {
+                pass_id: PassId::new("one_qubit_fusion"),
+                reason: e.to_string(),
+            }),
+            diagnostics: Vec::new(),
+        })?;
+    Ok(())
 }
 
 /// Helper executing a cleanup pass to merge consecutive same-wire rotations

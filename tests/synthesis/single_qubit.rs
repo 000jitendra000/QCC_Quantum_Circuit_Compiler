@@ -11,9 +11,10 @@
 //! 8. Target legality verification of every emitted operation.
 //! 9. Target instruction family variation without compiler-core changes.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use num_complex::Complex64;
+use proptest::prelude::*;
 use qcc::gate_signature::ParameterDomain;
 use qcc::quantum::gate_matrix::{
     matrix_h, matrix_id, matrix_rx, matrix_ry, matrix_rz, matrix_s, matrix_sdg, matrix_sx,
@@ -527,4 +528,154 @@ fn test_into_circuit_unitary_equivalence() {
     let verdict = check_equivalence(&circuit, &c_direct).unwrap();
     assert!(verdict.is_equivalent);
     assert!(verdict.max_amplitude_difference < 1e-10);
+}
+
+#[test]
+fn test_compact_rz_sx_gate_counts_and_accuracy() {
+    let target = create_rz_sx_target(2);
+    let p0 = PhysicalQubitId::new(0);
+    let synthesizer = SingleQubitSynthesizer::new();
+
+    let count_sx = |seq: &qcc::synthesis::single_qubit::SynthesizedOneQubitSequence| {
+        seq.operations()
+            .iter()
+            .filter(|op| op.name() == "sx")
+            .count()
+    };
+
+    // 0 gates (identity up to global phase)
+    for (name, mat) in [
+        ("Id", matrix_id()),
+        (
+            "e^{i*0.75}*Id",
+            matrix_id().scale(Complex64::from_polar(1.0, 0.75)),
+        ),
+        ("Rz(2pi)", matrix_rz(Angle::from_radians(2.0 * PI))),
+    ] {
+        let seq = synthesizer.synthesize(&mat, p0, &target).unwrap();
+        assert_eq!(seq.len(), 0, "{name} should emit 0 gates");
+        assert_eq!(count_sx(&seq), 0, "{name} should emit 0 sx");
+        assert!(seq.verify_legality(&target).is_ok());
+        assert!(
+            seq.reconstruct_matrix().max_difference(&mat) < 1e-12,
+            "{name} diff exceeded 1e-12"
+        );
+    }
+
+    // 1 gate (diagonal Z/S/T/Rz, 0 sx)
+    for (name, mat) in [
+        ("Z", matrix_z()),
+        ("S", matrix_s()),
+        ("Sdg", matrix_sdg()),
+        ("T", matrix_t()),
+        ("Tdg", matrix_tdg()),
+        ("Rz(0.73)", matrix_rz(Angle::from_radians(0.73))),
+    ] {
+        let seq = synthesizer.synthesize(&mat, p0, &target).unwrap();
+        assert_eq!(seq.len(), 1, "{name} should emit 1 gate");
+        assert_eq!(count_sx(&seq), 0, "{name} should emit 0 sx");
+        assert_eq!(seq.operations()[0].name(), "rz");
+        assert!(seq.verify_legality(&target).is_ok());
+        assert!(
+            seq.reconstruct_matrix().max_difference(&mat) < 1e-12,
+            "{name} diff exceeded 1e-12"
+        );
+    }
+
+    // 1 sx, <= 3 gates (H, SX, SXdg, Rx(±pi/2), Ry(±pi/2), Rz*H)
+    for (name, mat, expected_len) in [
+        ("SX", matrix_sx(), 1usize),
+        (
+            "Rx(pi/2)",
+            matrix_rx(Angle::from_radians(FRAC_PI_2)),
+            1usize,
+        ),
+        ("H", matrix_h(), 3usize),
+        (
+            "Rx(-pi/2)",
+            matrix_rx(Angle::from_radians(-FRAC_PI_2)),
+            3usize,
+        ),
+        (
+            "Ry(pi/2)",
+            matrix_ry(Angle::from_radians(FRAC_PI_2)),
+            3usize,
+        ),
+        (
+            "Ry(-pi/2)",
+            matrix_ry(Angle::from_radians(-FRAC_PI_2)),
+            3usize,
+        ),
+        ("SXdg", matrix_sx().adjoint(), 3usize),
+        (
+            "Rz(0.5)*H",
+            matrix_rz(Angle::from_radians(0.5)).matmul(&matrix_h()),
+            3usize,
+        ),
+    ] {
+        let seq = synthesizer.synthesize(&mat, p0, &target).unwrap();
+        assert_eq!(count_sx(&seq), 1, "{name} should emit 1 sx");
+        assert_eq!(seq.len(), expected_len, "{name} gate count mismatch");
+        assert!(seq.len() <= 3, "{name} must have <= 3 gates");
+        assert!(seq.verify_legality(&target).is_ok());
+        assert!(
+            seq.reconstruct_matrix().max_difference(&mat) < 1e-12,
+            "{name} diff exceeded 1e-12"
+        );
+    }
+
+    // 2 sx, 2 gates for X; 2 sx, <= 3 gates for Y
+    let seq_x = synthesizer.synthesize(&matrix_x(), p0, &target).unwrap();
+    assert_eq!(seq_x.len(), 2, "X must emit [sx, sx] (2 gates)");
+    assert_eq!(count_sx(&seq_x), 2);
+    assert_eq!(seq_x.operations()[0].name(), "sx");
+    assert_eq!(seq_x.operations()[1].name(), "sx");
+    assert!(seq_x.verify_legality(&target).is_ok());
+    assert!(seq_x.reconstruct_matrix().max_difference(&matrix_x()) < 1e-12);
+
+    let seq_y = synthesizer.synthesize(&matrix_y(), p0, &target).unwrap();
+    assert_eq!(count_sx(&seq_y), 2);
+    assert!(seq_y.len() <= 3, "Y must emit <= 3 gates");
+    assert!(seq_y.verify_legality(&target).is_ok());
+    assert!(seq_y.reconstruct_matrix().max_difference(&matrix_y()) < 1e-12);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn proptest_compact_rz_sx_random_u2(
+        alpha in -2.0 * PI..2.0 * PI,
+        phi in -2.0 * PI..2.0 * PI,
+        theta in 0.0..=PI,
+        lambda in -2.0 * PI..2.0 * PI,
+        case_kind in 0u8..5u8,
+    ) {
+        let target = create_rz_sx_target(2);
+        let p0 = PhysicalQubitId::new(0);
+        let synthesizer = SingleQubitSynthesizer::new();
+
+        // Mix general U(2) and theta-singularity / pi/2 / zero-angle families
+        let eff_theta = match case_kind {
+            0 => 0.0,
+            1 => FRAC_PI_2,
+            2 => PI,
+            _ => theta,
+        };
+        let u = matrix_rz(Angle::from_radians(phi))
+            .matmul(&matrix_ry(Angle::from_radians(eff_theta)))
+            .matmul(&matrix_rz(Angle::from_radians(lambda)))
+            .scale(Complex64::from_polar(1.0, alpha));
+
+        let seq = synthesizer.synthesize(&u, p0, &target).unwrap();
+        prop_assert!(seq.len() <= 5, "got {} gates", seq.len());
+        let sx_count = seq.operations().iter().filter(|op| op.name() == "sx").count();
+        prop_assert!(sx_count <= 2, "got {} sx gates", sx_count);
+        for op in seq.operations() {
+            prop_assert!(op.name() == "rz" || op.name() == "sx");
+        }
+        prop_assert!(seq.verify_legality(&target).is_ok());
+        let err = seq.reconstruct_matrix().max_difference(&u);
+        prop_assert!(err < 1e-12, "RzSx matrix error {:e} exceeded 1e-12", err);
+    }
 }

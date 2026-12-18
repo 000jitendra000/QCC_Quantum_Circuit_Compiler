@@ -25,7 +25,7 @@ use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
-    matrix_h, matrix_rx, matrix_ry, matrix_rz, matrix_sx, matrix_u3, matrix_x, Matrix2x2,
+    matrix_rx, matrix_ry, matrix_rz, matrix_sx, matrix_u3, matrix_x, Matrix2x2,
 };
 use crate::quantum::parameter::{Angle, GlobalPhase};
 use crate::target::model::Target;
@@ -187,39 +187,7 @@ impl SynthesizedOneQubitSequence {
     /// this evaluates:
     /// $$U_{\text{rec}} = e^{i\alpha} \cdot \left( O_m \cdot \dots \cdot O_2 \cdot O_1 \right)$$
     pub fn reconstruct_matrix(&self) -> Matrix2x2 {
-        let mut v = Matrix2x2::identity();
-
-        for op in &self.operations {
-            let op_mat = match op.name() {
-                "rz" => {
-                    let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
-                    matrix_rz(Angle::from_radians(rad))
-                }
-                "rx" => {
-                    let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
-                    matrix_rx(Angle::from_radians(rad))
-                }
-                "ry" => {
-                    let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
-                    matrix_ry(Angle::from_radians(rad))
-                }
-                "sx" => matrix_sx(),
-                "x" => matrix_x(),
-                "u3" | "u" => {
-                    let theta =
-                        Angle::from_radians(op.parameters()[0].as_constant().unwrap_or(0.0));
-                    let phi = Angle::from_radians(op.parameters()[1].as_constant().unwrap_or(0.0));
-                    let lam = Angle::from_radians(op.parameters()[2].as_constant().unwrap_or(0.0));
-                    matrix_u3(theta, phi, lam)
-                }
-                other => panic!("Unsupported synthesized operation mnemonic: {}", other),
-            };
-            // Left multiplication: new_v = op_mat * v
-            v = op_mat.matmul(&v);
-        }
-
-        // Apply scalar global phase
-        v.scale(self.global_phase.factor())
+        reconstruct_1q_matrix(&self.operations, self.global_phase)
     }
 
     /// Verifies that the reconstructed matrix matches `target_matrix` within `tolerance`.
@@ -391,197 +359,15 @@ impl SingleQubitSynthesis for SingleQubitSynthesizer {
         }
 
         let q_id = QubitId(qubit.index());
-
-        let result = match basis {
-            SingleQubitBasis::Zyz => {
-                let euler = decompose_euler(matrix, EulerBasis::Zyz, self.tolerance)?;
-                let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
-                let alpha_raw = euler.global_phase.angle().radians();
-
-                let (phi_norm, k_phi) = normalize_angle_with_spinor_shift(phi_raw);
-                let (lambda_norm, k_lam) = normalize_angle_with_spinor_shift(lambda_raw);
-                let total_k = k_phi + k_lam;
-                let (alpha_norm, _) = normalize_angle_with_spinor_shift(
-                    alpha_raw + ((total_k.rem_euclid(2)) as f64) * PI,
-                );
-
-                // Sequential execution order: Rz(lambda) -> Ry(theta) -> Rz(phi)
-                let operations = vec![
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(lambda_norm)],
-                    ),
-                    Operation::custom_gate(
-                        "ry",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(theta_val)],
-                    ),
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(phi_norm)],
-                    ),
-                ];
-
-                SynthesizedOneQubitSequence::new(
-                    operations,
-                    qubit,
-                    GlobalPhase::from_radians(alpha_norm),
-                    basis,
-                )
-            }
-            SingleQubitBasis::Zxz => {
-                let euler = decompose_euler(matrix, EulerBasis::Zxz, self.tolerance)?;
-                let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
-                let alpha_raw = euler.global_phase.angle().radians();
-
-                let (phi_norm, k_phi) = normalize_angle_with_spinor_shift(phi_raw);
-                let (lambda_norm, k_lam) = normalize_angle_with_spinor_shift(lambda_raw);
-                let total_k = k_phi + k_lam;
-                let (alpha_norm, _) = normalize_angle_with_spinor_shift(
-                    alpha_raw + ((total_k.rem_euclid(2)) as f64) * PI,
-                );
-
-                // Sequential execution order: Rz(lambda) -> Rx(theta) -> Rz(phi)
-                let operations = vec![
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(lambda_norm)],
-                    ),
-                    Operation::custom_gate(
-                        "rx",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(theta_val)],
-                    ),
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(phi_norm)],
-                    ),
-                ];
-
-                SynthesizedOneQubitSequence::new(
-                    operations,
-                    qubit,
-                    GlobalPhase::from_radians(alpha_norm),
-                    basis,
-                )
-            }
-            SingleQubitBasis::RzSx => {
-                // Specialized Hadamard synthesis:
-                // H = e^{i*pi/4} * (Rz(pi/2) * SX * Rz(pi/2))
-                if matrix.approx_eq(&matrix_h(), self.tolerance) {
-                    let operations = vec![
-                        Operation::custom_gate(
-                            "rz",
-                            vec![q_id],
-                            vec![ParameterExpr::constant(FRAC_PI_2)],
-                        ),
-                        Operation::custom_gate("sx", vec![q_id], vec![]),
-                        Operation::custom_gate(
-                            "rz",
-                            vec![q_id],
-                            vec![ParameterExpr::constant(FRAC_PI_2)],
-                        ),
-                    ];
-                    return Ok(SynthesizedOneQubitSequence::new(
-                        operations,
-                        qubit,
-                        GlobalPhase::from_radians(FRAC_PI_4),
-                        basis,
-                    ));
-                }
-
-                // Synthesize from canonical Z-Y-Z angles:
-                // U = e^{i * alpha} * (Rz(phi) * Ry(theta) * Rz(lambda))
-                // Mathematical identity:
-                // Ry(theta) = exp(i*pi/2) * ( Rz(pi) * SX * Rz(theta + pi) * SX * I )
-                // U = exp(i*(alpha + pi/2)) * ( Rz(phi + pi) * SX * Rz(theta + pi) * SX * Rz(lambda) )
-                let euler = decompose_euler(matrix, EulerBasis::Zyz, self.tolerance)?;
-                let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
-                let alpha_raw = euler.global_phase.angle().radians();
-
-                let th1_raw = lambda_raw;
-                let th2_raw = theta_val + PI;
-                let th3_raw = phi_raw + PI;
-                let global_phase_raw = alpha_raw + (PI / 2.0);
-
-                let (th1_norm, k1) = normalize_angle_with_spinor_shift(th1_raw);
-                let (th2_norm, k2) = normalize_angle_with_spinor_shift(th2_raw);
-                let (th3_norm, k3) = normalize_angle_with_spinor_shift(th3_raw);
-
-                let total_k = k1 + k2 + k3;
-                let (global_phase_norm, _) = normalize_angle_with_spinor_shift(
-                    global_phase_raw + ((total_k.rem_euclid(2)) as f64) * PI,
-                );
-
-                // Sequential execution order: Rz(th1) -> SX -> Rz(th2) -> SX -> Rz(th3)
-                let operations = vec![
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(th1_norm)],
-                    ),
-                    Operation::custom_gate("sx", vec![q_id], vec![]),
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(th2_norm)],
-                    ),
-                    Operation::custom_gate("sx", vec![q_id], vec![]),
-                    Operation::custom_gate(
-                        "rz",
-                        vec![q_id],
-                        vec![ParameterExpr::constant(th3_norm)],
-                    ),
-                ];
-
-                SynthesizedOneQubitSequence::new(
-                    operations,
-                    qubit,
-                    GlobalPhase::from_radians(global_phase_norm),
-                    basis,
-                )
-            }
-            SingleQubitBasis::U3 => {
-                let euler = decompose_euler(matrix, EulerBasis::Zyz, self.tolerance)?;
-                let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
-                let alpha_raw = euler.global_phase.angle().radians();
-
-                let (phi_norm, _) = normalize_angle_with_spinor_shift(phi_raw);
-                let (lambda_norm, _) = normalize_angle_with_spinor_shift(lambda_raw);
-
-                // In OpenQASM 3: U3(theta, phi, lambda) = exp(i * (phi + lambda)/2) * (Rz(phi) * Ry(theta) * Rz(lambda))
-                // Remaining global phase: alpha - (phi_norm + lambda_norm) / 2
-                let (global_phase_norm, _) =
-                    normalize_angle_with_spinor_shift(alpha_raw - ((phi_norm + lambda_norm) / 2.0));
-
-                let op_name = if target.operation("u3").is_some() {
-                    "u3"
-                } else {
-                    "u"
-                };
-
-                let operations = vec![Operation::custom_gate(
-                    op_name,
-                    vec![q_id],
-                    vec![
-                        ParameterExpr::constant(theta_val),
-                        ParameterExpr::constant(phi_norm),
-                        ParameterExpr::constant(lambda_norm),
-                    ],
-                )];
-
-                SynthesizedOneQubitSequence::new(
-                    operations,
-                    qubit,
-                    GlobalPhase::from_radians(global_phase_norm),
-                    basis,
-                )
-            }
+        let u3_name = if target.operation("u3").is_some() {
+            "u3"
+        } else {
+            "u"
         };
+
+        let (operations, global_phase) =
+            synthesize_basis_operations(matrix, q_id, basis, u3_name, self.tolerance)?;
+        let result = SynthesizedOneQubitSequence::new(operations, qubit, global_phase, basis);
 
         // Requirement 6: Verify legality of every emitted target operation
         result.verify_legality(target)?;
@@ -591,4 +377,268 @@ impl SingleQubitSynthesis for SingleQubitSynthesizer {
 
         Ok(result)
     }
+}
+
+/// Synthesizes `matrix` into `basis` operations on `q_id` without requiring a `Target` handle.
+pub(crate) fn synthesize_basis_operations(
+    matrix: &Matrix2x2,
+    q_id: QubitId,
+    basis: SingleQubitBasis,
+    u3_name: &str,
+    tolerance: f64,
+) -> Result<(Vec<Operation>, GlobalPhase), SynthesisError> {
+    match basis {
+        SingleQubitBasis::Zyz => {
+            let euler = decompose_euler(matrix, EulerBasis::Zyz, tolerance)?;
+            let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
+            let alpha_raw = euler.global_phase.angle().radians();
+
+            let (phi_norm, k_phi) = normalize_angle_with_spinor_shift(phi_raw);
+            let (lambda_norm, k_lam) = normalize_angle_with_spinor_shift(lambda_raw);
+            let total_k = k_phi + k_lam;
+            let (alpha_norm, _) = normalize_angle_with_spinor_shift(
+                alpha_raw + ((total_k.rem_euclid(2)) as f64) * PI,
+            );
+
+            // Sequential execution order: Rz(lambda) -> Ry(theta) -> Rz(phi)
+            let operations = vec![
+                Operation::custom_gate(
+                    "rz",
+                    vec![q_id],
+                    vec![ParameterExpr::constant(lambda_norm)],
+                ),
+                Operation::custom_gate("ry", vec![q_id], vec![ParameterExpr::constant(theta_val)]),
+                Operation::custom_gate("rz", vec![q_id], vec![ParameterExpr::constant(phi_norm)]),
+            ];
+
+            Ok((operations, GlobalPhase::from_radians(alpha_norm)))
+        }
+        SingleQubitBasis::Zxz => {
+            let euler = decompose_euler(matrix, EulerBasis::Zxz, tolerance)?;
+            let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
+            let alpha_raw = euler.global_phase.angle().radians();
+
+            let (phi_norm, k_phi) = normalize_angle_with_spinor_shift(phi_raw);
+            let (lambda_norm, k_lam) = normalize_angle_with_spinor_shift(lambda_raw);
+            let total_k = k_phi + k_lam;
+            let (alpha_norm, _) = normalize_angle_with_spinor_shift(
+                alpha_raw + ((total_k.rem_euclid(2)) as f64) * PI,
+            );
+
+            // Sequential execution order: Rz(lambda) -> Rx(theta) -> Rz(phi)
+            let operations = vec![
+                Operation::custom_gate(
+                    "rz",
+                    vec![q_id],
+                    vec![ParameterExpr::constant(lambda_norm)],
+                ),
+                Operation::custom_gate("rx", vec![q_id], vec![ParameterExpr::constant(theta_val)]),
+                Operation::custom_gate("rz", vec![q_id], vec![ParameterExpr::constant(phi_norm)]),
+            ];
+
+            Ok((operations, GlobalPhase::from_radians(alpha_norm)))
+        }
+        SingleQubitBasis::RzSx => synthesize_rz_sx_operations(matrix, q_id, tolerance),
+        SingleQubitBasis::U3 => {
+            let euler = decompose_euler(matrix, EulerBasis::Zyz, tolerance)?;
+            let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
+            let alpha_raw = euler.global_phase.angle().radians();
+
+            let (phi_norm, _) = normalize_angle_with_spinor_shift(phi_raw);
+            let (lambda_norm, _) = normalize_angle_with_spinor_shift(lambda_raw);
+
+            // In OpenQASM 3: U3(theta, phi, lambda) = exp(i * (phi + lambda)/2) * (Rz(phi) * Ry(theta) * Rz(lambda))
+            // Remaining global phase: alpha - (phi_norm + lambda_norm) / 2
+            let (global_phase_norm, _) =
+                normalize_angle_with_spinor_shift(alpha_raw - ((phi_norm + lambda_norm) / 2.0));
+
+            let operations = vec![Operation::custom_gate(
+                u3_name,
+                vec![q_id],
+                vec![
+                    ParameterExpr::constant(theta_val),
+                    ParameterExpr::constant(phi_norm),
+                    ParameterExpr::constant(lambda_norm),
+                ],
+            )];
+
+            Ok((operations, GlobalPhase::from_radians(global_phase_norm)))
+        }
+    }
+}
+
+/// Synthesizes an arbitrary $U \in U(2)$ into minimal `{rz, sx}` operations (0, 1, or 2 `sx` gates)
+/// with spinor-tracked global phase and zero-angle `rz` elision.
+fn synthesize_rz_sx_operations(
+    matrix: &Matrix2x2,
+    q_id: QubitId,
+    tolerance: f64,
+) -> Result<(Vec<Operation>, GlobalPhase), SynthesisError> {
+    let euler = decompose_euler(matrix, EulerBasis::Zyz, tolerance)?;
+    let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
+    let alpha_raw = euler.global_phase.angle().radians();
+
+    let snap_tol = tolerance.clamp(0.0, 1.0e-12);
+    let (compact_ops, compact_phase) =
+        build_compact_rz_sx(q_id, phi_raw, theta_val, lambda_raw, alpha_raw, snap_tol);
+
+    let euler_matrix = euler.reconstruct();
+    let rec = reconstruct_1q_matrix(&compact_ops, compact_phase);
+    let check_tol = snap_tol.max(1.0e-14);
+    if rec.max_difference(&euler_matrix) <= check_tol && rec.max_difference(matrix) <= tolerance {
+        return Ok((compact_ops, compact_phase));
+    }
+
+    Ok(build_general_rz_sx(
+        q_id, phi_raw, theta_val, lambda_raw, alpha_raw,
+    ))
+}
+
+fn push_rz_elided(
+    ops: &mut Vec<Operation>,
+    q_id: QubitId,
+    raw_angle: f64,
+    snap_tol: f64,
+    extra_phase: &mut f64,
+) {
+    let (norm, k) = normalize_angle_with_spinor_shift(raw_angle);
+    if k.rem_euclid(2) != 0 {
+        *extra_phase += PI;
+    }
+    if norm <= snap_tol {
+        // Rz(0) = I: omit without phase shift.
+    } else if (TWO_PI - norm).abs() <= snap_tol {
+        // Rz(2pi) = -I = e^{i*pi} I: omit and compensate spinor sign in global phase.
+        *extra_phase += PI;
+    } else {
+        ops.push(Operation::custom_gate(
+            "rz",
+            vec![q_id],
+            vec![ParameterExpr::constant(norm)],
+        ));
+    }
+}
+
+fn build_compact_rz_sx(
+    q_id: QubitId,
+    phi_raw: f64,
+    theta_val: f64,
+    lambda_raw: f64,
+    alpha_raw: f64,
+    snap_tol: f64,
+) -> (Vec<Operation>, GlobalPhase) {
+    // Case 0: theta ~ 0 (diagonal / scalar identity) -> 0 sx, 0..=1 rz.
+    // Rz(phi) * Rz(lambda) = Rz(phi + lambda).
+    if theta_val <= snap_tol {
+        let mut ops = Vec::with_capacity(1);
+        let mut phase = alpha_raw;
+        push_rz_elided(&mut ops, q_id, phi_raw + lambda_raw, snap_tol, &mut phase);
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 1: |theta - pi/2| <= tol -> 1 sx, 0..=2 rz.
+    // Ry(pi/2) = e^{-i*pi/4} * Rz(pi/2) * SX * Rz(-pi/2).
+    if (theta_val - FRAC_PI_2).abs() <= snap_tol {
+        let mut ops = Vec::with_capacity(3);
+        let mut phase = alpha_raw - FRAC_PI_4;
+        push_rz_elided(&mut ops, q_id, lambda_raw - FRAC_PI_2, snap_tol, &mut phase);
+        ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+        push_rz_elided(&mut ops, q_id, phi_raw + FRAC_PI_2, snap_tol, &mut phase);
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 2: theta ~ pi (X-axis equatorial flip) -> 2 sx, 0..=1 rz.
+    // Rz(phi) * Ry(pi) * Rz(lambda) = e^{i*3pi/2} * Rz(phi - lambda + pi) * SX * SX.
+    if (PI - theta_val).abs() <= snap_tol {
+        let mut ops = Vec::with_capacity(3);
+        let mut phase = alpha_raw + 3.0 * FRAC_PI_2;
+        ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+        ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+        push_rz_elided(
+            &mut ops,
+            q_id,
+            phi_raw - lambda_raw + PI,
+            snap_tol,
+            &mut phase,
+        );
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 3: General U(2) -> 2 sx, 1..=3 rz (with zero-angle outer Rz elision).
+    let mut ops = Vec::with_capacity(5);
+    let mut phase = alpha_raw + FRAC_PI_2;
+    push_rz_elided(&mut ops, q_id, lambda_raw, snap_tol, &mut phase);
+    ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+    push_rz_elided(&mut ops, q_id, theta_val + PI, snap_tol, &mut phase);
+    ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+    push_rz_elided(&mut ops, q_id, phi_raw + PI, snap_tol, &mut phase);
+    let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+    (ops, GlobalPhase::from_radians(phase_norm))
+}
+
+fn build_general_rz_sx(
+    q_id: QubitId,
+    phi_raw: f64,
+    theta_val: f64,
+    lambda_raw: f64,
+    alpha_raw: f64,
+) -> (Vec<Operation>, GlobalPhase) {
+    let th1_raw = lambda_raw;
+    let th2_raw = theta_val + PI;
+    let th3_raw = phi_raw + PI;
+    let global_phase_raw = alpha_raw + FRAC_PI_2;
+
+    let (th1_norm, k1) = normalize_angle_with_spinor_shift(th1_raw);
+    let (th2_norm, k2) = normalize_angle_with_spinor_shift(th2_raw);
+    let (th3_norm, k3) = normalize_angle_with_spinor_shift(th3_raw);
+
+    let total_k = k1 + k2 + k3;
+    let (global_phase_norm, _) =
+        normalize_angle_with_spinor_shift(global_phase_raw + ((total_k.rem_euclid(2)) as f64) * PI);
+
+    let operations = vec![
+        Operation::custom_gate("rz", vec![q_id], vec![ParameterExpr::constant(th1_norm)]),
+        Operation::custom_gate("sx", vec![q_id], vec![]),
+        Operation::custom_gate("rz", vec![q_id], vec![ParameterExpr::constant(th2_norm)]),
+        Operation::custom_gate("sx", vec![q_id], vec![]),
+        Operation::custom_gate("rz", vec![q_id], vec![ParameterExpr::constant(th3_norm)]),
+    ];
+
+    (operations, GlobalPhase::from_radians(global_phase_norm))
+}
+
+fn reconstruct_1q_matrix(operations: &[Operation], global_phase: GlobalPhase) -> Matrix2x2 {
+    let mut v = Matrix2x2::identity();
+
+    for op in operations {
+        let op_mat = match op.name() {
+            "rz" => {
+                let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
+                matrix_rz(Angle::from_radians(rad))
+            }
+            "rx" => {
+                let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
+                matrix_rx(Angle::from_radians(rad))
+            }
+            "ry" => {
+                let rad = op.parameters()[0].as_constant().unwrap_or(0.0);
+                matrix_ry(Angle::from_radians(rad))
+            }
+            "sx" => matrix_sx(),
+            "x" => matrix_x(),
+            "u3" | "u" => {
+                let theta = Angle::from_radians(op.parameters()[0].as_constant().unwrap_or(0.0));
+                let phi = Angle::from_radians(op.parameters()[1].as_constant().unwrap_or(0.0));
+                let lam = Angle::from_radians(op.parameters()[2].as_constant().unwrap_or(0.0));
+                matrix_u3(theta, phi, lam)
+            }
+            other => panic!("Unsupported synthesized operation mnemonic: {}", other),
+        };
+        v = op_mat.matmul(&v);
+    }
+
+    v.scale(global_phase.factor())
 }

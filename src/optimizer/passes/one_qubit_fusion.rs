@@ -39,7 +39,13 @@ use crate::ir::wire::QubitId;
 use crate::opt::context::PassContext;
 use crate::opt::errors::PassError;
 use crate::opt::pass::{CompilerPass, PassId, PassMutation, PassResult, SemanticDomain};
-use crate::quantum::gate_matrix::Matrix2x2;
+use crate::quantum::gate_matrix::{matrix_sx, matrix_u3, Matrix2x2};
+use crate::quantum::parameter::Angle;
+use crate::synthesis::single_qubit::synthesize_basis_operations;
+use crate::target::model::Target;
+use crate::target::operation::PhysicalQubitId;
+use crate::target::synthesis_basis::SingleQubitBasis;
+use crate::translation::rules::check_operation_legality_with_exprs;
 
 /// Default angular and residual tolerance for one-qubit gate fusion.
 pub const DEFAULT_FUSION_TOLERANCE: f64 = 1e-12;
@@ -64,6 +70,12 @@ pub struct OneQubitFusionConfig {
     pub eliminate_identities: bool,
     /// Whether to allow gate count increase when canonicalizing short sequences.
     pub allow_gate_count_increase: bool,
+    /// Optional target-native single-qubit synthesis basis (e.g. [`SingleQubitBasis::RzSx`]).
+    ///
+    /// When set, fused windows are synthesized directly into the native basis and accepted
+    /// only when they strictly reduce total gate count (or preserve gate count with strictly
+    /// fewer `sx` gates).
+    pub native_basis: Option<SingleQubitBasis>,
     /// Runtime symbol evaluation environment.
     pub symbol_env: HashMap<String, f64>,
 }
@@ -78,6 +90,7 @@ impl Default for OneQubitFusionConfig {
             max_window_size: None,
             eliminate_identities: true,
             allow_gate_count_increase: true,
+            native_basis: None,
             symbol_env: HashMap::new(),
         }
     }
@@ -115,6 +128,7 @@ impl OneQubitFusionStats {
 #[derive(Clone, Debug)]
 pub struct OneQubitFusionPass {
     config: OneQubitFusionConfig,
+    target: Option<Target>,
     domain: SemanticDomain,
     last_stats: Option<OneQubitFusionStats>,
 }
@@ -130,6 +144,7 @@ impl OneQubitFusionPass {
     pub fn new() -> Self {
         Self {
             config: OneQubitFusionConfig::default(),
+            target: None,
             domain: SemanticDomain::GeneralStructural,
             last_stats: None,
         }
@@ -139,9 +154,23 @@ impl OneQubitFusionPass {
     pub fn with_config(config: OneQubitFusionConfig) -> Self {
         Self {
             config,
+            target: None,
             domain: SemanticDomain::GeneralStructural,
             last_stats: None,
         }
+    }
+
+    /// Configures a target-native single-qubit synthesis basis (e.g. [`SingleQubitBasis::RzSx`]).
+    pub fn with_native_basis(mut self, native_basis: Option<SingleQubitBasis>) -> Self {
+        self.config.native_basis = native_basis;
+        self
+    }
+
+    /// Attaches a physical hardware [`Target`] so each qubit selects its preferred native
+    /// 1Q basis and replacement operations are legality-checked against `target`.
+    pub fn with_target(mut self, target: Target) -> Self {
+        self.target = Some(target);
+        self
     }
 
     /// Sets the semantic domain for this pass.
@@ -250,6 +279,25 @@ impl CompilerPass for OneQubitFusionPass {
             return Ok(PassResult::unmodified());
         }
 
+        let per_qubit_basis: Option<Vec<Option<SingleQubitBasis>>> =
+            self.target.as_ref().map(|t| {
+                (0..t.num_qubits())
+                    .map(|q| t.preferred_single_qubit_basis(PhysicalQubitId(q as u32)))
+                    .collect()
+            });
+        let u3_name = self
+            .target
+            .as_ref()
+            .map(|t| {
+                if t.operation("u3").is_some() {
+                    "u3"
+                } else {
+                    "u"
+                }
+            })
+            .unwrap_or("u3");
+        let is_native_mode = self.target.is_some() || self.config.native_basis.is_some();
+
         type FusionAction = (Vec<OperationId>, Vec<Operation>, f64);
         let collect_actions = |current_graph: &crate::ir::graph::CircuitGraph,
                                stats: &mut OneQubitFusionStats,
@@ -267,6 +315,9 @@ impl CompilerPass for OneQubitFusionPass {
 
             for node_id in order {
                 if used_ids.contains(&node_id) {
+                    continue;
+                }
+                if current_graph.has_classical_or_nonquantum_dependency(node_id) {
                     continue;
                 }
                 let Some(node) = current_graph.get_node(node_id) else {
@@ -297,7 +348,9 @@ impl CompilerPass for OneQubitFusionPass {
                         None => break,
                     };
 
-                    if used_ids.contains(&succ_id) {
+                    if used_ids.contains(&succ_id)
+                        || current_graph.has_classical_or_nonquantum_dependency(succ_id)
+                    {
                         break;
                     }
 
@@ -328,6 +381,17 @@ impl CompilerPass for OneQubitFusionPass {
                     continue;
                 }
 
+                if is_native_mode
+                    && window_ops.len() == 1
+                    && is_irreducible_single_native_gate(
+                        &window_ops[0],
+                        &self.config.symbol_env,
+                        self.config.tolerance,
+                    )
+                {
+                    continue;
+                }
+
                 if rejected_windows.contains(&window_ids) {
                     for &id in &window_ids {
                         used_ids.insert(id);
@@ -347,10 +411,35 @@ impl CompilerPass for OneQubitFusionPass {
                     composite = mat.matmul(&composite);
                 }
 
-                // Decompose into Euler form
-                let decomp =
-                    match decompose_euler(&composite, self.config.basis, self.config.tolerance) {
-                        Ok(d) => d,
+                let (replacement_ops, total_phase) = if is_native_mode {
+                    let chosen_basis = if let Some(ref target) = self.target {
+                        let phys = PhysicalQubitId(qubit.0 as u32);
+                        match self.config.native_basis {
+                            Some(explicit) if explicit.is_supported_by(target, phys) => {
+                                Some(explicit)
+                            }
+                            _ => per_qubit_basis
+                                .as_ref()
+                                .and_then(|map| map.get(qubit.0).copied().flatten()),
+                        }
+                    } else {
+                        self.config.native_basis
+                    };
+
+                    let Some(active_basis) = chosen_basis else {
+                        stats.windows_rejected += 1;
+                        rejected_windows.insert(window_ids);
+                        continue;
+                    };
+
+                    let (ops, phase) = match synthesize_basis_operations(
+                        &composite,
+                        qubit,
+                        active_basis,
+                        u3_name,
+                        self.config.tolerance,
+                    ) {
+                        Ok(res) => res,
                         Err(_) => {
                             stats.windows_rejected += 1;
                             rejected_windows.insert(window_ids);
@@ -358,36 +447,93 @@ impl CompilerPass for OneQubitFusionPass {
                         }
                     };
 
-                // Resynthesize Euler operations
-                let (replacement_ops, extra_phase) = resynthesize_euler(
-                    &decomp,
-                    qubit,
-                    self.config.eliminate_identities,
-                    self.config.tolerance,
-                );
-                let total_phase = decomp.global_phase.angle().radians() + extra_phase;
+                    let orig_len = window_ops.len();
+                    let new_len = ops.len();
+                    let strictly_better = if active_basis == SingleQubitBasis::RzSx {
+                        let orig_sx = window_ops
+                            .iter()
+                            .filter(|op| op.name().eq_ignore_ascii_case("sx"))
+                            .count();
+                        let new_sx = ops
+                            .iter()
+                            .filter(|op| op.name().eq_ignore_ascii_case("sx"))
+                            .count();
+                        new_len < orig_len || (new_len == orig_len && new_sx < orig_sx)
+                    } else {
+                        new_len < orig_len
+                    };
 
-                // Check gate count constraint if increase is disallowed
-                if !self.config.allow_gate_count_increase
-                    && replacement_ops.len() > window_ops.len()
-                {
-                    stats.windows_rejected += 1;
-                    rejected_windows.insert(window_ids);
-                    continue;
-                }
+                    if !strictly_better {
+                        stats.windows_rejected += 1;
+                        rejected_windows.insert(window_ids);
+                        continue;
+                    }
 
-                // Check if already in canonical form to prevent infinite loops
-                if are_equivalent_operation_sequences(
-                    &window_ops,
-                    &replacement_ops,
-                    total_phase,
-                    self.config.tolerance,
-                    &self.config.symbol_env,
-                ) {
-                    stats.windows_rejected += 1;
-                    rejected_windows.insert(window_ids);
-                    continue;
-                }
+                    if let Some(ref target) = self.target {
+                        let phys = PhysicalQubitId(qubit.0 as u32);
+                        let all_legal = ops.iter().all(|op| {
+                            check_operation_legality_with_exprs(
+                                target,
+                                op.name(),
+                                &[phys],
+                                op.parameters(),
+                            )
+                            .is_ok()
+                        });
+                        if !all_legal {
+                            stats.windows_rejected += 1;
+                            rejected_windows.insert(window_ids);
+                            continue;
+                        }
+                    }
+
+                    (ops, phase.angle().radians())
+                } else {
+                    // Decompose into Euler form
+                    let decomp =
+                        match decompose_euler(&composite, self.config.basis, self.config.tolerance)
+                        {
+                            Ok(d) => d,
+                            Err(_) => {
+                                stats.windows_rejected += 1;
+                                rejected_windows.insert(window_ids);
+                                continue;
+                            }
+                        };
+
+                    // Resynthesize Euler operations
+                    let (replacement_ops, extra_phase) = resynthesize_euler(
+                        &decomp,
+                        qubit,
+                        self.config.eliminate_identities,
+                        self.config.tolerance,
+                    );
+                    let total_phase = decomp.global_phase.angle().radians() + extra_phase;
+
+                    // Check gate count constraint if increase is disallowed
+                    if !self.config.allow_gate_count_increase
+                        && replacement_ops.len() > window_ops.len()
+                    {
+                        stats.windows_rejected += 1;
+                        rejected_windows.insert(window_ids);
+                        continue;
+                    }
+
+                    // Check if already in canonical form to prevent infinite loops
+                    if are_equivalent_operation_sequences(
+                        &window_ops,
+                        &replacement_ops,
+                        total_phase,
+                        self.config.tolerance,
+                        &self.config.symbol_env,
+                    ) {
+                        stats.windows_rejected += 1;
+                        rejected_windows.insert(window_ids);
+                        continue;
+                    }
+
+                    (replacement_ops, total_phase)
+                };
 
                 iter_actions.push((window_ids, replacement_ops, total_phase));
             }
@@ -466,6 +612,32 @@ impl CompilerPass for OneQubitFusionPass {
 
 // Replaced per-window `graph.successors` Vec allocation with `CircuitGraph::adjacent_quantum_successor`.
 
+/// Returns `true` if a 1-gate window is already an irreducible `RzSx` primitive (`sx` or non-zero `rz`).
+fn is_irreducible_single_native_gate(
+    op: &Operation,
+    env: &HashMap<String, f64>,
+    tolerance: f64,
+) -> bool {
+    let Operation::Gate {
+        gate_name,
+        parameters,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    if gate_name.eq_ignore_ascii_case("sx") && parameters.is_empty() {
+        return true;
+    }
+    if gate_name.eq_ignore_ascii_case("rz") && parameters.len() == 1 {
+        if let Ok(rad) = parameters[0].eval(env) {
+            let rem = rad.rem_euclid(2.0 * PI);
+            return rem > tolerance && (2.0 * PI - rem) > tolerance;
+        }
+    }
+    false
+}
+
 /// Extracts the single-qubit unitary matrix and target qubit for an operation.
 fn extract_single_qubit_matrix(
     op: &Operation,
@@ -481,19 +653,54 @@ fn extract_single_qubit_matrix(
                 return None;
             }
             let q = qubits[0];
+
+            let mut param_buf = [0.0f64; 4];
+            let mut heap_params = Vec::new();
+            let eval_params: &[f64] = if parameters.len() <= 4 {
+                for (i, p) in parameters.iter().enumerate() {
+                    let val = p.eval(env).ok()?;
+                    if !val.is_finite() {
+                        return None;
+                    }
+                    param_buf[i] = val;
+                }
+                &param_buf[..parameters.len()]
+            } else {
+                heap_params.reserve(parameters.len());
+                for p in parameters {
+                    let val = p.eval(env).ok()?;
+                    if !val.is_finite() {
+                        return None;
+                    }
+                    heap_params.push(val);
+                }
+                &heap_params
+            };
+
+            if gate_name.eq_ignore_ascii_case("sx") && eval_params.is_empty() {
+                return Some((q, matrix_sx()));
+            }
+            if gate_name.eq_ignore_ascii_case("sxdg") && eval_params.is_empty() {
+                return Some((q, matrix_sx().adjoint()));
+            }
+            if (gate_name.eq_ignore_ascii_case("u3") || gate_name.eq_ignore_ascii_case("u"))
+                && eval_params.len() == 3
+            {
+                return Some((
+                    q,
+                    matrix_u3(
+                        Angle::from_radians(eval_params[0]),
+                        Angle::from_radians(eval_params[1]),
+                        Angle::from_radians(eval_params[2]),
+                    ),
+                ));
+            }
+
             let sig = GateCatalog::lookup(gate_name)?;
             if !sig.is_single_qubit() || sig.parameter_count != parameters.len() {
                 return None;
             }
-            let mut eval_params = Vec::with_capacity(sig.parameter_count);
-            for p in parameters {
-                let val = p.eval(env).ok()?;
-                if !val.is_finite() {
-                    return None;
-                }
-                eval_params.push(val);
-            }
-            let mat = GateCatalog::matrix_for_gate_1q(sig.id, &eval_params)?;
+            let mat = GateCatalog::matrix_for_gate_1q(sig.id, eval_params)?;
             Some((q, mat))
         }
         _ => None,
