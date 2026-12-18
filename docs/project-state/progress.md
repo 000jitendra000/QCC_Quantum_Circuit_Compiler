@@ -5,7 +5,7 @@ Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
 Active Roadmap: Roadmap v3.1 (Phases 60–85, Milestones M7–M12 Complete; previous 105-phase roadmap superseded)
-Active Next Task: v0.5.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post-v0.2.0 Optimization & Scaling WP0–WP12 Complete)
+Active Next Task: v0.5.1 Release Baseline Complete (WP0–WP14 Complete)
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: v0.5.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **v0.5.0 Release Baseline Verified & Tagged**
-- **Latest Accepted Checkpoint**: **WP12 (`v0.5.0`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP12` complete; Milestone M11 skipped).
+- **Active Next Action**: **v0.5.1 Release Baseline Verified**
+- **Latest Accepted Checkpoint**: **WP14 (`v0.5.1`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP14` complete; Milestone M11 skipped).
 
 ---
 
@@ -1258,7 +1258,18 @@ Active Next Task: v0.5.0 Release Baseline Complete (Roadmap v3.1 M7–M12 + Post
     - `heavy_hex_27`: `1,451 CX`, `45.1 ms` rust / `59.7 ms` Python (`5.30x` vs `v0.4.0` `239.1 ms`, faster than Qiskit O2 `65.1 ms`), `100%` legal.
     - `heavy_hex_65`: `6,409 CX`, `186.2 ms` rust / `236.5 ms` Python (`8.89x` vs `v0.4.0` `1,655.0 ms`, faster pure-Rust than Qiskit O2 `193.1 ms`), `100%` legal.
     - `heavy_hex_127`: `20,004 CX`, `855.8 ms` rust / `1,028.6 ms` Python (`14.44x` vs `v0.4.0` `12,355.3 ms`; Qiskit O2 `792.6 ms`), `100%` legal.
-  - Refreshed `README.md` and `docs/project-state/progress.md`, executed the full Tier 2 Release Gate, committed locally, and created annotated tag `v0.5.0`.
+  - Refreshed `README.md` and `docs/project-state/progress.md`, executed the full Tier 2 Release Gate, committed locally, and created annotated tag `v0.5.0` (`1c2600c`); CI `clippy::needless_late_init` fix pushed on `de49dad`.
+
+### WP13 & WP14 — Compact `RzSx` Synthesis, Batched Post-KAK 1Q Fusion & `v0.5.1`
+- **Completion Date**: 2026-12-18
+- **Status**: Completed & Accepted (Release `v0.5.1` — WP13 committed `06c97e5`; Tier 2 verified: `fmt`, `clippy -D warnings -W clippy::needless-late-init`, `cargo doc`, `1,647 / 1,647` Rust tests, `7 / 7` pytest, `ci_check.py --stage core`, and `ci_check.py --stage campaign` `1,080/1,080` + `40/40` + `72/72`)
+- **Key Deliverables & Evidence**:
+  - Implemented compact `0/1/2-sx` `SingleQubitBasis::RzSx` synthesis (`src/synthesis/single_qubit.rs`) with zero-angle / $2\pi$-spinor `rz` elision (`[]`, `[rz]`, `[rz?, sx, rz?]`, `[sx, sx, rz?]`, and 5-gate fallback) and strict `< 1e-12` equivalence checking.
+  - Extended `OneQubitFusionPass` (`src/optimizer/passes/one_qubit_fusion.rs`) with native target basis mode (`with_native_basis`, `with_target`), strict `(gate_count, sx_count)` reduction checks, and `sx`/`sxdg`/`u`/`u3` extraction; wired Stage 4.5 `cleanup_native_single_qubit_chains` right after `KakResynthesisPass` in `src/compiler/pipeline.rs`.
+  - Updated `docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md` and aligned versions to `0.5.1` (`qcc 0.5.1`, `qcc-py 0.5.1`).
+  - **WP14 Uncontended In-Process Benchmarks (`wp14_inprocess_results.json`)**:
+    - **Phase 70 (`18` workloads × `5` trials)**: `KAK ON B=1` kept `293 CX` while dropping depth `774 -> 601` (`-22.4%`) at `2.64 ms` med rust / `3.25 ms` Python (`4.98x` / `4.05x` faster than Qiskit `2.6.2` O2 `13.16 ms`, worst error `9.23e-16`, `18/18` PASS); `B=4` kept `278 CX` while dropping depth `730 -> 575`; `KAK OFF` dropped `690 -> 565`.
+    - **Heavy-Hex (`3` trials each)**: `27q` depth `665 -> 592` (`37.7 ms` rust / `51.0 ms` Python, `1,451 CX`, legal); `65q` depth `1,406 -> 1,298` (`211.2 ms` rust / `258.9 ms` Python, `6,409 CX`, legal); `127q` depth `3,425 -> 3,237` (`802.9 ms` rust / `902.3 ms` Python, `20,004 CX`, legal).
 
 
 

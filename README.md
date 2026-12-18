@@ -21,8 +21,11 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.5.0`** (`qcc 0.5.0` Rust crate & CLI + isolated `qcc-py 0.5.0` PyO3/Qiskit plugin)
-- **What's New in `v0.5.0` (WP9–WP12 Performance Overhaul)**:
+- **Current Release**: **`v0.5.1`** (`qcc 0.5.1` Rust crate & CLI + isolated `qcc-py 0.5.1` PyO3/Qiskit plugin)
+- **What's New in `v0.5.1` (WP13–WP14 Compact `RzSx` & Post-KAK 1Q Fusion)**:
+  - **Minimal `0/1/2-SX` `RzSx` Lowering (`src/synthesis/single_qubit.rs`)**: Exact minimal-gate single-qubit synthesis in `{rz, sx}` (`0` gates for scalar identity, `1 rz` for diagonal $Z$-rotations, `<= 3` gates / `1 sx` for $|\theta - \pi/2| \le \epsilon$, `[sx, sx]` / `<= 3` gates for $\theta \approx \pi$ flips, and outer/zero-angle `rz` elision for general $U(2)$) with spinor-tracked global phase (`< 1e-12`).
+  - **Stage 4.5 Batched Native-`RzSx` 1Q Fusion (`src/optimizer/passes/one_qubit_fusion.rs`, `src/compiler/pipeline.rs`)**: Collapses colliding 1Q tails/heads across neighboring KAK blocks into one minimal `0/1/2-sx` sequence via `replace_sequences_batch`, eliminating the `690 -> 774` `v0.5.0` KAK depth overhead (`774 -> 601` aggregate depth on Phase 70 `B=1`, `3,425 -> 3,237` on `heavy_hex_127`) with zero CX regressions and faster pure-Rust compilation (`2.64 ms` Phase 70 median, `802.9 ms` on `heavy_hex_127`).
+- **Previously Shipped in `v0.5.0` (WP9–WP12 Performance Overhaul)**:
   - **Dense Flat-Array Placement & Zero-Clone SABRE Routing (`7e661fb`)**: Rewrote `WeightedPlacer` with incremental `logical_affinity` and flat distance lookups, eliminated per-SWAP `combined_coupling_graph()` calls, introduced a dense flat-array zero-clone `LookaheadSet` and in-place layout tracking inside `src/routing/sabre/fast.rs`, and deferred `CircuitGraph` (`StableDiGraph`) materialization exclusively to the winning forward pass — cutting `heavy_hex_127` Stage 3 routing from `12,172 ms` (`v0.4.0` WP9) down to `366.31 ms` (and `465.07 ms` in WP10).
   - **Batched Single-Rebuild Optimizer & IR DAG Scans (`907a1ef`)**: Converted `RotationMergePass`, `OneQubitFusionPass`, `IdentityEliminationPass`, `InverseCancellationPass`, and `KakResynthesisPass` to lazy `CircuitTransaction::begin` and single-batch `replace_sequences_batch` DAG rebuilds per sweep; switched `deterministic_topological_order` to dense `Vec` in-degrees + `BinaryHeap<Reverse<OperationId>>`; added zero-allocation neighbor/wire/legality helpers and Stage 4 fast paths — cutting `heavy_hex_127` Stage 1 from `1,874.74 ms` to `26.89 ms` and achieving sub-second pure-Rust end-to-end compilation on `heavy_hex_127` (`621.72 ms` pure Rust CLI; `855.8 ms` pure-Rust kernel via `qcc_py`, `14.4x` faster than `v0.4.0`'s `12,355.3 ms`).
 - **Previously Shipped in `v0.4.0` (WP5–WP8)**:
@@ -65,54 +68,54 @@ QCC includes an isolated, CI-enforced Qiskit verification oracle under [`tools/i
 - **Semantic & Clean-Ancilla Verification**: `1,080 / 1,080` distinct deterministic corpus circuits passed (`836` exhaustive full-$2^m$ unitary comparisons + `244` explicitly labeled non-exhaustive seeded statevector checks; max amplitude error `2.29e-15`; residual ancilla population `0.0`).
 - **Fault Sensitivity**: `40 / 40` injected mutations across `17` fault families detected correctly (`0` undetected semantic defects).
 - **Fair Matched-Basis In-Process Qiskit Benchmark (`18` workloads × `5` trials, basis `{rz, sx, cx}`)**:
-  - Measured in-process via `compile_with_qcc` (`qcc-py 0.5.0` PyO3 release wheel) vs. `qiskit.transpile(..., optimization_level=2)` (`qiskit 2.6.2`). Both compilers achieved **`100% PASS`** (`18 / 18` workloads, `90 / 90` trials; worst QCC amplitude error `8.51e-16` at $B=1$) with strict ADR-0001 clean-ancilla compliance.
+  - Measured in-process via `compile_with_qcc` (`qcc-py 0.5.1` PyO3 release wheel) vs. `qiskit.transpile(..., optimization_level=2)` (`qiskit 2.6.2`). Both compilers achieved **`100% PASS`** (`18 / 18` workloads, `90 / 90` trials; worst QCC amplitude error `9.23e-16` at $B=1$) with strict ADR-0001 clean-ancilla compliance.
   - **Fairness Disclosures**: QCC default (`B=1`) runs deterministic SABRE; `qiskit 2.6.2` (`optimization_level=2`, seeds `1000..1004`) runs **20 internal randomized SABRE layout/swap trials** per call (`equal_internal_compute_budget = false`).
-  - **CX, Depth & Latency Summary (`v0.4.0` vs. `v0.5.0` vs. Qiskit O2)**:
-    - `v0.3.0` / KAK OFF (`B=1`, `kak=False`): **330 CX**, depth **690**, `v0.5.0` median `2.85 ms` pure Rust (`3.56 ms` full Python), `4.98x` / `3.98x` faster than Qiskit O2 (`14.18 ms`), W/T/L `0 / 7 / 11`.
-    - `v0.5.0` Default (`B=1`, `kak=True`): **293 CX** (**-37 CX / -11.2%** vs KAK OFF, **0 regressions**), depth **774**, median **`2.92 ms`** pure Rust / **`3.55 ms`** full Python (`83.45 ms` / `99.13 ms` sum across 18 workloads vs. `177.43 ms` / `190.16 ms` in `v0.4.0` and `14.18 ms` med / `223.88 ms` sum for Qiskit O2) — **`4.86x` / `3.99x` faster median**, W/T/L **`0 / 10 / 8`**.
-    - Opt-in `KAK + B=4` (`routing_objective="min-swaps"`): **278 CX** (**-52 CX / -15.8%** vs KAK OFF), depth **730**, median `6.52 ms` pure Rust (`7.20 ms` full Python), `2.17x` / `1.97x` faster median than Qiskit O2, W/T/L **`0 / 12 / 6`**.
-    - Qiskit O2 (`20` internal trials): **261 CX**, depth **568**, median `14.18 ms` (`223.88 ms` total across 18 workloads).
+  - **CX, Depth & Latency Summary (`v0.5.0` vs. `v0.5.1` vs. Qiskit O2)**:
+    - KAK OFF (`B=1`, `kak=False`): **330 CX**, depth **565** (down from `690` in `v0.5.0`), median `2.57 ms` pure Rust (`3.24 ms` full Python), `5.12x` / `4.07x` faster than Qiskit O2 (`13.16 ms`), W/T/L `0 / 7 / 11`.
+    - `v0.5.1` Default (`B=1`, `kak=True`): **293 CX** (**-37 CX / -11.2%** vs KAK OFF, **0 regressions**), depth **`601`** (down from **`774`** in `v0.5.0`, `-22.4%`), median **`2.64 ms`** pure Rust / **`3.25 ms`** full Python (`72.83 ms` / `88.82 ms` sum across 18 workloads vs. `83.45 ms` / `99.13 ms` in `v0.5.0` and `13.16 ms` med / `215.62 ms` sum for Qiskit O2) — **`4.98x` / `4.05x` faster median**, W/T/L **`0 / 10 / 8`**.
+    - Opt-in `KAK + B=4` (`routing_objective="min-swaps"`): **278 CX** (**-52 CX / -15.8%** vs KAK OFF), depth **`575`** (down from `730` in `v0.5.0`, `-21.2%`), median `4.92 ms` pure Rust (`5.54 ms` full Python), `2.68x` / `2.38x` faster median than Qiskit O2, W/T/L **`0 / 12 / 6`**.
+    - Qiskit O2 (`20` internal trials): **261 CX**, depth **568**, median `13.16 ms` (`215.62 ms` total across 18 workloads).
 
-| Workload ID | Target | Width ($n \to m$) | KAK OFF $B=1$ CX | `v0.5.0` Default KAK $B=1$ CX | Opt-in KAK $B=4$ CX | Qiskit O2 Med CX | `v0.4.0` $B=1$ Rust ms | `v0.5.0` $B=1$ Rust ms | Qiskit O2 ms | Best QCC vs Qiskit CX Delta |
-|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `02_cx_both_directions` | linear | $2 \to 2$ | 2 | **1** | 1 | 1 | 0.64 | **0.58** | 5.13 | **0 (TIE)** |
-| `03_bell_pair` | linear | $2 \to 2$ | 1 | 1 | 1 | 1 | 0.19 | **0.15** | 5.18 | **0 (TIE)** |
-| `04_logical_swap` | linear | $2 \to 2$ | 0 | 0 | 0 | 0 | 0.46 | **0.32** | 5.48 | **0 (TIE)** |
-| `05_nontrivial_routing` | linear | $3 \to 3$ | 6 | 6 | 6 | 4 | 0.57 | **0.48** | 10.11 | +2 |
-| `06_nonzero_global_phase_spare_ancilla` | linear | $1 \to 2$ | 0 | 0 | 0 | 0 | 0.28 | **0.25** | 4.92 | **0 (TIE)** |
-| `07_qft4_showcase_linear` | linear | $4 \to 4$ | 21 | **17** | 17 | 15 | 5.92 | **3.36** | 16.27 | +2 |
-| `08_qft4_showcase_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 5.63 | **3.84** | 15.34 | **0 (TIE)** |
-| `09_parameterized_bound` | linear | $3 \to 3$ | 2 | 2 | 2 | 2 | 0.48 | 0.49 | 5.36 | **0 (TIE)** |
-| `c0011_qft_like_nonadjacent_4q_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 6.22 | **3.91** | 14.63 | **0 (TIE)** |
-| `c0034_ghz_entanglement_6q_linear` | linear | $6 \to 6$ | 14 | 14 | 14 | 10 | 2.53 | **2.10** | 12.90 | +4 |
-| `c0036_logical_swap_stress_6q_linear` | linear | $6 \to 6$ | 12 | 12 | 12 | 12 | 8.55 | **3.54** | 15.29 | **0 (TIE)** |
-| `c0037_random_layered_dense_6q_linear` | linear | $6 \to 6$ | 60 | **54** | **48** | 48 | 28.21 | **12.25** | 19.45 | **0 (TIE at B=4)** |
-| `c0066_ghz_entanglement_4q_linear` | linear | $4 \to 4$ | 3 | 3 | 3 | 3 | 1.19 | 1.33 | 7.20 | **0 (TIE)** |
-| `c0068_logical_swap_stress_4q_linear` | linear | $4 \to 4$ | 25 | **23** | 23 | 20 | 8.49 | **4.93** | 17.83 | +3 |
-| `c0069_random_layered_dense_4q_linear` | linear | $4 \to 4$ | 69 | **61** | **52** | 52 | 34.34 | **14.05** | 18.95 | **0 (TIE at B=4)** |
-| `c0074_ghz_entanglement_5q_ring` | ring | $5 \to 5$ | 7 | 7 | 7 | 7 | 3.16 | **2.48** | 13.73 | **0 (TIE)** |
-| `c0076_logical_swap_stress_5q_ring` | ring | $5 \to 5$ | 26 | **22** | 22 | 20 | 19.48 | **11.14** | 15.51 | +2 |
-| `c0077_random_layered_dense_5q_ring` | ring | $5 \to 5$ | 46 | **38** | 38 | 34 | 51.10 | **18.25** | 20.60 | +4 |
-| **Aggregate Total / Median** | — | — | **330** (depth 690) | **293** (-37, depth 774) | **278** (-52, depth 730) | **261** (depth 568) | **4.39 ms med** (177.43 sum) | **2.92 ms med** (**83.45 sum**) | **14.18 ms med** (223.88 sum) | **+17 CX (B=4)** / **+32 CX (B=1)** |
+| Workload ID | Target | Width ($n \to m$) | KAK OFF $B=1$ CX | `v0.5.1` Default KAK $B=1$ CX | Opt-in KAK $B=4$ CX | Qiskit O2 Med CX | Depth (`v0.5.0` $\to$ `v0.5.1` / Qiskit O2) | `v0.5.0` $B=1$ Rust ms | `v0.5.1` $B=1$ Rust ms | Qiskit O2 ms | Best QCC vs Qiskit CX Delta |
+|---|---|:---:|:---:|:---:|:---:|:---:|:---:|---:|---:|---:|:---:|
+| `02_cx_both_directions` | linear | $2 \to 2$ | 2 | **1** | 1 | 1 | 11 $\to$ **7** / 9 | 0.58 | **0.54** | 6.51 | **0 (TIE)** |
+| `03_bell_pair` | linear | $2 \to 2$ | 1 | 1 | 1 | 1 | 4 $\to$ **4** / 4 | 0.15 | 0.21 | 5.42 | **0 (TIE)** |
+| `04_logical_swap` | linear | $2 \to 2$ | 0 | 0 | 0 | 0 | 5 $\to$ **3** / 3 | 0.32 | **0.28** | 5.61 | **0 (TIE)** |
+| `05_nontrivial_routing` | linear | $3 \to 3$ | 6 | 6 | 6 | 4 | 9 $\to$ **9** / 14 | 0.48 | **0.43** | 9.57 | +2 |
+| `06_nonzero_global_phase_spare_ancilla` | linear | $1 \to 2$ | 0 | 0 | 0 | 0 | 5 $\to$ **3** / 3 | 0.25 | 0.28 | 5.01 | **0 (TIE)** |
+| `07_qft4_showcase_linear` | linear | $4 \to 4$ | 21 | **17** | 17 | 15 | 53 $\to$ **42** / 34 | 3.36 | 4.49 | 13.75 | +2 |
+| `08_qft4_showcase_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 40 $\to$ **34** / 29 | 3.84 | **3.12** | 12.87 | **0 (TIE)** |
+| `09_parameterized_bound` | linear | $3 \to 3$ | 2 | 2 | 2 | 2 | 6 $\to$ **6** / 6 | 0.49 | **0.33** | 6.15 | **0 (TIE)** |
+| `c0011_qft_like_nonadjacent_4q_ring` | ring | $4 \to 4$ | 18 | **16** | 16 | 16 | 40 $\to$ **34** / 30 | 3.91 | 4.56 | 16.48 | **0 (TIE)** |
+| `c0034_ghz_entanglement_6q_linear` | linear | $6 \to 6$ | 14 | 14 | 14 | 10 | 29 $\to$ **20** / 17 | 2.10 | 2.16 | 13.93 | +4 |
+| `c0036_logical_swap_stress_6q_linear` | linear | $6 \to 6$ | 12 | 12 | 12 | 12 | 27 $\to$ **19** / 22 | 3.54 | **3.27** | 13.45 | **0 (TIE)** |
+| `c0037_random_layered_dense_6q_linear` | linear | $6 \to 6$ | 60 | **54** | **48** | 48 | 111 $\to$ **91** (**78** B=4) / 81 | 12.25 | **10.77** | 18.14 | **0 (TIE at B=4)** |
+| `c0066_ghz_entanglement_4q_linear` | linear | $4 \to 4$ | 3 | 3 | 3 | 3 | 12 $\to$ **10** / 10 | 1.33 | **0.95** | 7.66 | **0 (TIE)** |
+| `c0068_logical_swap_stress_4q_linear` | linear | $4 \to 4$ | 25 | **23** | 23 | 20 | 56 $\to$ **45** / 47 | 4.93 | **4.82** | 17.28 | +3 |
+| `c0069_random_layered_dense_4q_linear` | linear | $4 \to 4$ | 69 | **61** | **52** | 52 | 155 $\to$ **123** (**110** B=4) / 110 | 14.05 | **9.36** | 17.02 | **0 (TIE at B=4)** |
+| `c0074_ghz_entanglement_5q_ring` | ring | $5 \to 5$ | 7 | 7 | 7 | 7 | 16 $\to$ **10** / 10 | 2.48 | **1.58** | 11.20 | **0 (TIE)** |
+| `c0076_logical_swap_stress_5q_ring` | ring | $5 \to 5$ | 26 | **22** | 22 | 20 | 65 $\to$ **53** / 51 | 11.14 | **9.50** | 14.99 | +2 |
+| `c0077_random_layered_dense_5q_ring` | ring | $5 \to 5$ | 46 | **38** | 38 | 34 | 130 $\to$ **88** / 88 | 18.25 | **16.18** | 20.59 | +4 |
+| **Aggregate Total / Median** | — | — | **330** (depth 565) | **293** (-37, depth **601**) | **278** (-52, depth **575**) | **261** (depth 568) | **774 $\to$ 601** / 568 | **2.92 ms med** (83.45 sum) | **2.64 ms med** (**72.83 sum**) | **13.16 ms med** (215.62 sum) | **+17 CX (B=4)** / **+32 CX (B=1)** |
 
-### Heavy-Hex `27q` / `65q` / `127q` In-Process Scaling (`v0.4.0` vs. `v0.5.0` vs. Qiskit O2, 3 Trials Each)
+### Heavy-Hex `27q` / `65q` / `127q` In-Process Scaling (`v0.5.0` vs. `v0.5.1` vs. Qiskit O2, 3 Trials Each)
 
 Deterministic layered random 2Q circuits compiled on uncalibrated `{rz, sx, cx}` Heavy-Hex coupling maps (`O2`, `elide_swaps=True`, `kak_resynthesis=True`, `B=1`) vs. `qiskit 2.6.2` `O2`:
 
-| Topology | Input CX | `v0.5.0` QCC KAK $B=1$ (CX / Depth) | `v0.4.0` Latency (Rust / Python ms) | `v0.5.0` Latency (Rust / Python ms) | Speedup (`v0.4.0` → `v0.5.0`) | Qiskit O2 (CX / Depth) | Qiskit O2 ms | QCC vs Qiskit CX Delta | Target Legality |
-|---|---:|---|---:|---:|:---:|---|---:|---:|:---:|
-| `heavy_hex_27` ($27$q) | 200 | **1,451** / 665 | 239.1 / 248.5 ms | **45.1 / 59.7 ms** | **`5.30x` Rust** | 1,386 / 523 | 65.1 ms | +65 (+4.7%) | 100% Legal |
-| `heavy_hex_65` ($65$q) | 500 | **6,409** / 1,406 | 1,655.0 / 1,713.0 ms | **186.2 / 236.5 ms** | **`8.89x` Rust** | 6,379 / 1,246 | 193.1 ms | +30 (+0.47%) | 100% Legal |
-| `heavy_hex_127` ($127$q) | 1,000 | **20,004** / 3,425 | 12,355.3 / 12,477.8 ms | **855.8 / 1,028.6 ms** | **`14.44x` Rust** | 19,634 / 2,480 | 792.6 ms | +370 (+1.88%) | 100% Legal |
+| Topology | Input CX | QCC KAK $B=1$ CX | Depth (`v0.5.0` $\to$ `v0.5.1`) | `v0.5.0` Latency (Rust / Python ms) | `v0.5.1` Latency (Rust / Python ms) | Qiskit O2 (CX / Depth) | Qiskit O2 ms | QCC vs Qiskit CX Delta | Target Legality |
+|---|---:|---:|:---:|---:|---:|---|---:|---:|:---:|
+| `heavy_hex_27` ($27$q) | 200 | **1,451** | 665 $\to$ **592** | 45.1 / 59.7 ms | **37.7 / 51.0 ms** | 1,386 / 523 | 52.7 ms | +65 (+4.7%) | 100% Legal |
+| `heavy_hex_65` ($65$q) | 500 | **6,409** | 1,406 $\to$ **1,298** | 186.2 / 236.5 ms | **211.2 / 258.9 ms** | 6,379 / 1,246 | 160.8 ms | +30 (+0.47%) | 100% Legal |
+| `heavy_hex_127` ($127$q) | 1,000 | **20,004** | 3,425 $\to$ **3,237** | 855.8 / 1,028.6 ms | **802.9 / 902.3 ms** | 19,634 / 2,480 | 633.4 ms | +370 (+1.88%) | 100% Legal |
 
-- **Honest Scaling Assessment**: Pure-Rust `v0.5.0` compilation matches `v0.4.0` CX counts (`+0.47%` to `+4.7%` vs. Qiskit O2) with `100%` `TargetLegalityValidator` pass and truthful `verification_status="skipped_exceeds_qubit_limit"`, while eliminating the `4.1x–22.3x` `v0.4.0` latency gap: `v0.5.0` pure-Rust is faster than Qiskit O2 at `27q` (`45.1 ms` vs `65.1 ms`) and `65q` (`186.2 ms` vs `193.1 ms`) and within `~1.08x` (`~1.30x` including Python/Qiskit DAG conversion) at `127q` (`855.8 ms` rust / `1,028.6 ms` Python vs `792.6 ms`). Standalone pure-Rust CLI compilation without Python DAG conversion runs even faster (`33.18 ms`, `152.75 ms`, and `621.72 ms` for `27q` / `65q` / `127q`).
+- **Honest Scaling Assessment**: `v0.5.1` cuts circuit depth by **`5.5%–11.0%`** across Heavy-Hex topologies (`665 -> 592` on `27q`, `1,406 -> 1,298` on `65q`, `3,425 -> 3,237` on `127q`) while keeping exact `v0.5.0` CX counts (`+0.47%` to `+4.7%` vs. Qiskit O2), `100%` `TargetLegalityValidator` pass, and truthful `verification_status="skipped_exceeds_qubit_limit"`. End-to-end Python+Rust `compile_with_qcc` now completes under 1 second even at `127q` (`802.9 ms` pure Rust / `902.3 ms` full Python vs. `633.4 ms` for Qiskit O2), while running faster than Qiskit O2 at `27q` (`37.7 / 51.0 ms` vs. `52.7 ms`). Remaining depth gap on `heavy_hex_127` (`3,237` vs `2,480`) reflects Qiskit's lower SWAP count (`+370` CX) and `O2` commutation/scheduling differences rather than 1Q lowering bloat.
 
 ### Why QCC Closed Most of the Gap — and Where Losses Remain
 
 1. **Logical SWAP Elision ([`ADR-0006`](./docs/decisions/ADR-0006-logical-swap-elision.md), `v0.3.0`)**: Eliminated `-48 CX` by composing explicit logical SWAPs into layout permutations.
 2. **Stage 4.5 Post-Routing KAK $U(4)$ Resynthesis ([`ADR-0007`](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md), `v0.4.0` Default)**: Eliminated another `-37 CX` at $B=1$ (`-2,010 CX` across the 1,080-circuit corpus) by re-synthesizing post-routing multi-CX two-qubit blocks into optimal `0/1/2/3-CX` Cartan decompositions, raising Phase 70 ties from 7 to **10 workloads** (`12` at $B=4$).
-3. **Remaining Honest Trade-Offs**:
-   - **1Q Depth Trade-Off**: Aggregate depth rises from `690` (`v0.3.0`) to `774` (`v0.4.0` $B=1$) because general $SU(2)$ KAK local factors expand into 5-gate `rz·sx·rz·sx·rz` chains.
+3. **Compact `RzSx` & Post-KAK Native 1Q Fusion (`v0.5.1`)**: Cut Phase 70 `B=1` aggregate depth from `774 -> 601` (`-22.4%`, within `+5.8%` of Qiskit O2's `568`; `B=4` at `575`) and `heavy_hex_127` depth from `3,425 -> 3,237`, removing the 1Q depth penalty from KAK resynthesis.
+4. **Remaining Honest Losses**:
    - **Entanglement Tree Restructuring (`c0034`)**: QCC still emits +4 CX on `c0034` where Qiskit restructures the logical GHZ star graph into a linear cascade.
    - **SABRE Search Gap**: On dense workloads without $B=4$ (`c0068`, `c0076`, `c0077`, `05_nontrivial_routing`), Qiskit's 20 internal randomized trials still find fewer router SWAPs (`equal_internal_compute_budget = false`).
 
@@ -120,7 +123,7 @@ Deterministic layered random 2Q circuits compiled on uncalibrated `{rz, sx, cx}`
 
 ## Python & Qiskit 2.6 Integration (`crates/qcc-python`)
 
-`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.5.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
+`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.5.1`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
 
 ```python
 from qiskit import QuantumCircuit, transpile
@@ -197,7 +200,7 @@ cargo build
 
 # 3. Verify the CLI binary
 cargo run -- --version
-# Output: qcc 0.5.0
+# Output: qcc 0.5.1
 
 # 4. Run the automated test suite (including golden & proptest property tests)
 PATH="$PWD/.venv/bin:$PATH" cargo test

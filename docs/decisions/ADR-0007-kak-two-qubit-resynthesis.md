@@ -1,7 +1,7 @@
 # ADR-0007: Pure-Rust KAK (Cartan) Two-Qubit Block Resynthesis (`--kak-resynthesis`)
 
 ## Status
-Accepted; Promoted to Default `true` in `v0.4.0` (WP8)
+Accepted; Promoted to Default `true` in `v0.4.0` (WP8); Compact `RzSx` & Post-KAK 1Q Fusion Added in `v0.5.1` (WP13–WP14)
 
 ## Context
 Following the `v0.3.0` release (logical SWAP elision enabled by default, WP3), work package WP5a audited the remaining two-qubit entangling gate (`cx`) redundancy across the 18 Phase 70 matched-basis workloads (`linear` and `ring` topologies, native basis `{rz, sx, cx}`, `O2` default pipeline, `B=1`):
@@ -62,6 +62,8 @@ QCC adopts **Pure-Rust $U(4)$ KAK (Cartan) Decomposition and Optimal 0/1/2/3-CX 
 
 ## Consequences
 - **Positive**: Captures routing-induced two-qubit gate cancellations (`-37 CX` on Phase 70 at $B=1$, `-2,010 CX` on the 1,080-circuit corpus) without adding any external linear algebra crates or touching `qcc-core`'s minimal dependency footprint.
-- **Depth Trade-Off**: Aggregate circuit depth across the 18 Phase 70 workloads increases from `690` (`v0.3.0`) to `774` (`v0.4.0` $B=1$) because general $SU(2)$ pre/post local factors around KAK blocks lower conservatively to `{rz, sx}` (`Rz·Sx·Rz·Sx·Rz`), prioritizing two-qubit `cx` minimization over 1Q depth.
+- **Depth Trade-Off (`v0.4.0`–`v0.5.0`) & Resolution (`v0.5.1`, WP13–WP14)**:
+  - In `v0.4.0`–`v0.5.0`, aggregate circuit depth across the 18 Phase 70 workloads rose from `690` (`v0.3.0`) to `774` ($B=1$) because non-identity $SU(2)$ KAK local factors lowered uniformly to 5-gate `rz·sx·rz·sx·rz` chains and colliding boundary tails/heads between adjacent blocks only merged consecutive `rz` rotations.
+  - **Resolved in `v0.5.1` (WP13–WP14)**: Compact `0/1/2-sx` `SingleQubitBasis::RzSx` lowering (`src/synthesis/single_qubit.rs`) plus Stage 4.5 batched native-`RzSx` `OneQubitFusionPass` immediately following `KakResynthesisPass` collapses colliding adjacent KAK 1Q tails/heads without altering CX counts: across the 18 Phase 70 workloads, `KAK ON` ($B=1$) drops aggregate depth from `774` to **`601`** (`-173` / `-22.4%`, vs. `565` `KAK OFF` and `568` Qiskit `2.6.2` O2) while preserving `293 CX` (`B=4` drops `730 -> 575` at `278 CX`); on `heavy_hex_127`, depth drops from `3,425` to **`3,237`** (`-188` / `-5.5%`) with `20,004 CX` and `802.9 ms` pure-Rust compile time.
 - **Neutral**: Isolated synthesis math (WP6a) is verified by exhaustive boundary tests and `proptest` $U(4)$ fuzzing (`500+` cases, worst error `1.000376e-14`), while post-routing pipeline consolidation (Stage 4.5) respects convexity, hazards, directed couplings, and ADR-0001 ancillas.
 - **Risk Mitigation**: Any numerical edge case in degenerate eigenspaces or near-boundary Weyl coordinates is caught fail-closed by the built-in $4 \times 4$ reconstruction check (`<= 1e-11`).
