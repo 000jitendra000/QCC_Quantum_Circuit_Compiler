@@ -3,10 +3,8 @@
 use std::collections::HashSet;
 
 use crate::ir::circuit::Circuit;
-use crate::ir::edge::DependencyKind;
 use crate::ir::error::IrValidationError;
 use crate::ir::operation::Operation;
-use crate::ir::wire::WireId;
 
 /// Looks up the expected arity and parameter count for canonical gate names.
 ///
@@ -116,16 +114,25 @@ pub fn validate_circuit(circuit: &Circuit) -> Result<(), IrValidationError> {
                     }
                 }
 
-                // Check operand distinctness
-                let mut distinct_qubits = HashSet::new();
-                for &q in qubits {
-                    if !distinct_qubits.insert(q) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "gate '{}' in op {:?} references duplicate qubit {}",
-                                gate_name, op_id, q
-                            ),
-                        });
+                // Check operand distinctness (zero-alloc for <= 2 qubits)
+                if qubits.len() == 2 && qubits[0] == qubits[1] {
+                    return Err(IrValidationError::WireDependencyInconsistent {
+                        reason: format!(
+                            "gate '{}' in op {:?} references duplicate qubit {}",
+                            gate_name, op_id, qubits[0]
+                        ),
+                    });
+                } else if qubits.len() > 2 {
+                    let mut distinct_qubits = HashSet::with_capacity(qubits.len());
+                    for &q in qubits {
+                        if !distinct_qubits.insert(q) {
+                            return Err(IrValidationError::WireDependencyInconsistent {
+                                reason: format!(
+                                    "gate '{}' in op {:?} references duplicate qubit {}",
+                                    gate_name, op_id, q
+                                ),
+                            });
+                        }
                     }
                 }
 
@@ -203,107 +210,8 @@ pub fn validate_circuit(circuit: &Circuit) -> Result<(), IrValidationError> {
         }
     }
 
-    // 4. Edge consistency checks
-    for (from_id, to_id, dep) in circuit.graph.all_edges() {
-        let from_op = circuit.graph.get_operation(from_id).ok_or_else(|| {
-            IrValidationError::WireDependencyInconsistent {
-                reason: format!("source operation {:?} does not exist", from_id),
-            }
-        })?;
-        let to_op = circuit.graph.get_operation(to_id).ok_or_else(|| {
-            IrValidationError::WireDependencyInconsistent {
-                reason: format!("target operation {:?} does not exist", to_id),
-            }
-        })?;
-
-        let from_effects = from_op.wire_effects();
-        let to_effects = to_op.wire_effects();
-
-        match dep.wire {
-            WireId::Quantum(q) => {
-                if !from_effects.quantum_writes.contains(&q) {
-                    return Err(IrValidationError::WireDependencyInconsistent {
-                        reason: format!(
-                            "edge ({:?} -> {:?}) on quantum wire {} invalid: source does not touch wire",
-                            from_id, to_id, q
-                        ),
-                    });
-                }
-                if !to_effects.quantum_writes.contains(&q) {
-                    return Err(IrValidationError::WireDependencyInconsistent {
-                        reason: format!(
-                            "edge ({:?} -> {:?}) on quantum wire {} invalid: target does not touch wire",
-                            from_id, to_id, q
-                        ),
-                    });
-                }
-            }
-            WireId::Classical(c) => match dep.kind {
-                DependencyKind::ClassicalRaw => {
-                    if !from_effects.classical_writes.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "RAW edge ({:?} -> {:?}) on bit {}: source does not write to bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                    if !to_effects.classical_reads.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "RAW edge ({:?} -> {:?}) on bit {}: target does not read bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                }
-                DependencyKind::ClassicalWar => {
-                    if !from_effects.classical_reads.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "WAR edge ({:?} -> {:?}) on bit {}: source does not read bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                    if !to_effects.classical_writes.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "WAR edge ({:?} -> {:?}) on bit {}: target does not write to bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                }
-                DependencyKind::ClassicalWaw => {
-                    if !from_effects.classical_writes.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "WAW edge ({:?} -> {:?}) on bit {}: source does not write to bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                    if !to_effects.classical_writes.contains(&c) {
-                        return Err(IrValidationError::WireDependencyInconsistent {
-                            reason: format!(
-                                "WAW edge ({:?} -> {:?}) on bit {}: target does not write to bit",
-                                from_id, to_id, c
-                            ),
-                        });
-                    }
-                }
-                _ => {
-                    return Err(IrValidationError::WireDependencyInconsistent {
-                        reason: format!(
-                            "unexpected dependency kind {:?} on classical wire {}",
-                            dep.kind, c
-                        ),
-                    });
-                }
-            },
-        }
-    }
+    // 4. Edge consistency checks (direct graph reference scan, zero edge-Vec alloc)
+    circuit.graph.validate_wire_edges()?;
 
     // 5. Deterministic topological sort check
     circuit

@@ -14,8 +14,8 @@ use crate::target::cost::CostModel;
 use crate::target::model::Target;
 use crate::target::operation::PhysicalQubitId;
 use crate::translation::rules::{
-    check_operation_legality_with_exprs, DecompositionCandidate, SingleQubitSynthesisRule,
-    TranslationRuleRegistry,
+    check_operation_legality_with_exprs, is_operation_legal_on_target, DecompositionCandidate,
+    SingleQubitSynthesisRule, TranslationRuleRegistry,
 };
 use crate::translation::{TranslationError, TranslationReport};
 
@@ -119,6 +119,33 @@ impl BasisTranslationEngine {
     ) -> Result<(Circuit, TranslationReport), TranslationError> {
         let initial_cost = self.cost_model.evaluate_circuit(&self.target, circuit);
 
+        // Fast-path: if every operation is already legal on target, clone circuit directly
+        // without rebuilding the DAG operation-by-operation.
+        let mut examined_fast = 0usize;
+        let mut all_legal = true;
+        for node in circuit.graph.nodes() {
+            examined_fast += 1;
+            if is_operation_legal_on_target(&self.target, &node.operation).is_err() {
+                all_legal = false;
+                break;
+            }
+        }
+        if all_legal {
+            circuit.validate()?;
+            let mut translated = circuit.clone();
+            translated.name = format!("{}_translated", circuit.name);
+            let report = TranslationReport {
+                operations_examined: examined_fast,
+                operations_preserved: examined_fast,
+                operations_decomposed: 0,
+                total_emitted_operations: examined_fast,
+                global_phase_delta: 0.0,
+                initial_cost: initial_cost.clone(),
+                final_cost: initial_cost,
+            };
+            return Ok((translated, report));
+        }
+
         let mut translated = Circuit::new(format!("{}_translated", circuit.name));
         for reg in &circuit.quantum_registers {
             translated.add_quantum_register(&reg.name, reg.size)?;
@@ -209,6 +236,26 @@ impl BasisTranslationEngine {
         let (translated, report) = self.translate_circuit(circuit)?;
         *circuit = translated;
         Ok(report)
+    }
+
+    /// Zero-clone Stage 4 fast path: scans `circuit` first and performs basis lowering in-place
+    /// only if at least one operation is not yet legal on `target`.
+    pub(crate) fn translate_circuit_in_place_if_needed(
+        &self,
+        circuit: &mut Circuit,
+    ) -> Result<Option<TranslationReport>, TranslationError> {
+        let mut all_legal = true;
+        for node in circuit.graph.nodes() {
+            if is_operation_legal_on_target(&self.target, &node.operation).is_err() {
+                all_legal = false;
+                break;
+            }
+        }
+        if all_legal {
+            return Ok(None);
+        }
+        let report = self.translate_circuit_in_place(circuit)?;
+        Ok(Some(report))
     }
 
     /// Translates a single operation into a sequence of target-supported operations.

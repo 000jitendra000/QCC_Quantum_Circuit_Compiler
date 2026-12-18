@@ -28,21 +28,67 @@ pub fn check_operation_legality_with_exprs(
     operands: &[PhysicalQubitId],
     parameters: &[ParameterExpr],
 ) -> Result<(), LegalityError> {
-    let const_params: Option<Vec<f64>> = parameters.iter().map(|p| p.as_constant()).collect();
-    if let Some(params_f64) = const_params {
-        target.check_operation_legality(op_name, operands, &params_f64)
-    } else {
-        target.check_operand_legality(op_name, operands)?;
-        if let Some(desc) = target.operation(op_name) {
-            if desc.parameter_count() != parameters.len() {
-                return Err(LegalityError::ParameterCountMismatch {
-                    operation: op_name.to_string(),
-                    expected: desc.parameter_count(),
-                    actual: parameters.len(),
-                });
+    if parameters.len() <= 4 {
+        let mut stack_params = [0.0f64; 4];
+        let mut all_const = true;
+        for (i, p) in parameters.iter().enumerate() {
+            if let Some(v) = p.as_constant() {
+                stack_params[i] = v;
+            } else {
+                all_const = false;
+                break;
             }
         }
-        Ok(())
+        if all_const {
+            return target.check_operation_legality(
+                op_name,
+                operands,
+                &stack_params[..parameters.len()],
+            );
+        }
+    } else if let Some(params_f64) = parameters
+        .iter()
+        .map(|p| p.as_constant())
+        .collect::<Option<Vec<f64>>>()
+    {
+        return target.check_operation_legality(op_name, operands, &params_f64);
+    }
+
+    target.check_operand_legality(op_name, operands)?;
+    if let Some(desc) = target.operation(op_name) {
+        if desc.parameter_count() != parameters.len() {
+            return Err(LegalityError::ParameterCountMismatch {
+                operation: op_name.to_string(),
+                expected: desc.parameter_count(),
+                actual: parameters.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Zero-allocation helper checking whether a circuit `Operation` is legal on `target`.
+#[inline]
+pub(crate) fn is_operation_legal_on_target(
+    target: &Target,
+    op: &Operation,
+) -> Result<(), LegalityError> {
+    let qubits = op.qubits();
+    if qubits.len() <= 4 {
+        let mut phys_buf = [PhysicalQubitId(0); 4];
+        for (i, &q) in qubits.iter().enumerate() {
+            phys_buf[i] = PhysicalQubitId(q.0 as u32);
+        }
+        check_operation_legality_with_exprs(
+            target,
+            op.name(),
+            &phys_buf[..qubits.len()],
+            op.parameters(),
+        )
+    } else {
+        let phys: Vec<PhysicalQubitId> =
+            qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)).collect();
+        check_operation_legality_with_exprs(target, op.name(), &phys, op.parameters())
     }
 }
 

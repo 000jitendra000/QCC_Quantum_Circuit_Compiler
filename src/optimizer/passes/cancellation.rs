@@ -217,87 +217,86 @@ impl CompilerPass for InverseCancellationPass {
         let mut stats = InverseCancellationStats::default();
         let mut rejected_pairs: HashSet<(OperationId, OperationId)> = HashSet::new();
 
-        let mut tx = CircuitTransaction::begin(circuit);
-        let mut iteration = 0;
-        let mut modified = false;
+        let collect_pairs =
+            |graph: &crate::ir::graph::CircuitGraph,
+             rejected: &mut HashSet<(OperationId, OperationId)>|
+             -> Result<Vec<(OperationId, OperationId, GateCategory)>, PassError> {
+                let order =
+                    graph
+                        .deterministic_topological_order()
+                        .map_err(|source| PassError::Ir {
+                            pass_id: self.id(),
+                            source,
+                        })?;
 
-        while iteration < self.config.max_iterations {
-            iteration += 1;
+                let mut used_ids: HashSet<OperationId> = HashSet::new();
+                let mut pairs: Vec<(OperationId, OperationId, GateCategory)> = Vec::new();
 
-            let ordered_nodes =
-                tx.circuit()
-                    .graph
-                    .ordered_nodes()
-                    .map_err(|source| PassError::Ir {
-                        pass_id: self.id(),
-                        source,
-                    })?;
-
-            let mut used_ids: HashSet<OperationId> = HashSet::new();
-            let mut pairs_to_remove: Vec<(OperationId, OperationId, GateCategory)> = Vec::new();
-
-            for node in &ordered_nodes {
-                if used_ids.contains(&node.id) {
-                    continue;
-                }
-
-                // Only quantum gate operations can have unitary inverses
-                if !matches!(node.operation, Operation::Gate { .. }) {
-                    continue;
-                }
-
-                // Check for a wire-adjacent candidate partner
-                if let Some(partner_id) = find_adjacent_partner(&tx.circuit().graph, node) {
-                    if used_ids.contains(&partner_id) {
+                for node_id in order {
+                    if used_ids.contains(&node_id) {
                         continue;
                     }
-
-                    let partner_node = match tx.circuit().graph.get_node(partner_id) {
-                        Some(n) => n,
-                        None => continue,
+                    let Some(node) = graph.get_node(node_id) else {
+                        continue;
                     };
-
-                    if !matches!(partner_node.operation, Operation::Gate { .. }) {
+                    if !matches!(node.operation, Operation::Gate { .. }) {
                         continue;
                     }
 
-                    // Test exact mathematical inverse relationship
-                    let is_inv = are_inverses_with_config(
-                        &node.operation,
-                        &partner_node.operation,
-                        self.config.tolerance,
-                        &self.config.symbol_env,
-                    );
+                    if let Some(partner_id) = find_adjacent_partner(graph, node) {
+                        if used_ids.contains(&partner_id) {
+                            continue;
+                        }
+                        let Some(partner_node) = graph.get_node(partner_id) else {
+                            continue;
+                        };
+                        if !matches!(partner_node.operation, Operation::Gate { .. }) {
+                            continue;
+                        }
 
-                    if is_inv {
-                        used_ids.insert(node.id);
-                        used_ids.insert(partner_id);
-
-                        let category = categorize_gate(&node.operation);
-                        pairs_to_remove.push((node.id, partner_id, category));
-                    } else {
-                        rejected_pairs.insert((node.id, partner_id));
+                        let is_inv = are_inverses_with_config(
+                            &node.operation,
+                            &partner_node.operation,
+                            self.config.tolerance,
+                            &self.config.symbol_env,
+                        );
+                        if is_inv {
+                            used_ids.insert(node.id);
+                            used_ids.insert(partner_id);
+                            pairs.push((node.id, partner_id, categorize_gate(&node.operation)));
+                        } else {
+                            rejected.insert((node.id, partner_id));
+                        }
                     }
                 }
-            }
+                Ok(pairs)
+            };
 
-            if pairs_to_remove.is_empty() {
-                break;
-            }
+        if self.config.max_iterations == 0 {
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
 
-            modified = true;
-            for (id_a, id_b, cat) in pairs_to_remove {
-                tx.remove_operation(id_a)
-                    .map_err(|err| PassError::ExecutionFailed {
-                        pass_id: self.id(),
-                        reason: format!("failed to remove operation {id_a}: {err}"),
-                    })?;
-                tx.remove_operation(id_b)
-                    .map_err(|err| PassError::ExecutionFailed {
-                        pass_id: self.id(),
-                        reason: format!("failed to remove operation {id_b}: {err}"),
-                    })?;
+        // First iteration scans &circuit.graph directly to avoid cloning when unmodified.
+        let mut iteration = 1usize;
+        let first_pairs = collect_pairs(&circuit.graph, &mut rejected_pairs)?;
+        if first_pairs.is_empty() {
+            stats.iterations = iteration;
+            stats.candidate_pairs_rejected = rejected_pairs.len();
+            stats.candidate_pairs_examined =
+                stats.inverse_pairs_cancelled + stats.candidate_pairs_rejected;
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
 
+        let mut tx = CircuitTransaction::begin(circuit);
+        let mut pending = first_pairs;
+
+        loop {
+            let mut batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
+                Vec::with_capacity(pending.len());
+            for (id_a, id_b, cat) in pending {
+                batches.push((vec![id_a, id_b], id_a, Vec::new()));
                 stats.inverse_pairs_cancelled += 1;
                 match cat {
                     GateCategory::SingleQubit => stats.single_qubit_pairs_cancelled += 1,
@@ -305,17 +304,27 @@ impl CompilerPass for InverseCancellationPass {
                     GateCategory::Rotation => stats.rotation_pairs_cancelled += 1,
                 }
             }
+
+            tx.replace_sequences_batch(batches)
+                .map_err(|err| PassError::ExecutionFailed {
+                    pass_id: self.id(),
+                    reason: format!("failed to batch-remove inverse pairs: {err}"),
+                })?;
+
+            if iteration >= self.config.max_iterations {
+                break;
+            }
+            iteration += 1;
+            pending = collect_pairs(&tx.circuit().graph, &mut rejected_pairs)?;
+            if pending.is_empty() {
+                break;
+            }
         }
 
         stats.iterations = iteration;
         stats.candidate_pairs_rejected = rejected_pairs.len();
         stats.candidate_pairs_examined =
             stats.inverse_pairs_cancelled + stats.candidate_pairs_rejected;
-
-        if !modified {
-            self.last_stats = Some(stats);
-            return Ok(PassResult::unmodified());
-        }
 
         tx.commit().map_err(|err| PassError::ExecutionFailed {
             pass_id: self.id(),
@@ -350,20 +359,13 @@ fn find_adjacent_partner(graph: &CircuitGraph, node: &NodeData) -> Option<Operat
         return None;
     }
 
-    // Direct successor on the first qubit wire
+    // Direct successor on the first qubit wire (zero-alloc)
     let q0 = qubits[0];
-    let succs = graph.successors(node.id);
-    let first_succ = succs
-        .iter()
-        .find(|(_, dep)| dep.wire == WireId::Quantum(q0))
-        .map(|(target_id, _)| *target_id)?;
+    let first_succ = graph.adjacent_quantum_successor(node.id, q0)?;
 
     // Check that all other qubit wires also connect directly to `first_succ`
     for &q in &qubits[1..] {
-        let has_direct_edge = succs
-            .iter()
-            .any(|(target_id, dep)| *target_id == first_succ && dep.wire == WireId::Quantum(q));
-        if !has_direct_edge {
+        if !graph.has_direct_wire_edge(node.id, first_succ, WireId::Quantum(q)) {
             return None;
         }
     }

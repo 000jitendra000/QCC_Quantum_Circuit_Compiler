@@ -1,5 +1,7 @@
 //! Integration test runner for the QCC compiler optimizer subsystem.
 
+#[path = "optimizer/batched_rewrites.rs"]
+mod batched_rewrites;
 #[path = "optimizer/cancellation.rs"]
 mod cancellation;
 #[path = "optimizer/commutation.rs"]

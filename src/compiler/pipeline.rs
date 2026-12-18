@@ -481,24 +481,23 @@ impl CompilerPipeline {
         // Correct any direction-sensitive physical entangling gates (e.g. reverse CX
         // along directed coupling edges using Hadamard conjugation) and lower any
         // non-native single-qubit operations in-place on the same physical operands.
-        let (dir_circuit, dir_report) = if self.config.translation.enable_direction_correction {
-            let corrector = TwoQubitDirectionCorrector::new(target.clone());
-            let (corrected, rep) = corrector.correct_circuit(&routed_circuit)?;
-            (corrected, Some(rep))
-        } else {
-            (routed_circuit, None)
-        };
-
-        let (mut final_phys_circuit, post_trans_report) =
-            if self.config.translation.enable_final_lowering {
-                let phys_engine = BasisTranslationEngine::new(target.clone())
-                    .with_max_depth(self.config.translation.max_depth)
-                    .with_verify_equivalence(self.config.translation.verify_local_equivalence);
-                let (phys_c, rep) = phys_engine.translate_circuit(&dir_circuit)?;
-                (phys_c, Some(rep))
+        let mut final_phys_circuit = routed_circuit;
+        let (directions_examined, directions_corrected) =
+            if self.config.translation.enable_direction_correction {
+                let corrector = TwoQubitDirectionCorrector::new(target.clone());
+                corrector.correct_circuit_in_place_if_needed(&mut final_phys_circuit)?
             } else {
-                (dir_circuit, None)
+                (0, 0)
             };
+
+        let post_trans_report = if self.config.translation.enable_final_lowering {
+            let phys_engine = BasisTranslationEngine::new(target.clone())
+                .with_max_depth(self.config.translation.max_depth)
+                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
+            phys_engine.translate_circuit_in_place_if_needed(&mut final_phys_circuit)?
+        } else {
+            None
+        };
         cleanup_consecutive_rotations(&mut final_phys_circuit)?;
 
         if self.config.verify_each_stage {
@@ -602,14 +601,8 @@ impl CompilerPipeline {
         };
 
         let post_routing_report = PostRoutingTranslationReport {
-            directions_examined: dir_report
-                .as_ref()
-                .map(|r| r.operations_examined)
-                .unwrap_or(0),
-            directions_corrected: dir_report
-                .as_ref()
-                .map(|r| r.operations_corrected)
-                .unwrap_or(0),
+            directions_examined,
+            directions_corrected,
             lowered_operations: post_trans_report
                 .as_ref()
                 .map(|r| r.operations_decomposed)

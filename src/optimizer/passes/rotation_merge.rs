@@ -48,12 +48,11 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 use crate::ir::circuit::Circuit;
-use crate::ir::graph::CircuitGraph;
-use crate::ir::node::{NodeData, OperationId};
+use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::rewrite::CircuitTransaction;
-use crate::ir::wire::{QubitId, WireId};
+use crate::ir::wire::QubitId;
 use crate::opt::context::PassContext;
 use crate::opt::errors::PassError;
 use crate::opt::pass::{CompilerPass, PassId, PassMutation, PassResult, SemanticDomain};
@@ -336,131 +335,115 @@ impl CompilerPass for RotationMergePass {
         let mut stats = RotationMergeStats::default();
         let mut rejected_pairs: HashSet<(OperationId, OperationId)> = HashSet::new();
 
-        let mut tx = CircuitTransaction::begin(circuit);
-        let mut iteration = 0;
-        let mut modified = false;
+        if self.config.max_iterations == 0 {
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
 
-        while iteration < self.config.max_iterations {
-            iteration += 1;
-
-            let ordered_nodes =
-                tx.circuit()
-                    .graph
-                    .ordered_nodes()
+        let collect_actions =
+            |current_graph: &crate::ir::graph::CircuitGraph,
+             rejected_pairs: &mut HashSet<(OperationId, OperationId)>|
+             -> Result<Vec<(OperationId, OperationId, MergeAction)>, PassError> {
+                let order = current_graph
+                    .deterministic_topological_order()
                     .map_err(|source| PassError::Ir {
                         pass_id: self.id(),
                         source,
                     })?;
 
-            let mut used_ids: HashSet<OperationId> = HashSet::new();
-            let mut actions: Vec<(OperationId, OperationId, MergeAction)> = Vec::new();
+                let mut used_ids: HashSet<OperationId> = HashSet::new();
+                let mut iter_actions: Vec<(OperationId, OperationId, MergeAction)> = Vec::new();
 
-            for node in &ordered_nodes {
-                if used_ids.contains(&node.id) {
-                    continue;
-                }
+                for node_id in order {
+                    if used_ids.contains(&node_id) {
+                        continue;
+                    }
+                    let Some(node) = current_graph.get_node(node_id) else {
+                        continue;
+                    };
 
-                let (axis1, q1, param1) = match extract_rotation(&node.operation) {
-                    Some(res) => res,
-                    None => continue,
-                };
+                    let (axis1, q1, param1) = match extract_rotation(&node.operation) {
+                        Some(res) => res,
+                        None => continue,
+                    };
 
-                // Find direct wire-adjacent successor on the same quantum wire
-                let partner_id = match find_adjacent_wire_partner(&tx.circuit().graph, node, q1) {
-                    Some(id) => id,
-                    None => continue,
-                };
+                    let Some(partner_id) = current_graph.adjacent_quantum_successor(node.id, q1)
+                    else {
+                        continue;
+                    };
 
-                if used_ids.contains(&partner_id) {
-                    continue;
-                }
+                    if used_ids.contains(&partner_id) {
+                        continue;
+                    }
 
-                let partner_node = match tx.circuit().graph.get_node(partner_id) {
-                    Some(n) => n,
-                    None => continue,
-                };
+                    let Some(partner_node) = current_graph.get_node(partner_id) else {
+                        continue;
+                    };
 
-                // Check that partner is a rotation on the SAME axis and SAME qubit
-                let (axis2, q2, param2) = match extract_rotation(&partner_node.operation) {
-                    Some(res) => res,
-                    None => {
+                    let (axis2, q2, param2) = match extract_rotation(&partner_node.operation) {
+                        Some(res) => res,
+                        None => {
+                            rejected_pairs.insert((node.id, partner_id));
+                            continue;
+                        }
+                    };
+
+                    if axis1 != axis2 || q1 != q2 {
                         rejected_pairs.insert((node.id, partner_id));
                         continue;
                     }
-                };
 
-                if axis1 != axis2 || q1 != q2 {
-                    rejected_pairs.insert((node.id, partner_id));
-                    continue;
-                }
-
-                // Both nodes are adjacent same-axis rotations on the same wire
-                let action = match self.plan_merge(axis1, q1, param1, param2) {
-                    Some(act) => act,
-                    None => {
-                        // Unresolved symbolic or unsupported combination under current policy
+                    let Some(action) = self.plan_merge(axis1, q1, param1, param2) else {
                         rejected_pairs.insert((node.id, partner_id));
                         continue;
-                    }
-                };
+                    };
 
-                used_ids.insert(node.id);
-                used_ids.insert(partner_id);
-                actions.push((node.id, partner_id, action));
-            }
+                    used_ids.insert(node.id);
+                    used_ids.insert(partner_id);
+                    iter_actions.push((node.id, partner_id, action));
+                }
 
-            if actions.is_empty() {
-                break;
-            }
+                Ok(iter_actions)
+            };
 
-            modified = true;
-            for (id_a, id_b, action) in actions {
+        let mut iteration = 1usize;
+        let first_actions = collect_actions(&circuit.graph, &mut rejected_pairs)?;
+        if first_actions.is_empty() {
+            stats.iterations = iteration;
+            stats.candidate_pairs_rejected = rejected_pairs.len();
+            stats.candidate_pairs_examined =
+                stats.rotations_merged + stats.candidate_pairs_rejected;
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
+
+        let mut tx = CircuitTransaction::begin(circuit);
+        let mut pending = first_actions;
+
+        loop {
+            let mut batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
+                Vec::with_capacity(pending.len());
+
+            for (id_a, id_b, action) in pending {
                 stats.rotations_merged += 1;
+                stats.operations_removed += 2;
 
                 match action {
                     MergeAction::EliminateExactZero => {
-                        tx.remove_operation(id_a)
-                            .map_err(|err| PassError::ExecutionFailed {
-                                pass_id: self.id(),
-                                reason: format!("failed to remove operation {id_a}: {err}"),
-                            })?;
-                        tx.remove_operation(id_b)
-                            .map_err(|err| PassError::ExecutionFailed {
-                                pass_id: self.id(),
-                                reason: format!("failed to remove operation {id_b}: {err}"),
-                            })?;
                         stats.exact_zero_identities_eliminated += 1;
-                        stats.operations_removed += 2;
+                        batches.push((vec![id_a, id_b], id_a, Vec::new()));
                     }
                     MergeAction::EliminatePhaseZero => {
-                        tx.remove_operation(id_a)
-                            .map_err(|err| PassError::ExecutionFailed {
-                                pass_id: self.id(),
-                                reason: format!("failed to remove operation {id_a}: {err}"),
-                            })?;
-                        tx.remove_operation(id_b)
-                            .map_err(|err| PassError::ExecutionFailed {
-                                pass_id: self.id(),
-                                reason: format!("failed to remove operation {id_b}: {err}"),
-                            })?;
                         tx.add_global_phase(ParameterExpr::Constant(PI));
                         stats.phase_zero_identities_eliminated += 1;
-                        stats.operations_removed += 2;
                         stats.global_phase_adjustments += 1;
+                        batches.push((vec![id_a, id_b], id_a, Vec::new()));
                     }
                     MergeAction::Fuse {
                         fused_op,
                         phase_adjustment,
                         is_symbolic,
                     } => {
-                        tx.fuse_operations(&[id_a, id_b], fused_op).map_err(|err| {
-                            PassError::ExecutionFailed {
-                                pass_id: self.id(),
-                                reason: format!(
-                                    "failed to fuse operations {id_a} and {id_b}: {err}"
-                                ),
-                            }
-                        })?;
                         if phase_adjustment.abs() > 1e-15 {
                             tx.add_global_phase(ParameterExpr::Constant(phase_adjustment));
                             stats.global_phase_adjustments += 1;
@@ -469,21 +452,31 @@ impl CompilerPass for RotationMergePass {
                             stats.symbolic_pairs_merged += 1;
                         }
                         stats.non_zero_rotations_fused += 1;
-                        stats.operations_removed += 2;
                         stats.operations_added += 1;
+                        batches.push((vec![id_a, id_b], id_a, vec![fused_op]));
                     }
                 }
+            }
+
+            tx.replace_sequences_batch(batches)
+                .map_err(|err| PassError::ExecutionFailed {
+                    pass_id: self.id(),
+                    reason: format!("failed to batch-merge rotations: {err}"),
+                })?;
+
+            if iteration >= self.config.max_iterations {
+                break;
+            }
+            iteration += 1;
+            pending = collect_actions(&tx.circuit().graph, &mut rejected_pairs)?;
+            if pending.is_empty() {
+                break;
             }
         }
 
         stats.iterations = iteration;
         stats.candidate_pairs_rejected = rejected_pairs.len();
         stats.candidate_pairs_examined = stats.rotations_merged + stats.candidate_pairs_rejected;
-
-        if !modified {
-            self.last_stats = Some(stats);
-            return Ok(PassResult::unmodified());
-        }
 
         tx.commit().map_err(|err| PassError::ExecutionFailed {
             pass_id: self.id(),
@@ -502,6 +495,57 @@ impl CompilerPass for RotationMergePass {
 }
 
 impl RotationMergePass {
+    /// Plans the merge action for a numeric total angle along `axis` on `qubit`.
+    fn plan_numeric_merge(&self, axis: RotationAxis, qubit: QubitId, sum: f64) -> MergeAction {
+        let norm =
+            normalize_rotation_angle(sum, self.config.tolerance, self.config.normalization_mode);
+
+        if norm.is_exact_zero() {
+            if self.config.eliminate_exact_zero {
+                return MergeAction::EliminateExactZero;
+            } else {
+                let fused_op = Operation::custom_gate(
+                    axis.gate_name(),
+                    vec![qubit],
+                    vec![ParameterExpr::Constant(0.0)],
+                );
+                return MergeAction::Fuse {
+                    fused_op,
+                    phase_adjustment: 0.0,
+                    is_symbolic: false,
+                };
+            }
+        }
+
+        if norm.is_phase_zero() {
+            if self.config.eliminate_phase_zero {
+                return MergeAction::EliminatePhaseZero;
+            } else {
+                let fused_op = Operation::custom_gate(
+                    axis.gate_name(),
+                    vec![qubit],
+                    vec![ParameterExpr::Constant(norm.angle)],
+                );
+                return MergeAction::Fuse {
+                    fused_op,
+                    phase_adjustment: norm.global_phase_correction,
+                    is_symbolic: false,
+                };
+            }
+        }
+
+        let fused_op = Operation::custom_gate(
+            axis.gate_name(),
+            vec![qubit],
+            vec![ParameterExpr::Constant(norm.angle)],
+        );
+        MergeAction::Fuse {
+            fused_op,
+            phase_adjustment: norm.global_phase_correction,
+            is_symbolic: false,
+        }
+    }
+
     /// Plans the merge action for two adjacent rotation parameters along `axis` on `qubit`.
     ///
     /// Returns `None` if the parameters cannot be safely combined (e.g. unresolved symbols
@@ -521,57 +565,7 @@ impl RotationMergePass {
             if !val1.is_finite() || !val2.is_finite() {
                 return None;
             }
-            let sum = val1 + val2;
-            let norm = normalize_rotation_angle(
-                sum,
-                self.config.tolerance,
-                self.config.normalization_mode,
-            );
-
-            if norm.is_exact_zero() {
-                if self.config.eliminate_exact_zero {
-                    return Some(MergeAction::EliminateExactZero);
-                } else {
-                    let fused_op = Operation::custom_gate(
-                        axis.gate_name(),
-                        vec![qubit],
-                        vec![ParameterExpr::Constant(0.0)],
-                    );
-                    return Some(MergeAction::Fuse {
-                        fused_op,
-                        phase_adjustment: 0.0,
-                        is_symbolic: false,
-                    });
-                }
-            }
-
-            if norm.is_phase_zero() {
-                if self.config.eliminate_phase_zero {
-                    return Some(MergeAction::EliminatePhaseZero);
-                } else {
-                    let fused_op = Operation::custom_gate(
-                        axis.gate_name(),
-                        vec![qubit],
-                        vec![ParameterExpr::Constant(norm.angle)],
-                    );
-                    return Some(MergeAction::Fuse {
-                        fused_op,
-                        phase_adjustment: norm.global_phase_correction,
-                        is_symbolic: false,
-                    });
-                }
-            }
-
-            let fused_op = Operation::custom_gate(
-                axis.gate_name(),
-                vec![qubit],
-                vec![ParameterExpr::Constant(norm.angle)],
-            );
-            return Some(MergeAction::Fuse {
-                fused_op,
-                phase_adjustment: norm.global_phase_correction,
-                is_symbolic: false,
-            });
+            return Some(self.plan_numeric_merge(axis, qubit, val1 + val2));
         }
 
         // Case 2: Symbolic parameters containing unbound variables
@@ -636,28 +630,7 @@ fn extract_rotation(op: &Operation) -> Option<(RotationAxis, QubitId, &Parameter
     }
 }
 
-/// Identifies if `node` has a unique direct successor on wire `WireId::Quantum(qubit)`.
-fn find_adjacent_wire_partner(
-    graph: &CircuitGraph,
-    node: &NodeData,
-    qubit: QubitId,
-) -> Option<OperationId> {
-    let wire = WireId::Quantum(qubit);
-    let succs = graph.successors(node.id);
-    let mut direct_succ = None;
-
-    for (target_id, dep) in succs {
-        if dep.wire == wire {
-            if direct_succ.is_some() {
-                // Should not occur for quantum linear wires
-                return None;
-            }
-            direct_succ = Some(target_id);
-        }
-    }
-
-    direct_succ
-}
+// Replaced per-pair Vec allocation with `CircuitGraph::adjacent_quantum_successor`.
 
 /// Checks if two parameter expressions are exact algebraic opposites ($p$ and $-p$ or $-p$ and $p$).
 fn are_algebraic_opposites(p1: &ParameterExpr, p2: &ParameterExpr) -> bool {

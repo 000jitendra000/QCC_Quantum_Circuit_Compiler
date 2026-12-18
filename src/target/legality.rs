@@ -157,14 +157,20 @@ impl TargetLegalityValidator {
         &self,
         circuit: &Circuit,
     ) -> Result<TargetLegalityReport, TargetLegalityError> {
-        let ordered_nodes = circuit.graph.ordered_nodes().map_err(|e| {
-            TargetLegalityError::DagError(format!("failed to order DAG nodes: {e}"))
-        })?;
+        let order = circuit
+            .graph
+            .deterministic_topological_order()
+            .map_err(|e| {
+                TargetLegalityError::DagError(format!("failed to order DAG nodes: {e}"))
+            })?;
 
         let mut operations_examined = 0;
         let mut violations = Vec::new();
 
-        for node in &ordered_nodes {
+        for id in order {
+            let Some(node) = circuit.graph.get_node(id) else {
+                continue;
+            };
             operations_examined += 1;
             if let Err(violation) = self.validate_node(node) {
                 violations.push(*violation);

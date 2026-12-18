@@ -31,7 +31,8 @@ use crate::target::model::Target;
 use crate::target::operation::PhysicalQubitId;
 use crate::translation::engine::{BasisTranslationEngine, DEFAULT_LOCAL_EQUIVALENCE_TOLERANCE};
 use crate::translation::rules::{
-    check_operation_legality_with_exprs, DecompositionCandidate, TranslationRule,
+    check_operation_legality_with_exprs, is_operation_legal_on_target, DecompositionCandidate,
+    TranslationRule,
 };
 use crate::translation::TranslationError;
 
@@ -381,6 +382,33 @@ impl TwoQubitDirectionCorrector {
     ) -> Result<(Circuit, DirectionCorrectionReport), DirectionError> {
         let initial_cost = self.cost_model.evaluate_circuit(&self.target, circuit);
 
+        // Fast-path: if every two-qubit operation is already legal on target, clone circuit directly
+        // without per-operation edge rebuild or redundant legality passes.
+        let mut examined_fast = 0usize;
+        let mut all_legal = true;
+        for node in circuit.graph.nodes() {
+            examined_fast += 1;
+            if node.operation.qubits().len() == 2
+                && is_operation_legal_on_target(&self.target, &node.operation).is_err()
+            {
+                all_legal = false;
+                break;
+            }
+        }
+        if all_legal {
+            let mut corrected = circuit.clone();
+            corrected.name = format!("{}_dir_corrected", circuit.name);
+            let report = DirectionCorrectionReport {
+                operations_examined: examined_fast,
+                operations_preserved: examined_fast,
+                operations_corrected: 0,
+                total_emitted_operations: examined_fast,
+                initial_cost: initial_cost.clone(),
+                final_cost: initial_cost,
+            };
+            return Ok((corrected, report));
+        }
+
         let mut corrected = Circuit::new(format!("{}_dir_corrected", circuit.name));
         for reg in &circuit.quantum_registers {
             corrected
@@ -606,6 +634,30 @@ impl TwoQubitDirectionCorrector {
         let (corrected, report) = self.correct_circuit(circuit)?;
         *circuit = corrected;
         Ok(report)
+    }
+
+    /// Zero-clone Stage 4 fast path: scans `circuit` first and mutates in-place only if any
+    /// two-qubit operation violates direction legality on `target`.
+    pub(crate) fn correct_circuit_in_place_if_needed(
+        &self,
+        circuit: &mut Circuit,
+    ) -> Result<(usize, usize), DirectionError> {
+        let mut examined = 0usize;
+        let mut needs_correction = false;
+        for node in circuit.graph.nodes() {
+            examined += 1;
+            if node.operation.qubits().len() == 2
+                && is_operation_legal_on_target(&self.target, &node.operation).is_err()
+            {
+                needs_correction = true;
+                break;
+            }
+        }
+        if !needs_correction {
+            return Ok((examined, 0));
+        }
+        let report = self.correct_circuit_in_place(circuit)?;
+        Ok((report.operations_examined, report.operations_corrected))
     }
 }
 

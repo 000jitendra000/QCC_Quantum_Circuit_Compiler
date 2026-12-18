@@ -159,6 +159,15 @@ pub fn elide_logical_swaps(circuit: &Circuit) -> Result<(Circuit, ElidedSwapPerm
     let num_qubits = circuit.num_qubits();
     let mut permutation = ElidedSwapPermutation::identity(num_qubits);
 
+    // Fast-path: if there are no logical SWAP gates in the circuit, preserve DAG directly.
+    if !circuit
+        .graph
+        .nodes()
+        .any(|n| n.operation.name().eq_ignore_ascii_case("swap"))
+    {
+        return Ok((circuit.clone(), permutation));
+    }
+
     let mut elided = Circuit::new(&circuit.name);
     elided.global_phase = circuit.global_phase.clone();
     elided.quantum_registers = circuit.quantum_registers.clone();

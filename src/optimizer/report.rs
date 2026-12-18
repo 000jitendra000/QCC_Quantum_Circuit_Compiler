@@ -1,11 +1,10 @@
 //! Audit reports, circuit metrics, and telemetry for compiler optimization pipelines.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::compiler::pass_diagnostic::PassDiagnosticReport;
 use crate::ir::circuit::Circuit;
-use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::opt::pass::PassId;
@@ -113,34 +112,7 @@ impl CircuitMetrics {
 /// where each operation node represents 1 sequential execution step:
 /// $$\text{depth}(v) = 1 + \max_{u \in \text{pred}(v)} \text{depth}(u)$$
 pub fn compute_circuit_depth(circuit: &Circuit) -> usize {
-    let order = match circuit.graph.deterministic_topological_order() {
-        Ok(order) => order,
-        Err(_) => return 0,
-    };
-    if order.is_empty() {
-        return 0;
-    }
-
-    let mut depths: HashMap<OperationId, usize> = HashMap::with_capacity(order.len());
-    let mut max_depth = 0;
-
-    for id in order {
-        let max_pred = circuit
-            .graph
-            .predecessors(id)
-            .into_iter()
-            .map(|(pred_id, _)| depths.get(&pred_id).copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-
-        let node_depth = max_pred + 1;
-        depths.insert(id, node_depth);
-        if node_depth > max_depth {
-            max_depth = node_depth;
-        }
-    }
-
-    max_depth
+    circuit.graph.critical_path_depth().unwrap_or(0)
 }
 
 /// Termination reason for an optimizer pipeline execution.

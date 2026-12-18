@@ -31,12 +31,11 @@ use std::f64::consts::PI;
 use crate::decomposition::euler::{decompose_euler, EulerBasis, EulerDecomposition};
 use crate::gate_catalog::GateCatalog;
 use crate::ir::circuit::Circuit;
-use crate::ir::graph::CircuitGraph;
 use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::rewrite::CircuitTransaction;
-use crate::ir::wire::{QubitId, WireId};
+use crate::ir::wire::QubitId;
 use crate::opt::context::PassContext;
 use crate::opt::errors::PassError;
 use crate::opt::pass::{CompilerPass, PassId, PassMutation, PassResult, SemanticDomain};
@@ -246,29 +245,33 @@ impl CompilerPass for OneQubitFusionPass {
         let mut stats = OneQubitFusionStats::default();
         let mut rejected_windows: HashSet<Vec<OperationId>> = HashSet::new();
 
-        let mut tx = CircuitTransaction::begin(circuit);
-        let mut iteration = 0;
-        let mut modified = false;
+        if self.config.max_iterations == 0 {
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
 
-        while iteration < self.config.max_iterations {
-            iteration += 1;
-
-            let ordered_nodes =
-                tx.circuit()
-                    .graph
-                    .ordered_nodes()
-                    .map_err(|source| PassError::Ir {
-                        pass_id: self.id(),
-                        source,
-                    })?;
+        type FusionAction = (Vec<OperationId>, Vec<Operation>, f64);
+        let collect_actions = |current_graph: &crate::ir::graph::CircuitGraph,
+                               stats: &mut OneQubitFusionStats,
+                               rejected_windows: &mut HashSet<Vec<OperationId>>|
+         -> Result<Vec<FusionAction>, PassError> {
+            let order = current_graph
+                .deterministic_topological_order()
+                .map_err(|source| PassError::Ir {
+                    pass_id: self.id(),
+                    source,
+                })?;
 
             let mut used_ids: HashSet<OperationId> = HashSet::new();
-            let mut actions: Vec<(Vec<OperationId>, Vec<Operation>, f64)> = Vec::new();
+            let mut iter_actions: Vec<(Vec<OperationId>, Vec<Operation>, f64)> = Vec::new();
 
-            for node in &ordered_nodes {
-                if used_ids.contains(&node.id) {
+            for node_id in order {
+                if used_ids.contains(&node_id) {
                     continue;
                 }
+                let Some(node) = current_graph.get_node(node_id) else {
+                    continue;
+                };
 
                 let (qubit, first_mat) =
                     match extract_single_qubit_matrix(&node.operation, &self.config.symbol_env) {
@@ -289,17 +292,16 @@ impl CompilerPass for OneQubitFusionPass {
                         }
                     }
 
-                    let succ_id =
-                        match find_adjacent_wire_successor(&tx.circuit().graph, curr_id, qubit) {
-                            Some(id) => id,
-                            None => break,
-                        };
+                    let succ_id = match current_graph.adjacent_quantum_successor(curr_id, qubit) {
+                        Some(id) => id,
+                        None => break,
+                    };
 
                     if used_ids.contains(&succ_id) {
                         break;
                     }
 
-                    let succ_node = match tx.circuit().graph.get_node(succ_id) {
+                    let succ_node = match current_graph.get_node(succ_id) {
                         Some(n) => n,
                         None => break,
                     };
@@ -387,22 +389,32 @@ impl CompilerPass for OneQubitFusionPass {
                     continue;
                 }
 
-                actions.push((window_ids, replacement_ops, total_phase));
+                iter_actions.push((window_ids, replacement_ops, total_phase));
             }
 
-            if actions.is_empty() {
-                break;
-            }
+            Ok(iter_actions)
+        };
 
-            for (target_ids, replacement_ops, total_phase) in actions {
+        let mut iteration = 1usize;
+        let first_actions = collect_actions(&circuit.graph, &mut stats, &mut rejected_windows)?;
+        if first_actions.is_empty() {
+            stats.iterations = iteration;
+            self.last_stats = Some(stats);
+            return Ok(PassResult::unmodified());
+        }
+
+        let mut tx = CircuitTransaction::begin(circuit);
+        let mut pending = first_actions;
+
+        loop {
+            let mut batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
+                Vec::with_capacity(pending.len());
+
+            for (target_ids, replacement_ops, total_phase) in pending {
                 let rem_count = target_ids.len();
                 let add_count = replacement_ops.len();
-
-                tx.replace_sequence(&target_ids, replacement_ops)
-                    .map_err(|err| PassError::ExecutionFailed {
-                        pass_id: self.id(),
-                        reason: format!("replace_sequence failed: {err}"),
-                    })?;
+                let anchor_id = target_ids[0];
+                batches.push((target_ids, anchor_id, replacement_ops));
 
                 let norm_phase = total_phase.rem_euclid(2.0 * PI);
                 let is_zero_phase = norm_phase <= self.config.tolerance
@@ -415,53 +427,44 @@ impl CompilerPass for OneQubitFusionPass {
                 stats.windows_fused += 1;
                 stats.operations_removed += rem_count;
                 stats.operations_added += add_count;
-                modified = true;
+            }
+
+            tx.replace_sequences_batch(batches)
+                .map_err(|err| PassError::ExecutionFailed {
+                    pass_id: self.id(),
+                    reason: format!("batch replace_sequences_batch failed: {err}"),
+                })?;
+
+            if iteration >= self.config.max_iterations {
+                break;
+            }
+            iteration += 1;
+            pending = collect_actions(&tx.circuit().graph, &mut stats, &mut rejected_windows)?;
+            if pending.is_empty() {
+                break;
             }
         }
 
         stats.iterations = iteration;
         self.last_stats = Some(stats);
 
-        if modified {
-            tx.commit().map_err(|err| PassError::ExecutionFailed {
-                pass_id: self.id(),
-                reason: format!("transaction commit failed: {err}"),
-            })?;
-            let summary = format!(
-                "fused {} windows (removed {} ops, added {} ops, {} phase adjustments in {} iterations)",
-                stats.windows_fused,
-                stats.operations_removed,
-                stats.operations_added,
-                stats.global_phase_adjustments,
-                stats.iterations
-            );
-            Ok(PassResult::modified(summary))
-        } else {
-            tx.rollback();
-            Ok(PassResult::unmodified())
-        }
+        tx.commit().map_err(|err| PassError::ExecutionFailed {
+            pass_id: self.id(),
+            reason: format!("transaction commit failed: {err}"),
+        })?;
+        let summary = format!(
+            "fused {} windows (removed {} ops, added {} ops, {} phase adjustments in {} iterations)",
+            stats.windows_fused,
+            stats.operations_removed,
+            stats.operations_added,
+            stats.global_phase_adjustments,
+            stats.iterations
+        );
+        Ok(PassResult::modified(summary))
     }
 }
 
-/// Identifies if `node_id` has a direct successor on wire `WireId::Quantum(qubit)`.
-fn find_adjacent_wire_successor(
-    graph: &CircuitGraph,
-    node_id: OperationId,
-    qubit: QubitId,
-) -> Option<OperationId> {
-    let wire = WireId::Quantum(qubit);
-    let mut direct_succ = None;
-    for (succ_id, dep) in graph.successors(node_id) {
-        if dep.wire == wire {
-            if direct_succ.is_some() {
-                // Quantum wires have linear single-reader/single-writer dependencies
-                return None;
-            }
-            direct_succ = Some(succ_id);
-        }
-    }
-    direct_succ
-}
+// Replaced per-window `graph.successors` Vec allocation with `CircuitGraph::adjacent_quantum_successor`.
 
 /// Extracts the single-qubit unitary matrix and target qubit for an operation.
 fn extract_single_qubit_matrix(

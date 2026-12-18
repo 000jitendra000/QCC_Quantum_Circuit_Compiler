@@ -173,6 +173,7 @@ impl OptimizerPipeline {
     ) -> Result<OptimizerReport, OptimizerError> {
         let circuit_name = circuit.name.clone();
         let initial_metrics = CircuitMetrics::compute(circuit);
+        let mut current_metrics = initial_metrics.clone();
 
         // Prime the context with initial circuit depth analysis
         context.insert_analysis(AnalysisId::CIRCUIT_DEPTH, initial_metrics.circuit_depth);
@@ -210,9 +211,11 @@ impl OptimizerPipeline {
                     context,
                     iteration,
                     step_index,
+                    current_metrics,
                     &mut total_duration_ns,
                     &mut diagnostic_reports,
                 )?;
+                current_metrics = report.final_metrics.clone();
                 if report.modified {
                     any_modified_in_iteration = true;
                     total_passes_modified += 1;
@@ -228,7 +231,7 @@ impl OptimizerPipeline {
         }
 
         let overall_duration_ns = total_timer_start.map(|s| s.elapsed().as_nanos());
-        let final_metrics = CircuitMetrics::compute(circuit);
+        let final_metrics = current_metrics;
 
         // Overall pipeline unitary equivalence verification
         let mut overall_equivalence_verified = None;
@@ -279,6 +282,7 @@ impl OptimizerPipeline {
     ) -> Result<OptimizerReport, OptimizerError> {
         let circuit_name = circuit.name.clone();
         let initial_metrics = CircuitMetrics::compute(circuit);
+        let mut current_metrics = initial_metrics.clone();
 
         // Prime the context with initial circuit depth analysis
         context.insert_analysis(AnalysisId::CIRCUIT_DEPTH, initial_metrics.circuit_depth);
@@ -384,9 +388,11 @@ impl OptimizerPipeline {
                     context,
                     iteration,
                     step_index,
+                    current_metrics,
                     &mut total_duration_ns,
                     &mut diagnostic_reports,
                 )?;
+                current_metrics = report.final_metrics.clone();
                 if report.modified {
                     any_modified_in_iteration = true;
                     total_passes_modified += 1;
@@ -409,7 +415,7 @@ impl OptimizerPipeline {
 
         let overall_duration_ns = total_timer_start.map(|s| s.elapsed().as_nanos());
 
-        let final_metrics = CircuitMetrics::compute(circuit);
+        let final_metrics = current_metrics;
 
         // Overall pipeline unitary equivalence verification
         let mut overall_equivalence_verified = None;
@@ -463,6 +469,7 @@ impl OptimizerPipeline {
         context: &mut PassContext,
         iteration: usize,
         step_index: usize,
+        metrics_before: CircuitMetrics,
         total_duration_ns: &mut u128,
         diagnostic_reports: &mut Vec<PassDiagnosticReport>,
     ) -> Result<PassExecutionReport, OptimizerError> {
@@ -474,7 +481,6 @@ impl OptimizerPipeline {
         };
         let pass_config = pass.config_summary();
 
-        let metrics_before = CircuitMetrics::compute(circuit);
         let snapshot_before = if self.config.diagnostics.enabled
             || (self.config.verify_equivalence && is_unitary_eligible(circuit))
         {
@@ -593,8 +599,8 @@ impl OptimizerPipeline {
         let invalidated = context.invalidate(&pass_result.preserved_analyses);
         let invalidated_strs: Vec<String> = invalidated.iter().map(|id| id.to_string()).collect();
 
-        // 5. Post-pass QccIR graph validation on candidate
-        if self.config.verify_graph {
+        // 5. Post-pass QccIR graph validation on candidate (when modified or diagnostics enabled)
+        if (pass_result.modified || self.config.diagnostics.enabled) && self.config.verify_graph {
             if let Err(source) = candidate.validate() {
                 if self.config.diagnostics.enabled {
                     let diag = build_failed_pass_report(
@@ -615,10 +621,14 @@ impl OptimizerPipeline {
         }
 
         // 6. Metrics after pass execution on candidate
-        let metrics_after = CircuitMetrics::compute(&candidate);
-
-        // Update context with freshly computed circuit depth
-        context.insert_analysis(AnalysisId::CIRCUIT_DEPTH, metrics_after.circuit_depth);
+        let metrics_after = if pass_result.modified {
+            let m = CircuitMetrics::compute(&candidate);
+            context.insert_analysis(AnalysisId::CIRCUIT_DEPTH, m.circuit_depth);
+            m
+        } else {
+            context.insert_analysis(AnalysisId::CIRCUIT_DEPTH, metrics_before.circuit_depth);
+            metrics_before.clone()
+        };
 
         // 7. Verification hook and/or historical equivalence check
         let mut equivalence_verified = None;
@@ -707,7 +717,9 @@ impl OptimizerPipeline {
         }
 
         // 8. Commit candidate: now circuit advances to this verified state
-        *circuit = candidate;
+        if pass_result.modified {
+            *circuit = candidate;
+        }
 
         Ok(PassExecutionReport {
             pass_id,

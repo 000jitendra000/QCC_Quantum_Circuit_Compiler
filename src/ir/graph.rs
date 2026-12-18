@@ -8,19 +8,20 @@
 //! - **Deterministic Topological Traversal**: Graph traversals use Kahn's algorithm with
 //!   a deterministic priority queue ordered by [`OperationId`] / sequence number.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use petgraph::algo::is_cyclic_directed;
 use petgraph::graph::NodeIndex;
 use petgraph::stable_graph::StableDiGraph;
-use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
 use petgraph::Direction;
 
 use crate::ir::edge::{DependencyKind, WireDependency};
 use crate::ir::error::IrError;
 use crate::ir::node::{NodeData, OperationId};
 use crate::ir::operation::Operation;
-use crate::ir::wire::{WireAccessState, WireId};
+use crate::ir::wire::{QubitId, WireAccessState, WireId};
 
 /// Canonical QccIR basic-block dependency directed acyclic graph.
 #[derive(Clone, Debug)]
@@ -154,23 +155,100 @@ impl CircuitGraph {
             ));
         }
 
-        let effects = node_data.operation.wire_effects();
-
-        // Reject duplicate qubits in quantum operations to prevent self-loops
-        let mut distinct = std::collections::HashSet::new();
-        for &q in &effects.quantum_writes {
-            if !distinct.insert(q) {
-                return Err(IrError::Validation(
-                    crate::ir::error::IrValidationError::WireDependencyInconsistent {
-                        reason: format!(
-                            "operation '{}' references duplicate qubit {}",
-                            node_data.operation.name(),
-                            q
-                        ),
-                    },
-                ));
+        let effects_opt;
+        let (quantum_writes, classical_reads, classical_writes, is_barrier): (
+            &[QubitId],
+            &[crate::ir::wire::ClassicalBitId],
+            &[crate::ir::wire::ClassicalBitId],
+            bool,
+        ) = match &node_data.operation {
+            Operation::Gate { qubits, .. } => {
+                if qubits.len() == 2 && qubits[0] == qubits[1] {
+                    return Err(IrError::Validation(
+                        crate::ir::error::IrValidationError::WireDependencyInconsistent {
+                            reason: format!(
+                                "operation '{}' references duplicate qubit {}",
+                                node_data.operation.name(),
+                                qubits[0]
+                            ),
+                        },
+                    ));
+                } else if qubits.len() > 2 {
+                    let mut distinct = std::collections::HashSet::with_capacity(qubits.len());
+                    for &q in qubits {
+                        if !distinct.insert(q) {
+                            return Err(IrError::Validation(
+                                crate::ir::error::IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "operation '{}' references duplicate qubit {}",
+                                        node_data.operation.name(),
+                                        q
+                                    ),
+                                },
+                            ));
+                        }
+                    }
+                }
+                (qubits.as_slice(), &[], &[], false)
             }
-        }
+            _ => {
+                effects_opt = Some(node_data.operation.wire_effects());
+                let effects = effects_opt.as_ref().expect("just set");
+                if effects.quantum_writes.len() == 2
+                    && effects.quantum_writes[0] == effects.quantum_writes[1]
+                {
+                    return Err(IrError::Validation(
+                        crate::ir::error::IrValidationError::WireDependencyInconsistent {
+                            reason: format!(
+                                "operation '{}' references duplicate qubit {}",
+                                node_data.operation.name(),
+                                effects.quantum_writes[0]
+                            ),
+                        },
+                    ));
+                } else if effects.quantum_writes.len() > 2 {
+                    let mut distinct =
+                        std::collections::HashSet::with_capacity(effects.quantum_writes.len());
+                    for &q in &effects.quantum_writes {
+                        if !distinct.insert(q) {
+                            return Err(IrError::Validation(
+                                crate::ir::error::IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "operation '{}' references duplicate qubit {}",
+                                        node_data.operation.name(),
+                                        q
+                                    ),
+                                },
+                            ));
+                        }
+                    }
+                }
+                (
+                    effects.quantum_writes.as_slice(),
+                    effects.classical_reads.as_slice(),
+                    effects.classical_writes.as_slice(),
+                    effects.is_barrier,
+                )
+            }
+        };
+
+        let quantum_writes_owned: Vec<QubitId> = if quantum_writes.is_empty() {
+            Vec::new()
+        } else {
+            quantum_writes.to_vec()
+        };
+        let classical_reads_owned: Vec<crate::ir::wire::ClassicalBitId> =
+            if classical_reads.is_empty() {
+                Vec::new()
+            } else {
+                classical_reads.to_vec()
+            };
+        let classical_writes_owned: Vec<crate::ir::wire::ClassicalBitId> =
+            if classical_writes.is_empty() {
+                Vec::new()
+            } else {
+                classical_writes.to_vec()
+            };
 
         let node_idx = self.graph.add_node(node_data);
 
@@ -178,7 +256,7 @@ impl CircuitGraph {
         self.id_map.insert(node_idx, op_id);
 
         // 1. Quantum wire dependencies
-        for &qubit in &effects.quantum_writes {
+        for &qubit in &quantum_writes_owned {
             let wire = WireId::Quantum(qubit);
             let state = self.access_states.entry(wire).or_default();
             let (prev_writer, prev_readers) = state.record_quantum_update(op_id);
@@ -187,7 +265,7 @@ impl CircuitGraph {
                 let is_prev_barrier = self
                     .get_operation(prev)
                     .is_some_and(|op| matches!(op, Operation::Barrier { .. }));
-                let kind = if effects.is_barrier || is_prev_barrier {
+                let kind = if is_barrier || is_prev_barrier {
                     DependencyKind::BarrierBoundary
                 } else {
                     DependencyKind::QuantumOrder
@@ -198,7 +276,7 @@ impl CircuitGraph {
                 let is_reader_barrier = self
                     .get_operation(reader)
                     .is_some_and(|op| matches!(op, Operation::Barrier { .. }));
-                let kind = if effects.is_barrier || is_reader_barrier {
+                let kind = if is_barrier || is_reader_barrier {
                     DependencyKind::BarrierBoundary
                 } else {
                     DependencyKind::QuantumOrder
@@ -208,7 +286,7 @@ impl CircuitGraph {
         }
 
         // 2. Classical wire reads (RAW)
-        for &bit in &effects.classical_reads {
+        for &bit in &classical_reads_owned {
             let wire = WireId::Classical(bit);
             let state = self.access_states.entry(wire).or_default();
             if let Some(prev_writer) = state.record_read(op_id) {
@@ -221,7 +299,7 @@ impl CircuitGraph {
         }
 
         // 3. Classical wire writes (WAW and WAR)
-        for &bit in &effects.classical_writes {
+        for &bit in &classical_writes_owned {
             let wire = WireId::Classical(bit);
             let state = self.access_states.entry(wire).or_default();
             let (prev_writer, prev_readers) = state.record_write(op_id);
@@ -329,6 +407,139 @@ impl CircuitGraph {
         succs
     }
 
+    /// Returns the unique direct successor on quantum wire `qubit` without allocating.
+    #[inline]
+    pub(crate) fn adjacent_quantum_successor(
+        &self,
+        id: OperationId,
+        qubit: QubitId,
+    ) -> Option<OperationId> {
+        let wire = WireId::Quantum(qubit);
+        let node_idx = *self.node_map.get(&id)?;
+        let mut direct_succ = None;
+        for edge in self.graph.edges_directed(node_idx, Direction::Outgoing) {
+            if edge.weight().wire == wire {
+                if direct_succ.is_some() {
+                    return None;
+                }
+                direct_succ = Some(*self.id_map.get(&edge.target())?);
+            }
+        }
+        direct_succ
+    }
+
+    /// Returns the unique direct predecessor on quantum wire `qubit` without allocating.
+    #[inline]
+    pub(crate) fn adjacent_quantum_predecessor(
+        &self,
+        id: OperationId,
+        qubit: QubitId,
+    ) -> Option<OperationId> {
+        let wire = WireId::Quantum(qubit);
+        let node_idx = *self.node_map.get(&id)?;
+        let mut direct_pred = None;
+        for edge in self.graph.edges_directed(node_idx, Direction::Incoming) {
+            if edge.weight().wire == wire {
+                if direct_pred.is_some() {
+                    return None;
+                }
+                direct_pred = Some(*self.id_map.get(&edge.source())?);
+            }
+        }
+        direct_pred
+    }
+
+    /// Returns `true` if `id` has any incoming or outgoing classical/non-quantum dependency edge.
+    #[inline]
+    pub(crate) fn has_classical_or_nonquantum_dependency(&self, id: OperationId) -> bool {
+        let Some(&node_idx) = self.node_map.get(&id) else {
+            return false;
+        };
+        let is_classical = |dep: &WireDependency| {
+            matches!(
+                dep.kind,
+                DependencyKind::ClassicalRaw
+                    | DependencyKind::ClassicalWar
+                    | DependencyKind::ClassicalWaw
+            ) || !matches!(dep.wire, WireId::Quantum(_))
+        };
+        self.graph
+            .edges_directed(node_idx, Direction::Incoming)
+            .any(|e| is_classical(e.weight()))
+            || self
+                .graph
+                .edges_directed(node_idx, Direction::Outgoing)
+                .any(|e| is_classical(e.weight()))
+    }
+
+    /// Iterates direct successor `OperationId`s without allocating a vector or cloning edge weights.
+    #[inline]
+    pub(crate) fn for_each_successor_id(&self, id: OperationId, mut f: impl FnMut(OperationId)) {
+        if let Some(&node_idx) = self.node_map.get(&id) {
+            for edge in self.graph.edges_directed(node_idx, Direction::Outgoing) {
+                if let Some(&succ_id) = self.id_map.get(&edge.target()) {
+                    f(succ_id);
+                }
+            }
+        }
+    }
+
+    /// Iterates direct predecessor `OperationId`s without allocating a vector or cloning edge weights.
+    #[inline]
+    pub(crate) fn for_each_predecessor_id(&self, id: OperationId, mut f: impl FnMut(OperationId)) {
+        if let Some(&node_idx) = self.node_map.get(&id) {
+            for edge in self.graph.edges_directed(node_idx, Direction::Incoming) {
+                if let Some(&pred_id) = self.id_map.get(&edge.source()) {
+                    f(pred_id);
+                }
+            }
+        }
+    }
+
+    /// Computes critical-path DAG depth without allocating per-node predecessor vectors or hash maps.
+    pub(crate) fn critical_path_depth(&self) -> Result<usize, IrError> {
+        let order = self.deterministic_topological_order()?;
+        if order.is_empty() {
+            return Ok(0);
+        }
+        let mut depths = vec![0usize; self.graph.node_bound()];
+        let mut max_depth = 0usize;
+        for id in order {
+            let Some(&idx) = self.node_map.get(&id) else {
+                continue;
+            };
+            let mut max_pred = 0usize;
+            for edge in self.graph.edges_directed(idx, Direction::Incoming) {
+                max_pred = max_pred.max(depths[edge.source().index()]);
+            }
+            let d = max_pred + 1;
+            depths[idx.index()] = d;
+            if d > max_depth {
+                max_depth = d;
+            }
+        }
+        Ok(max_depth)
+    }
+
+    /// Returns `true` if there is a direct dependency edge `from -> to` on `wire`.
+    #[inline]
+    pub(crate) fn has_direct_wire_edge(
+        &self,
+        from: OperationId,
+        to: OperationId,
+        wire: WireId,
+    ) -> bool {
+        let Some(&from_idx) = self.node_map.get(&from) else {
+            return false;
+        };
+        let Some(&to_idx) = self.node_map.get(&to) else {
+            return false;
+        };
+        self.graph
+            .edges_directed(from_idx, Direction::Outgoing)
+            .any(|edge| edge.target() == to_idx && edge.weight().wire == wire)
+    }
+
     /// Returns all edges in the graph as tuples `(from, to, dependency)`.
     pub fn all_edges(&self) -> Vec<(OperationId, OperationId, WireDependency)> {
         let mut edges = Vec::with_capacity(self.graph.edge_count());
@@ -357,27 +568,24 @@ impl CircuitGraph {
             return Ok(Vec::new());
         }
 
-        // 1. Calculate in-degrees for all nodes
-        let mut in_degrees: HashMap<NodeIndex, usize> = HashMap::with_capacity(node_count);
+        // 1. Calculate in-degrees using a flat Vec indexed by NodeIndex
+        let mut in_degrees: Vec<usize> = vec![0usize; self.graph.node_bound()];
+        let mut ready_queue: BinaryHeap<Reverse<OperationId>> =
+            BinaryHeap::with_capacity(node_count.min(256));
         for idx in self.graph.node_indices() {
             let deg = self.graph.edges_directed(idx, Direction::Incoming).count();
-            in_degrees.insert(idx, deg);
-        }
-
-        // 2. Collect all ready nodes (in-degree == 0) in deterministic BTreeSet ordered by OperationId
-        let mut ready_queue: BTreeSet<OperationId> = BTreeSet::new();
-        for (&idx, &deg) in &in_degrees {
+            in_degrees[idx.index()] = deg;
             if deg == 0 {
                 if let Some(&op_id) = self.id_map.get(&idx) {
-                    ready_queue.insert(op_id);
+                    ready_queue.push(Reverse(op_id));
                 }
             }
         }
 
         let mut order = Vec::with_capacity(node_count);
 
-        // 3. Process ready queue in deterministic order
-        while let Some(op_id) = ready_queue.pop_first() {
+        // 3. Process ready queue in deterministic order (min OperationId via BinaryHeap<Reverse>)
+        while let Some(Reverse(op_id)) = ready_queue.pop() {
             order.push(op_id);
             let node_idx = *self
                 .node_map
@@ -386,16 +594,14 @@ impl CircuitGraph {
 
             for edge in self.graph.edges_directed(node_idx, Direction::Outgoing) {
                 let succ_idx = edge.target();
-                let deg = in_degrees
-                    .get_mut(&succ_idx)
-                    .expect("in_degrees consistency invariant");
+                let deg = &mut in_degrees[succ_idx.index()];
                 *deg = deg.saturating_sub(1);
                 if *deg == 0 {
                     let succ_id = *self
                         .id_map
                         .get(&succ_idx)
                         .expect("id_map consistency invariant");
-                    ready_queue.insert(succ_id);
+                    ready_queue.push(Reverse(succ_id));
                 }
             }
         }
@@ -405,6 +611,120 @@ impl CircuitGraph {
         }
 
         Ok(order)
+    }
+
+    /// Validates wire consistency across all graph edges without intermediate edge Vec clones.
+    pub(crate) fn validate_wire_edges(&self) -> Result<(), crate::ir::error::IrValidationError> {
+        use crate::ir::error::IrValidationError;
+        for edge in self.graph.edge_references() {
+            let src_idx = edge.source();
+            let dst_idx = edge.target();
+            let dep = edge.weight();
+            let from_node = self.graph.node_weight(src_idx).ok_or_else(|| {
+                IrValidationError::WireDependencyInconsistent {
+                    reason: "edge references missing source node".to_string(),
+                }
+            })?;
+            let to_node = self.graph.node_weight(dst_idx).ok_or_else(|| {
+                IrValidationError::WireDependencyInconsistent {
+                    reason: "edge references missing target node".to_string(),
+                }
+            })?;
+            let from_id = from_node.id;
+            let to_id = to_node.id;
+            let from_op = &from_node.operation;
+            let to_op = &to_node.operation;
+
+            match dep.wire {
+                WireId::Quantum(q) => {
+                    if !from_op.qubits().contains(&q) {
+                        return Err(IrValidationError::WireDependencyInconsistent {
+                            reason: format!(
+                                "edge ({:?} -> {:?}) on quantum wire {} invalid: source does not touch wire",
+                                from_id, to_id, q
+                            ),
+                        });
+                    }
+                    if !to_op.qubits().contains(&q) {
+                        return Err(IrValidationError::WireDependencyInconsistent {
+                            reason: format!(
+                                "edge ({:?} -> {:?}) on quantum wire {} invalid: target does not touch wire",
+                                from_id, to_id, q
+                            ),
+                        });
+                    }
+                }
+                WireId::Classical(c) => {
+                    let from_effects = from_op.wire_effects();
+                    let to_effects = to_op.wire_effects();
+                    match dep.kind {
+                        DependencyKind::ClassicalRaw => {
+                            if !from_effects.classical_writes.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "RAW edge ({:?} -> {:?}) on bit {}: source does not write to bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                            if !to_effects.classical_reads.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "RAW edge ({:?} -> {:?}) on bit {}: target does not read bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                        }
+                        DependencyKind::ClassicalWar => {
+                            if !from_effects.classical_reads.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "WAR edge ({:?} -> {:?}) on bit {}: source does not read bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                            if !to_effects.classical_writes.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "WAR edge ({:?} -> {:?}) on bit {}: target does not write to bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                        }
+                        DependencyKind::ClassicalWaw => {
+                            if !from_effects.classical_writes.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "WAW edge ({:?} -> {:?}) on bit {}: source does not write to bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                            if !to_effects.classical_writes.contains(&c) {
+                                return Err(IrValidationError::WireDependencyInconsistent {
+                                    reason: format!(
+                                        "WAW edge ({:?} -> {:?}) on bit {}: target does not write to bit",
+                                        from_id, to_id, c
+                                    ),
+                                });
+                            }
+                        }
+                        _ => {
+                            return Err(IrValidationError::WireDependencyInconsistent {
+                                reason: format!(
+                                    "unexpected dependency kind {:?} on classical wire {}",
+                                    dep.kind, c
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns an iterator over all node payloads in the graph.
@@ -433,7 +753,15 @@ impl CircuitGraph {
         &self,
         ordered_nodes: Vec<NodeData>,
     ) -> Result<Self, IrError> {
-        let mut new_graph = CircuitGraph::new();
+        let n = ordered_nodes.len();
+        let mut new_graph = CircuitGraph {
+            graph: StableDiGraph::with_capacity(n, n * 2),
+            node_map: HashMap::with_capacity(n),
+            id_map: HashMap::with_capacity(n),
+            access_states: HashMap::with_capacity(self.access_states.len()),
+            next_id: 1,
+            next_sequence: 1,
+        };
         let mut max_id = self.next_id;
 
         for (i, mut node_data) in ordered_nodes.into_iter().enumerate() {

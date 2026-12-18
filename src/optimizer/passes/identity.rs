@@ -375,15 +375,13 @@ impl CompilerPass for IdentityEliminationPass {
             return Ok(PassResult::unmodified());
         }
 
-        // 3. Perform atomic transactional removal
+        // 3. Perform atomic batched transactional removal in a single DAG rebuild
         let mut tx = CircuitTransaction::begin(circuit);
+        let mut batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
+            Vec::with_capacity(removal_candidates.len());
 
         for (op_id, reason) in removal_candidates {
-            tx.remove_operation(op_id)
-                .map_err(|err| PassError::ExecutionFailed {
-                    pass_id: self.id(),
-                    reason: format!("failed to remove operation {op_id}: {err}"),
-                })?;
+            batches.push((vec![op_id], op_id, Vec::new()));
 
             match reason {
                 RemovalReason::ExplicitIdentity => {
@@ -399,6 +397,12 @@ impl CompilerPass for IdentityEliminationPass {
                 }
             }
         }
+
+        tx.replace_sequences_batch(batches)
+            .map_err(|err| PassError::ExecutionFailed {
+                pass_id: self.id(),
+                reason: format!("failed to batch-remove identity operations: {err}"),
+            })?;
 
         tx.commit().map_err(|err| PassError::ExecutionFailed {
             pass_id: self.id(),
