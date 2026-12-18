@@ -53,14 +53,34 @@ pub fn place_circuit_with_coupling(
 
     let interactions = InteractionGraph::from_circuit(circuit);
     let distances = TopologyDistances::from_coupling_graph(coupling);
+    place_with_graph_and_distances(&interactions, &distances, strategy)
+}
 
+/// Computes an initial physical layout reusing a precomputed [`TopologyDistances`] matrix.
+pub(crate) fn place_circuit_with_distances(
+    circuit: &Circuit,
+    distances: &TopologyDistances,
+    strategy: PlacementStrategy,
+) -> Result<PlacementResult, PlacementError> {
+    if distances.num_qubits() == 0 {
+        return Err(PlacementError::ZeroPhysicalQubits);
+    }
+    let interactions = InteractionGraph::from_circuit(circuit);
+    place_with_graph_and_distances(&interactions, distances, strategy)
+}
+
+fn place_with_graph_and_distances(
+    interactions: &InteractionGraph,
+    distances: &TopologyDistances,
+    strategy: PlacementStrategy,
+) -> Result<PlacementResult, PlacementError> {
     match strategy {
-        PlacementStrategy::Identity => IdentityPlacer::new().place(&interactions, &distances),
+        PlacementStrategy::Identity => IdentityPlacer::new().place(interactions, distances),
         PlacementStrategy::Random { seed } => {
-            RandomPlacer::new(seed).place(&interactions, &distances)
+            RandomPlacer::new(seed).place(interactions, distances)
         }
-        PlacementStrategy::Degree => DegreePlacer::new().place(&interactions, &distances),
-        PlacementStrategy::Weighted => WeightedPlacer::new().place(&interactions, &distances),
+        PlacementStrategy::Degree => DegreePlacer::new().place(interactions, distances),
+        PlacementStrategy::Weighted => WeightedPlacer::new().place(interactions, distances),
     }
 }
 

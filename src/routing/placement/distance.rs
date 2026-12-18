@@ -73,6 +73,12 @@ impl TopologyDistances {
         self.num_qubits
     }
 
+    /// Returns the internal flattened distance slice (`u * num_qubits + v`).
+    #[inline]
+    pub(crate) fn raw_distances(&self) -> &[Option<usize>] {
+        &self.distances
+    }
+
     /// Returns the shortest path distance in edge hops between two physical qubits.
     ///
     /// Returns `Some(0)` if `p1 == p2`.

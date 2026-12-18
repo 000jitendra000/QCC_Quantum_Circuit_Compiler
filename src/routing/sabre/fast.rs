@@ -1,0 +1,1832 @@
+//! High-throughput flat-array SABRE routing engine.
+//!
+//! Eliminates per-iteration heap clones, `BTreeMap`/`BTreeSet` churn, repeated
+//! `target.combined_coupling_graph()` calls, and premature `CircuitGraph` construction
+//! during bidirectional dry runs while preserving exact deterministic selection,
+//! provenance, target legality, and tie-breaking semantics.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::f64::consts::PI;
+use std::time::{Duration, Instant};
+
+use crate::ir::circuit::Circuit;
+use crate::ir::node::OperationId;
+use crate::ir::operation::Operation;
+use crate::ir::parameter::ParameterExpr;
+use crate::ir::wire::QubitId;
+use crate::routing::cost::RoutingCostWeights;
+use crate::routing::layout::CircuitLayout;
+use crate::routing::layout_map::LayoutMap;
+use crate::routing::metrics::RoutingMetrics;
+use crate::routing::pathfinding::RoutingError;
+use crate::routing::placement::distance::TopologyDistances;
+use crate::routing::provenance::RouteProvenanceTracker;
+use crate::routing::sabre::candidate::CandidateSwap;
+use crate::routing::sabre::lookahead::LookaheadConfig;
+use crate::routing::sabre::scoring::ScoreComponents;
+use crate::routing::sabre::SabreRouterConfig;
+use crate::target::metrics::{DurationCost, MetricValue};
+use crate::target::model::Target;
+use crate::target::operation::PhysicalQubitId;
+
+/// Precomputed flat hardware connectivity, distance matrix, and SWAP legality tables
+/// built once per `route_circuit` / `route_single_pass` call.
+pub(crate) struct FastTargetCache {
+    pub(crate) num_physical: usize,
+    pub(crate) distances: TopologyDistances,
+    pub(crate) flat_dist: Vec<Option<usize>>,
+    pub(crate) disconnected_penalty: usize,
+    /// Undirected neighbors per physical qubit `(neighbor_idx, edge_id)` sorted by `neighbor_idx`.
+    pub(crate) neighbors: Vec<Vec<(usize, usize)>>,
+    pub(crate) num_edges: usize,
+    /// Registered 2Q gate names (`gate_idx -> name`) and flattened legality matrices (`u * n + v`).
+    gate_names: Vec<String>,
+    gate_legal_uv: Vec<Vec<bool>>,
+    /// SWAP emission properties precomputed from `Target`.
+    swap_supported: bool,
+    swap_legal_uv: Vec<bool>,
+    cx_supported: bool,
+    cx_legal_uv: Vec<bool>,
+    h_supported: bool,
+    rz_sx_supported: bool,
+    pub(crate) has_duration_metadata: bool,
+}
+
+impl FastTargetCache {
+    pub(crate) fn new(target: &Target) -> Self {
+        let n = target.num_qubits();
+        let coupling = target.combined_coupling_graph();
+        let distances = TopologyDistances::from_coupling_graph(&coupling);
+        let flat_dist = distances.raw_distances().to_vec();
+        let disconnected_penalty = distances.disconnected_penalty();
+
+        // Assign stable undirected edge IDs for u < v to deduplicate candidate SWAPs in O(1).
+        let mut edge_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut neighbors: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n);
+        for u_idx in 0..n {
+            let u = PhysicalQubitId::new(u_idx as u32);
+            let nbrs = distances.neighbors(u);
+            let mut list = Vec::with_capacity(nbrs.len());
+            for &v in nbrs {
+                let v_idx = v.index();
+                let key = if u_idx <= v_idx {
+                    (u_idx, v_idx)
+                } else {
+                    (v_idx, u_idx)
+                };
+                let next_id = edge_map.len();
+                let edge_id = *edge_map.entry(key).or_insert(next_id);
+                list.push((v_idx, edge_id));
+            }
+            neighbors.push(list);
+        }
+        let num_edges = edge_map.len();
+
+        let swap_supported = target.is_operation_supported("swap");
+        let swap_legal_uv = if swap_supported {
+            let mut table = Vec::with_capacity(n * n);
+            for u in 0..n {
+                let pu = PhysicalQubitId::new(u as u32);
+                for v in 0..n {
+                    let pv = PhysicalQubitId::new(v as u32);
+                    table.push(target.is_valid_operand_tuple("swap", &[pu, pv]));
+                }
+            }
+            table
+        } else {
+            Vec::new()
+        };
+
+        let cx_supported = target.is_operation_supported("cx");
+        let cx_legal_uv = if cx_supported {
+            let mut table = Vec::with_capacity(n * n);
+            for u in 0..n {
+                let pu = PhysicalQubitId::new(u as u32);
+                for v in 0..n {
+                    let pv = PhysicalQubitId::new(v as u32);
+                    table.push(target.is_valid_operand_tuple("cx", &[pu, pv]));
+                }
+            }
+            table
+        } else {
+            Vec::new()
+        };
+
+        let h_supported = target.is_operation_supported("h");
+        let rz_sx_supported =
+            target.is_operation_supported("rz") && target.is_operation_supported("sx");
+
+        let has_duration_metadata = target.timing.is_some()
+            || target.calibration.is_some()
+            || target.operations().values().any(|d| d.duration.is_some());
+
+        Self {
+            num_physical: n,
+            distances,
+            flat_dist,
+            disconnected_penalty,
+            neighbors,
+            num_edges,
+            gate_names: Vec::new(),
+            gate_legal_uv: Vec::new(),
+            swap_supported,
+            swap_legal_uv,
+            cx_supported,
+            cx_legal_uv,
+            h_supported,
+            rz_sx_supported,
+            has_duration_metadata,
+        }
+    }
+
+    fn register_gate_name(&mut self, name: &str, target: &Target) -> usize {
+        if let Some(idx) = self.gate_names.iter().position(|n| n == name) {
+            return idx;
+        }
+        let n = self.num_physical;
+        let mut table = Vec::with_capacity(n * n);
+        for u in 0..n {
+            let pu = PhysicalQubitId::new(u as u32);
+            for v in 0..n {
+                let pv = PhysicalQubitId::new(v as u32);
+                table.push(target.is_valid_operand_tuple(name, &[pu, pv]));
+            }
+        }
+        let idx = self.gate_names.len();
+        self.gate_names.push(name.to_string());
+        self.gate_legal_uv.push(table);
+        idx
+    }
+
+    #[inline]
+    fn is_legal(&self, gate_idx: usize, p1: usize, p2: usize) -> bool {
+        self.gate_legal_uv[gate_idx][p1 * self.num_physical + p2]
+    }
+
+    #[inline]
+    fn distance(&self, p1: usize, p2: usize) -> Option<usize> {
+        if p1 < self.num_physical && p2 < self.num_physical {
+            self.flat_dist[p1 * self.num_physical + p2]
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn distance_or_penalty(&self, p1: usize, p2: usize) -> usize {
+        self.distance(p1, p2).unwrap_or(self.disconnected_penalty)
+    }
+
+    #[inline]
+    fn swap_legal(&self, u: usize, v: usize) -> bool {
+        self.swap_supported && self.swap_legal_uv[u * self.num_physical + v]
+    }
+
+    #[inline]
+    fn cx_legal(&self, u: usize, v: usize) -> bool {
+        self.cx_supported && self.cx_legal_uv[u * self.num_physical + v]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FastOpKind {
+    Non2Q,
+    TwoQ {
+        q1: usize,
+        q2: usize,
+        gate_idx: usize,
+    },
+}
+
+/// Densely indexed DAG representation (`0..V` ordered strictly by ascending `OperationId`).
+pub(crate) struct FastIndexedCircuit {
+    pub(crate) num_ops: usize,
+    pub(crate) op_ids: Vec<OperationId>,
+    pub(crate) op_kinds: Vec<FastOpKind>,
+    pub(crate) init_in_deg: Vec<u16>,
+    pub(crate) succ_offsets: Vec<usize>,
+    pub(crate) succ_targets: Vec<u32>,
+    pub(crate) init_ready_non2q: Vec<u32>,
+    pub(crate) init_ready_2q: Vec<u32>,
+    pub(crate) has_classical: bool,
+}
+
+impl FastIndexedCircuit {
+    pub(crate) fn from_circuit(
+        circuit: &Circuit,
+        cache: &mut FastTargetCache,
+        target: &Target,
+    ) -> Result<Self, RoutingError> {
+        let mut nodes: Vec<_> = circuit.graph.nodes().collect();
+        nodes.sort_unstable_by_key(|n| n.id);
+        let num_ops = nodes.len();
+
+        let mut op_ids = Vec::with_capacity(num_ops);
+        let mut op_kinds = Vec::with_capacity(num_ops);
+        let mut init_in_deg = Vec::with_capacity(num_ops);
+        let mut init_ready_non2q = Vec::new();
+        let mut init_ready_2q = Vec::new();
+
+        for (slot, node) in nodes.iter().enumerate() {
+            op_ids.push(node.id);
+            let kind = match &node.operation {
+                Operation::Gate {
+                    gate_name, qubits, ..
+                } if qubits.len() == 2 => {
+                    let gate_idx = cache.register_gate_name(gate_name, target);
+                    FastOpKind::TwoQ {
+                        q1: qubits[0].0,
+                        q2: qubits[1].0,
+                        gate_idx,
+                    }
+                }
+                _ => FastOpKind::Non2Q,
+            };
+            op_kinds.push(kind);
+
+            let deg = circuit.graph.predecessors(node.id).len();
+            init_in_deg.push(deg as u16);
+            if deg == 0 {
+                match kind {
+                    FastOpKind::Non2Q => init_ready_non2q.push(slot as u32),
+                    FastOpKind::TwoQ { .. } => init_ready_2q.push(slot as u32),
+                }
+            }
+        }
+
+        // Preserve parallel multi-wire dependency edges in CSR successor lists (no dedup),
+        // matching `predecessors(id).len()` and `SabreFrontier::advance`.
+        let mut succ_offsets = Vec::with_capacity(num_ops + 1);
+        let mut succ_targets = Vec::with_capacity(num_ops * 2);
+        let mut scratch_succs: Vec<u32> = Vec::new();
+
+        for &id in &op_ids {
+            succ_offsets.push(succ_targets.len());
+            scratch_succs.clear();
+            for (succ_id, _) in circuit.graph.successors(id) {
+                if let Ok(succ_slot) = op_ids.binary_search(&succ_id) {
+                    scratch_succs.push(succ_slot as u32);
+                }
+            }
+            scratch_succs.sort_unstable();
+            succ_targets.extend_from_slice(&scratch_succs);
+        }
+        succ_offsets.push(succ_targets.len());
+
+        let has_classical = !circuit.classical_registers.is_empty();
+
+        Ok(Self {
+            num_ops,
+            op_ids,
+            op_kinds,
+            init_in_deg,
+            succ_offsets,
+            succ_targets,
+            init_ready_non2q,
+            init_ready_2q,
+            has_classical,
+        })
+    }
+}
+
+/// Lightweight routing log item recorded during search passes without building a `CircuitGraph`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RoutedEvent {
+    Non2Q {
+        orig_slot: u32,
+    },
+    TwoQ {
+        orig_slot: u32,
+        p1: usize,
+        p2: usize,
+    },
+    RoutingSwap {
+        u: usize,
+        v: usize,
+        caused_by_slot: Option<u32>,
+        step: usize,
+    },
+}
+
+struct PassScratch {
+    in_deg: Vec<u16>,
+    ready_non2q: Vec<u32>,
+    ready_2q: Vec<u32>,
+    step_a_batch: Vec<u32>,
+    log_to_phys: Vec<usize>,
+    phys_to_log: Vec<Option<usize>>,
+    decay: Vec<f64>,
+    // Epoch-stamped lookahead simulation buffers (zero SabreFrontier clones)
+    sim_epoch: Vec<u32>,
+    sim_in_deg: Vec<u16>,
+    epoch: u32,
+    lookahead_queue: VecDeque<(usize, usize, usize)>, // (batch_start, batch_end, layer)
+    lookahead_batches: Vec<u32>,
+    lookahead_pending: Vec<u32>,
+    lookahead_next_pending: Vec<u32>,
+    lookahead_new_2q: Vec<u32>,
+    lookahead_pairs: Vec<(usize, usize)>,
+    front_pairs: Vec<(usize, usize)>,
+    // Epoch-stamped candidate deduplication
+    cand_epoch: Vec<u32>,
+    cand_list: Vec<(usize, usize)>,
+}
+
+impl PassScratch {
+    fn new(num_ops: usize, num_physical: usize, num_edges: usize) -> Self {
+        Self {
+            in_deg: Vec::with_capacity(num_ops),
+            ready_non2q: Vec::with_capacity(64),
+            ready_2q: Vec::with_capacity(64),
+            step_a_batch: Vec::with_capacity(64),
+            log_to_phys: Vec::with_capacity(num_physical),
+            phys_to_log: Vec::with_capacity(num_physical),
+            decay: vec![1.0; num_physical],
+            sim_epoch: vec![0; num_ops],
+            sim_in_deg: vec![0; num_ops],
+            epoch: 0,
+            lookahead_queue: VecDeque::with_capacity(16),
+            lookahead_batches: Vec::with_capacity(64),
+            lookahead_pending: Vec::with_capacity(32),
+            lookahead_next_pending: Vec::with_capacity(32),
+            lookahead_new_2q: Vec::with_capacity(32),
+            lookahead_pairs: Vec::with_capacity(32),
+            front_pairs: Vec::with_capacity(64),
+            cand_epoch: vec![0; num_edges],
+            cand_list: Vec::with_capacity(32),
+        }
+    }
+}
+
+#[inline]
+fn insert_sorted_u32(vec: &mut Vec<u32>, val: u32) {
+    if let Err(pos) = vec.binary_search(&val) {
+        vec.insert(pos, val);
+    }
+}
+
+#[inline]
+fn remove_sorted_u32(vec: &mut Vec<u32>, val: u32) {
+    if let Ok(pos) = vec.binary_search(&val) {
+        vec.remove(pos);
+    }
+}
+
+#[inline]
+fn apply_virtual_swap(p: usize, u: usize, v: usize) -> usize {
+    if p == u {
+        v
+    } else if p == v {
+        u
+    } else {
+        p
+    }
+}
+
+pub(crate) struct FastPassOutput {
+    pub(crate) events: Vec<RoutedEvent>,
+    pub(crate) layout: CircuitLayout,
+    pub(crate) metrics: RoutingMetrics,
+    pub(crate) iterations: usize,
+}
+
+/// Runs one deterministic unidirectional SABRE pass cleanly over flat arrays without
+/// allocating `CircuitGraph`, `SabreFrontier`, or `BTreeMap` layout maps inside the loop.
+pub(crate) fn fast_route_single_pass(
+    circuit: &Circuit,
+    indexed: &FastIndexedCircuit,
+    cache: &FastTargetCache,
+    target: &Target,
+    initial_layout: &LayoutMap,
+    config: &SabreRouterConfig,
+) -> Result<FastPassOutput, RoutingError> {
+    let run_start = Instant::now();
+    let num_logical = circuit.num_qubits();
+    let num_physical = cache.num_physical;
+
+    if num_physical < num_logical {
+        return Err(RoutingError::InsufficientCapacity {
+            required: num_logical,
+            capacity: num_physical,
+        });
+    }
+
+    initial_layout.validate()?;
+    let mut circuit_layout = CircuitLayout::new(initial_layout.clone());
+
+    let mut scratch = PassScratch::new(indexed.num_ops, num_physical, cache.num_edges);
+    scratch.in_deg.extend_from_slice(&indexed.init_in_deg);
+    scratch
+        .ready_non2q
+        .extend_from_slice(&indexed.init_ready_non2q);
+    scratch.ready_2q.extend_from_slice(&indexed.init_ready_2q);
+
+    scratch.log_to_phys.resize(num_logical, 0);
+    scratch.phys_to_log.resize(num_physical, None);
+    for q in 0..num_logical {
+        let p = initial_layout
+            .get_physical(QubitId(q))
+            .ok_or_else(|| RoutingError::Layout(format!("qubit q[{q}] not assigned")))?;
+        scratch.log_to_phys[q] = p.index();
+        scratch.phys_to_log[p.index()] = Some(q);
+    }
+
+    let mut events = Vec::with_capacity(indexed.num_ops * 3);
+    let mut remaining_ops = indexed.num_ops;
+    let mut iterations = 0usize;
+    let mut swaps_inserted = 0usize;
+
+    let decay_delta = config.heuristic_config.decay_delta;
+    let lookahead_weight = config.heuristic_config.lookahead_weight;
+    let seed = config.random_seed;
+
+    while remaining_ops > 0 {
+        iterations += 1;
+        if iterations > config.max_iterations {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: config.max_iterations,
+                details: format!(
+                    "scheduling loop exceeded {} iterations",
+                    config.max_iterations
+                ),
+                partial_swaps: swaps_inserted,
+                partial_iterations: iterations,
+            });
+        }
+        if swaps_inserted > config.max_swaps {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: config.max_swaps,
+                details: format!("inserted SWAPs exceeded limit of {}", config.max_swaps),
+                partial_swaps: swaps_inserted,
+                partial_iterations: iterations,
+            });
+        }
+
+        // Step A: Immediately emit any dependency-ready non-2Q operations
+        if !scratch.ready_non2q.is_empty() {
+            scratch.step_a_batch.clear();
+            scratch.step_a_batch.extend_from_slice(&scratch.ready_non2q);
+            scratch.ready_non2q.clear();
+
+            for i in 0..scratch.step_a_batch.len() {
+                let slot = scratch.step_a_batch[i];
+                events.push(RoutedEvent::Non2Q { orig_slot: slot });
+                remaining_ops -= 1;
+                advance_slot_only(slot as usize, indexed, &mut scratch);
+            }
+            continue;
+        }
+
+        // Step B: First directly legal front-layer 2Q operation
+        let mut exec_match: Option<(u32, usize, usize)> = None;
+        for &slot in &scratch.ready_2q {
+            if let FastOpKind::TwoQ { q1, q2, gate_idx } = indexed.op_kinds[slot as usize] {
+                let p1 = scratch.log_to_phys[q1];
+                let p2 = scratch.log_to_phys[q2];
+                if cache.is_legal(gate_idx, p1, p2) {
+                    exec_match = Some((slot, p1, p2));
+                    break;
+                }
+            }
+        }
+
+        if let Some((slot, p1, p2)) = exec_match {
+            events.push(RoutedEvent::TwoQ {
+                orig_slot: slot,
+                p1,
+                p2,
+            });
+            remaining_ops -= 1;
+            remove_sorted_u32(&mut scratch.ready_2q, slot);
+            advance_slot_only(slot as usize, indexed, &mut scratch);
+            scratch.decay.fill(1.0);
+            continue;
+        }
+
+        // Step C: Adjacent front-layer 2Q operation needing direction correction
+        let mut dir_match: Option<(u32, usize, usize, usize)> = None;
+        for &slot in &scratch.ready_2q {
+            if let FastOpKind::TwoQ { q1, q2, gate_idx } = indexed.op_kinds[slot as usize] {
+                let p1 = scratch.log_to_phys[q1];
+                let p2 = scratch.log_to_phys[q2];
+                if cache.distance(p1, p2) == Some(1) {
+                    dir_match = Some((slot, gate_idx, p1, p2));
+                    break;
+                }
+            }
+        }
+
+        if let Some((slot, gate_idx, p1, p2)) = dir_match {
+            if cache.is_legal(gate_idx, p2, p1) {
+                let pu = PhysicalQubitId::new(p1 as u32);
+                let pv = PhysicalQubitId::new(p2 as u32);
+                circuit_layout.apply_physical_swap(pu, pv)?;
+                apply_dense_swap(&mut scratch, p1, p2, decay_delta);
+                events.push(RoutedEvent::RoutingSwap {
+                    u: p1,
+                    v: p2,
+                    caused_by_slot: Some(slot),
+                    step: usize::MAX,
+                });
+                swaps_inserted += 1;
+                events.push(RoutedEvent::TwoQ {
+                    orig_slot: slot,
+                    p1: p2,
+                    p2: p1,
+                });
+                remaining_ops -= 1;
+                remove_sorted_u32(&mut scratch.ready_2q, slot);
+                advance_slot_only(slot as usize, indexed, &mut scratch);
+                scratch.decay.fill(1.0);
+                continue;
+            } else {
+                let op_name = circuit
+                    .graph
+                    .get_operation(indexed.op_ids[slot as usize])
+                    .map(|o| o.name().to_string())
+                    .unwrap_or_default();
+                return Err(RoutingError::NoViableDirection {
+                    operation: op_name,
+                    u: PhysicalQubitId::new(p1 as u32),
+                    v: PhysicalQubitId::new(p2 as u32),
+                    target: target.name.clone(),
+                });
+            }
+        }
+
+        // Step D: Evaluate candidate SWAPs on front + lookahead sets
+        for &slot in &scratch.ready_2q {
+            if let FastOpKind::TwoQ { q1, q2, .. } = indexed.op_kinds[slot as usize] {
+                let p1 = scratch.log_to_phys[q1];
+                let p2 = scratch.log_to_phys[q2];
+                if cache.distance(p1, p2).is_none() {
+                    return Err(RoutingError::DisconnectedTopology {
+                        src: PhysicalQubitId::new(p1 as u32),
+                        dst: PhysicalQubitId::new(p2 as u32),
+                    });
+                }
+            }
+        }
+
+        // Deduplicate incident undirected edges using epoch stamp without allocating a BTreeSet.
+        scratch.epoch = scratch.epoch.wrapping_add(1);
+        if scratch.epoch == 0 {
+            scratch.sim_epoch.fill(0);
+            scratch.cand_epoch.fill(0);
+            scratch.epoch = 1;
+        }
+        let cur_epoch = scratch.epoch;
+
+        scratch.cand_list.clear();
+        scratch.front_pairs.clear();
+        for &slot in &scratch.ready_2q {
+            if let FastOpKind::TwoQ { q1, q2, .. } = indexed.op_kinds[slot as usize] {
+                let p1 = scratch.log_to_phys[q1];
+                let p2 = scratch.log_to_phys[q2];
+                scratch.front_pairs.push((p1, p2));
+                let d = cache.distance(p1, p2);
+                if d == Some(0) || d == Some(1) || d.is_none() {
+                    continue;
+                }
+                for &(nbr, edge_id) in &cache.neighbors[p1] {
+                    if scratch.cand_epoch[edge_id] != cur_epoch {
+                        scratch.cand_epoch[edge_id] = cur_epoch;
+                        let (u, v) = if p1 <= nbr { (p1, nbr) } else { (nbr, p1) };
+                        scratch.cand_list.push((u, v));
+                    }
+                }
+                for &(nbr, edge_id) in &cache.neighbors[p2] {
+                    if scratch.cand_epoch[edge_id] != cur_epoch {
+                        scratch.cand_epoch[edge_id] = cur_epoch;
+                        let (u, v) = if p2 <= nbr { (p2, nbr) } else { (nbr, p2) };
+                        scratch.cand_list.push((u, v));
+                    }
+                }
+            }
+        }
+
+        if scratch.cand_list.is_empty() {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: config.max_iterations,
+                details: "no viable candidate SWAPs could be generated on target coupling graph"
+                    .to_string(),
+                partial_swaps: swaps_inserted,
+                partial_iterations: iterations,
+            });
+        }
+
+        if swaps_inserted >= config.max_swaps {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: config.max_swaps,
+                details: format!(
+                    "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{}",
+                    config.max_swaps,
+                    swaps_inserted + 1
+                ),
+                partial_swaps: swaps_inserted,
+                partial_iterations: iterations,
+            });
+        }
+
+        // Build extended lookahead pairs with zero SabreFrontier clones via epoch-stamped scratch.
+        build_lookahead_zero_clone(indexed, &mut scratch, &config.lookahead_config);
+
+        let front_len = scratch.front_pairs.len() as f64;
+        let lookahead_len = scratch.lookahead_pairs.len() as f64;
+
+        let mut best_score: Option<ScoreComponents> = None;
+        for &(u, v) in &scratch.cand_list {
+            let mut f_sum = 0usize;
+            for &(p1, p2) in &scratch.front_pairs {
+                let mp1 = apply_virtual_swap(p1, u, v);
+                let mp2 = apply_virtual_swap(p2, u, v);
+                f_sum += cache.distance_or_penalty(mp1, mp2);
+            }
+            let front_cost = if scratch.front_pairs.is_empty() {
+                0.0
+            } else {
+                f_sum as f64 / front_len
+            };
+
+            let mut e_sum = 0usize;
+            for &(p1, p2) in &scratch.lookahead_pairs {
+                let mp1 = apply_virtual_swap(p1, u, v);
+                let mp2 = apply_virtual_swap(p2, u, v);
+                e_sum += cache.distance_or_penalty(mp1, mp2);
+            }
+            let lookahead_cost = if scratch.lookahead_pairs.is_empty() {
+                0.0
+            } else {
+                e_sum as f64 / lookahead_len
+            };
+
+            let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
+            let basic_cost = front_cost + weighted_lookahead_cost;
+            let decay_factor = scratch.decay[u].max(scratch.decay[v]);
+            let total_score = decay_factor * basic_cost;
+
+            let cand = CandidateSwap::new(
+                PhysicalQubitId::new(u as u32),
+                PhysicalQubitId::new(v as u32),
+            );
+            let sc = ScoreComponents::new(
+                cand,
+                front_cost,
+                lookahead_cost,
+                lookahead_weight,
+                weighted_lookahead_cost,
+                basic_cost,
+                decay_factor,
+                total_score,
+            );
+
+            let take = match &best_score {
+                None => true,
+                Some(curr) => sc.cmp_deterministic_with_seed(curr, seed).is_lt(),
+            };
+            if take {
+                best_score = Some(sc);
+            }
+        }
+
+        let best_cand = best_score.expect("non-empty candidate list").candidate;
+        let bu = best_cand.u.index();
+        let bv = best_cand.v.index();
+        let caused_by_slot = scratch.ready_2q.first().copied();
+
+        circuit_layout.apply_physical_swap(best_cand.u, best_cand.v)?;
+        apply_dense_swap(&mut scratch, bu, bv, decay_delta);
+        events.push(RoutedEvent::RoutingSwap {
+            u: bu,
+            v: bv,
+            caused_by_slot,
+            step: swaps_inserted,
+        });
+        swaps_inserted += 1;
+    }
+
+    circuit_layout.commit_final();
+    let run_duration = run_start.elapsed();
+
+    let metrics = evaluate_metrics_from_events(
+        circuit,
+        indexed,
+        &events,
+        cache,
+        target,
+        &circuit_layout,
+        &config.cost_weights,
+        seed,
+        Some(run_duration),
+    );
+
+    Ok(FastPassOutput {
+        events,
+        layout: circuit_layout,
+        metrics,
+        iterations,
+    })
+}
+
+#[inline]
+fn advance_slot_only(slot: usize, indexed: &FastIndexedCircuit, scratch: &mut PassScratch) {
+    let start = indexed.succ_offsets[slot];
+    let end = indexed.succ_offsets[slot + 1];
+    for &succ_u32 in &indexed.succ_targets[start..end] {
+        let s = succ_u32 as usize;
+        if scratch.in_deg[s] > 0 {
+            scratch.in_deg[s] -= 1;
+            if scratch.in_deg[s] == 0 {
+                match indexed.op_kinds[s] {
+                    FastOpKind::Non2Q => insert_sorted_u32(&mut scratch.ready_non2q, succ_u32),
+                    FastOpKind::TwoQ { .. } => insert_sorted_u32(&mut scratch.ready_2q, succ_u32),
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_dense_swap(scratch: &mut PassScratch, u: usize, v: usize, decay_delta: f64) {
+    let lu = scratch.phys_to_log[u];
+    let lv = scratch.phys_to_log[v];
+    scratch.phys_to_log[u] = lv;
+    scratch.phys_to_log[v] = lu;
+    if let Some(q) = lu {
+        scratch.log_to_phys[q] = v;
+    }
+    if let Some(q) = lv {
+        scratch.log_to_phys[q] = u;
+    }
+    scratch.decay[u] += decay_delta;
+    scratch.decay[v] += decay_delta;
+}
+
+/// Zero-clone lookahead simulation using reusable epoch-stamped `in_deg` scratch buffers.
+fn build_lookahead_zero_clone(
+    indexed: &FastIndexedCircuit,
+    scratch: &mut PassScratch,
+    cfg: &LookaheadConfig,
+) {
+    scratch.lookahead_pairs.clear();
+    if cfg.max_size == 0 || scratch.ready_2q.is_empty() {
+        return;
+    }
+
+    let cur_epoch = scratch.epoch;
+    scratch.lookahead_queue.clear();
+    scratch.lookahead_batches.clear();
+
+    let b0_start = 0usize;
+    scratch
+        .lookahead_batches
+        .extend_from_slice(&scratch.ready_2q);
+    let b0_end = scratch.lookahead_batches.len();
+    scratch.lookahead_queue.push_back((b0_start, b0_end, 0));
+
+    while let Some((b_start, b_end, cur_layer)) = scratch.lookahead_queue.pop_front() {
+        let next_layer = cur_layer + 1;
+        if let Some(max_d) = cfg.max_depth {
+            if next_layer > max_d {
+                break;
+            }
+        }
+
+        scratch.lookahead_pending.clear();
+        for idx in b_start..b_end {
+            let slot = scratch.lookahead_batches[idx] as usize;
+            let s0 = indexed.succ_offsets[slot];
+            let s1 = indexed.succ_offsets[slot + 1];
+            for &succ_u32 in &indexed.succ_targets[s0..s1] {
+                let s = succ_u32 as usize;
+                if scratch.sim_epoch[s] != cur_epoch {
+                    scratch.sim_epoch[s] = cur_epoch;
+                    scratch.sim_in_deg[s] = scratch.in_deg[s];
+                }
+                if scratch.sim_in_deg[s] > 0 {
+                    scratch.sim_in_deg[s] -= 1;
+                    if scratch.sim_in_deg[s] == 0 {
+                        scratch.lookahead_pending.push(succ_u32);
+                    }
+                }
+            }
+        }
+
+        scratch.lookahead_new_2q.clear();
+        while !scratch.lookahead_pending.is_empty() {
+            scratch.lookahead_next_pending.clear();
+            for i in 0..scratch.lookahead_pending.len() {
+                let slot_u32 = scratch.lookahead_pending[i];
+                let slot = slot_u32 as usize;
+                match indexed.op_kinds[slot] {
+                    FastOpKind::TwoQ { .. } => scratch.lookahead_new_2q.push(slot_u32),
+                    FastOpKind::Non2Q => {
+                        let s0 = indexed.succ_offsets[slot];
+                        let s1 = indexed.succ_offsets[slot + 1];
+                        for &succ_u32 in &indexed.succ_targets[s0..s1] {
+                            let s = succ_u32 as usize;
+                            if scratch.sim_epoch[s] != cur_epoch {
+                                scratch.sim_epoch[s] = cur_epoch;
+                                scratch.sim_in_deg[s] = scratch.in_deg[s];
+                            }
+                            if scratch.sim_in_deg[s] > 0 {
+                                scratch.sim_in_deg[s] -= 1;
+                                if scratch.sim_in_deg[s] == 0 {
+                                    scratch.lookahead_next_pending.push(succ_u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std::mem::swap(
+                &mut scratch.lookahead_pending,
+                &mut scratch.lookahead_next_pending,
+            );
+        }
+
+        scratch.lookahead_new_2q.sort_unstable();
+        scratch.lookahead_new_2q.dedup();
+
+        let next_start = scratch.lookahead_batches.len();
+        for &slot_u32 in &scratch.lookahead_new_2q {
+            if scratch.lookahead_pairs.len() >= cfg.max_size {
+                break;
+            }
+            if let FastOpKind::TwoQ { q1, q2, .. } = indexed.op_kinds[slot_u32 as usize] {
+                let p1 = scratch.log_to_phys[q1];
+                let p2 = scratch.log_to_phys[q2];
+                scratch.lookahead_pairs.push((p1, p2));
+                scratch.lookahead_batches.push(slot_u32);
+            }
+        }
+        let next_end = scratch.lookahead_batches.len();
+
+        if scratch.lookahead_pairs.len() >= cfg.max_size {
+            break;
+        }
+        if next_end > next_start {
+            scratch
+                .lookahead_queue
+                .push_back((next_start, next_end, next_layer));
+        }
+    }
+}
+
+/// Computes `RoutingMetrics` directly from a lightweight `Vec<RoutedEvent>` without building a `CircuitGraph`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_metrics_from_events(
+    circuit: &Circuit,
+    indexed: &FastIndexedCircuit,
+    events: &[RoutedEvent],
+    cache: &FastTargetCache,
+    target: &Target,
+    layout: &CircuitLayout,
+    weights: &RoutingCostWeights,
+    seed: Option<u64>,
+    run_duration: Option<Duration>,
+) -> RoutingMetrics {
+    let n = cache.num_physical;
+    let mut q_depth = vec![0usize; n];
+    let mut q_2q_depth = vec![0usize; n];
+    let mut q_end = vec![0.0f64; n];
+
+    // If circuit contains classical operations, track classical register bit depths/times too.
+    let num_clbits: usize = circuit.classical_registers.iter().map(|r| r.size).sum();
+    let mut c_writer_depth = vec![0usize; num_clbits.max(1)];
+    let mut c_writer_2q_depth = vec![0usize; num_clbits.max(1)];
+    let mut c_writer_end = vec![0.0f64; num_clbits.max(1)];
+    let mut c_reader_depth = vec![0usize; num_clbits.max(1)];
+    let mut c_reader_2q_depth = vec![0usize; num_clbits.max(1)];
+    let mut c_reader_end = vec![0.0f64; num_clbits.max(1)];
+
+    let mut total_gates = 0usize;
+    let mut single_qubit_gates = 0usize;
+    let mut two_qubit_gates = 0usize;
+    let mut multi_qubit_gates = 0usize;
+    let mut routing_swaps_count = 0usize;
+    let mut routing_swap_gates = 0usize;
+    let mut original_entanglers_count = 0usize;
+    let direction_corrections_count = 0usize;
+    let mut gate_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut max_op_depth = 0usize;
+    let mut max_op_2q_depth = 0usize;
+    let mut max_op_end = 0.0f64;
+
+    let mut durations_measured = 0usize;
+    let mut durations_estimated = 0usize;
+    let mut durations_absent = 0usize;
+    let mut known_durations_count = 0usize;
+    let mut cur_phys_map: Vec<usize> = (0..circuit.num_qubits())
+        .map(|q| {
+            layout
+                .initial()
+                .get_physical(QubitId(q))
+                .map(|p| p.index())
+                .unwrap_or(q)
+        })
+        .collect();
+
+    let mut record_duration = |name: &str, phys_ops: &[PhysicalQubitId]| -> f64 {
+        if !cache.has_duration_metadata {
+            durations_absent += 1;
+            return 0.0;
+        }
+        match target.query_duration(name, phys_ops) {
+            MetricValue::Measured { value, .. } => {
+                durations_measured += 1;
+                known_durations_count += 1;
+                value
+            }
+            MetricValue::Estimated { value, .. } => {
+                durations_estimated += 1;
+                known_durations_count += 1;
+                value
+            }
+            MetricValue::Absent => {
+                durations_absent += 1;
+                0.0
+            }
+        }
+    };
+
+    for &ev in events {
+        match ev {
+            RoutedEvent::Non2Q { orig_slot } => {
+                let op_id = indexed.op_ids[orig_slot as usize];
+                let op = circuit.graph.get_operation(op_id).unwrap();
+                let name = op.name();
+                *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                total_gates += 1;
+
+                let effects = op.wire_effects();
+                let arity = effects.quantum_writes.len();
+                let is_2q = arity == 2;
+                if arity == 1 {
+                    single_qubit_gates += 1;
+                } else if arity == 2 {
+                    two_qubit_gates += 1;
+                    original_entanglers_count += 1;
+                } else if arity > 2 {
+                    multi_qubit_gates += 1;
+                }
+
+                let mut max_d = 0usize;
+                let mut max_d2 = 0usize;
+                let mut max_t = 0.0f64;
+                let mut phys_ops = Vec::with_capacity(arity);
+                for &q in &effects.quantum_writes {
+                    let p = cur_phys_map[q.0];
+                    phys_ops.push(PhysicalQubitId::new(p as u32));
+                    max_d = max_d.max(q_depth[p]);
+                    max_d2 = max_d2.max(q_2q_depth[p]);
+                    max_t = max_t.max(q_end[p]);
+                }
+                if indexed.has_classical {
+                    for &b in &effects.classical_reads {
+                        let idx = b.0;
+                        if idx < num_clbits {
+                            max_d = max_d.max(c_writer_depth[idx]);
+                            max_d2 = max_d2.max(c_writer_2q_depth[idx]);
+                            max_t = max_t.max(c_writer_end[idx]);
+                        }
+                    }
+                    for &b in &effects.classical_writes {
+                        let idx = b.0;
+                        if idx < num_clbits {
+                            max_d = max_d.max(c_writer_depth[idx]).max(c_reader_depth[idx]);
+                            max_d2 = max_d2
+                                .max(c_writer_2q_depth[idx])
+                                .max(c_reader_2q_depth[idx]);
+                            max_t = max_t.max(c_writer_end[idx]).max(c_reader_end[idx]);
+                        }
+                    }
+                }
+
+                let dur = record_duration(name, &phys_ops);
+                let new_d = max_d + 1;
+                let new_d2 = max_d2 + usize::from(is_2q);
+                let new_t = max_t + dur;
+                max_op_depth = max_op_depth.max(new_d);
+                max_op_2q_depth = max_op_2q_depth.max(new_d2);
+                max_op_end = max_op_end.max(new_t);
+
+                for p in &phys_ops {
+                    let idx = p.index();
+                    q_depth[idx] = new_d;
+                    q_2q_depth[idx] = new_d2;
+                    q_end[idx] = new_t;
+                }
+                if indexed.has_classical {
+                    for &b in &effects.classical_reads {
+                        let idx = b.0;
+                        if idx < num_clbits {
+                            c_reader_depth[idx] = c_reader_depth[idx].max(new_d);
+                            c_reader_2q_depth[idx] = c_reader_2q_depth[idx].max(new_d2);
+                            c_reader_end[idx] = c_reader_end[idx].max(new_t);
+                        }
+                    }
+                    for &b in &effects.classical_writes {
+                        let idx = b.0;
+                        if idx < num_clbits {
+                            c_writer_depth[idx] = new_d;
+                            c_writer_2q_depth[idx] = new_d2;
+                            c_writer_end[idx] = new_t;
+                            c_reader_depth[idx] = 0;
+                            c_reader_2q_depth[idx] = 0;
+                            c_reader_end[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+            RoutedEvent::TwoQ { orig_slot, p1, p2 } => {
+                let op_id = indexed.op_ids[orig_slot as usize];
+                let op = circuit.graph.get_operation(op_id).unwrap();
+                let name = op.name();
+                *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                total_gates += 1;
+                two_qubit_gates += 1;
+                original_entanglers_count += 1;
+
+                let phys = [
+                    PhysicalQubitId::new(p1 as u32),
+                    PhysicalQubitId::new(p2 as u32),
+                ];
+                let dur = record_duration(name, &phys);
+                let new_d = q_depth[p1].max(q_depth[p2]) + 1;
+                let new_d2 = q_2q_depth[p1].max(q_2q_depth[p2]) + 1;
+                let new_t = q_end[p1].max(q_end[p2]) + dur;
+                max_op_depth = max_op_depth.max(new_d);
+                max_op_2q_depth = max_op_2q_depth.max(new_d2);
+                max_op_end = max_op_end.max(new_t);
+                q_depth[p1] = new_d;
+                q_depth[p2] = new_d;
+                q_2q_depth[p1] = new_d2;
+                q_2q_depth[p2] = new_d2;
+                q_end[p1] = new_t;
+                q_end[p2] = new_t;
+            }
+            RoutedEvent::RoutingSwap { u, v, .. } => {
+                routing_swaps_count += 1;
+                // Update physical wire tracking for subsequent Non2Q queries
+                for slot in &mut cur_phys_map {
+                    if *slot == u {
+                        *slot = v;
+                    } else if *slot == v {
+                        *slot = u;
+                    }
+                }
+
+                let mut push_swap_gate = |name: &str, qs: &[usize]| {
+                    *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                    total_gates += 1;
+                    routing_swap_gates += 1;
+                    if qs.len() == 1 {
+                        let a = qs[0];
+                        single_qubit_gates += 1;
+                        let dur = record_duration(name, &[PhysicalQubitId::new(a as u32)]);
+                        q_depth[a] += 1;
+                        q_end[a] += dur;
+                        max_op_depth = max_op_depth.max(q_depth[a]);
+                        max_op_end = max_op_end.max(q_end[a]);
+                    } else if qs.len() == 2 {
+                        let (a, b) = (qs[0], qs[1]);
+                        two_qubit_gates += 1;
+                        let dur = record_duration(
+                            name,
+                            &[
+                                PhysicalQubitId::new(a as u32),
+                                PhysicalQubitId::new(b as u32),
+                            ],
+                        );
+                        let nd = q_depth[a].max(q_depth[b]) + 1;
+                        let nd2 = q_2q_depth[a].max(q_2q_depth[b]) + 1;
+                        let nt = q_end[a].max(q_end[b]) + dur;
+                        q_depth[a] = nd;
+                        q_depth[b] = nd;
+                        q_2q_depth[a] = nd2;
+                        q_2q_depth[b] = nd2;
+                        q_end[a] = nt;
+                        q_end[b] = nt;
+                        max_op_depth = max_op_depth.max(nd);
+                        max_op_2q_depth = max_op_2q_depth.max(nd2);
+                        max_op_end = max_op_end.max(nt);
+                    }
+                };
+
+                if cache.swap_legal(u, v) || cache.swap_legal(v, u) {
+                    let (a, b) = if cache.swap_legal(u, v) {
+                        (u, v)
+                    } else {
+                        (v, u)
+                    };
+                    push_swap_gate("swap", &[a, b]);
+                } else if cache.cx_supported {
+                    let uv = cache.cx_legal(u, v);
+                    let vu = cache.cx_legal(v, u);
+                    if uv && vu {
+                        push_swap_gate("cx", &[u, v]);
+                        push_swap_gate("cx", &[v, u]);
+                        push_swap_gate("cx", &[u, v]);
+                    } else if uv || vu {
+                        let (a, b) = if uv { (u, v) } else { (v, u) };
+                        push_swap_gate("cx", &[a, b]);
+                        if !cache.h_supported && cache.rz_sx_supported {
+                            for p in [a, b] {
+                                push_swap_gate("rz", &[p]);
+                                push_swap_gate("sx", &[p]);
+                                push_swap_gate("rz", &[p]);
+                            }
+                        } else {
+                            push_swap_gate("h", &[a]);
+                            push_swap_gate("h", &[b]);
+                        }
+                        push_swap_gate("cx", &[a, b]);
+                        if !cache.h_supported && cache.rz_sx_supported {
+                            for p in [a, b] {
+                                push_swap_gate("rz", &[p]);
+                                push_swap_gate("sx", &[p]);
+                                push_swap_gate("rz", &[p]);
+                            }
+                        } else {
+                            push_swap_gate("h", &[a]);
+                            push_swap_gate("h", &[b]);
+                        }
+                        push_swap_gate("cx", &[a, b]);
+                    } else {
+                        push_swap_gate("swap", &[u, v]);
+                    }
+                } else {
+                    push_swap_gate("swap", &[u, v]);
+                }
+            }
+        }
+    }
+
+    let circuit_depth = max_op_depth;
+    let two_qubit_depth = max_op_2q_depth;
+    let max_duration_ns = max_op_end;
+
+    let duration = if total_gates == 0 {
+        DurationCost::Exact {
+            total_ns: 0.0,
+            is_measured_only: true,
+        }
+    } else if durations_absent == 0 {
+        DurationCost::Exact {
+            total_ns: max_duration_ns,
+            is_measured_only: durations_measured > 0 && durations_estimated == 0,
+        }
+    } else if known_durations_count > 0 {
+        DurationCost::Incomplete {
+            accumulated_known_ns: max_duration_ns,
+            uncalibrated_operations: durations_absent,
+        }
+    } else {
+        DurationCost::Unknown
+    };
+
+    let total_routing_overhead_ops = routing_swap_gates + direction_corrections_count;
+
+    let mut weighted_cost = weights.swap_count * (routing_swaps_count as f64)
+        + weights.two_qubit_gates * (two_qubit_gates as f64)
+        + weights.total_gates * (total_gates as f64)
+        + weights.depth * (circuit_depth as f64)
+        + weights.two_qubit_depth * (two_qubit_depth as f64)
+        + weights.direction_corrections * (direction_corrections_count as f64);
+
+    if weights.duration_ns > 0.0 {
+        if let Some(ns) = duration.exact_ns() {
+            weighted_cost += weights.duration_ns * ns;
+        }
+    }
+
+    RoutingMetrics {
+        circuit_depth,
+        two_qubit_depth,
+        total_gates,
+        single_qubit_gates,
+        two_qubit_gates,
+        multi_qubit_gates,
+        routing_swaps_count,
+        routing_swap_gates,
+        original_entanglers_count,
+        direction_corrections_count,
+        total_routing_overhead_ops,
+        gate_counts,
+        duration,
+        initial_layout: layout.initial().clone(),
+        final_layout: layout.current().clone(),
+        seed,
+        run_duration,
+        weighted_cost,
+    }
+}
+
+/// Materializes the winning pass's `Vec<RoutedEvent>` into a `Circuit` + `RouteProvenanceTracker`
+/// once, preserving exact operation provenance, global phase, and SWAP decompositions.
+pub(crate) fn materialize_routed_circuit(
+    circuit: &Circuit,
+    indexed: &FastIndexedCircuit,
+    events: &[RoutedEvent],
+    cache: &FastTargetCache,
+    initial_layout: &LayoutMap,
+) -> Result<(Circuit, RouteProvenanceTracker), RoutingError> {
+    let num_physical = cache.num_physical;
+    let num_logical = circuit.num_qubits();
+    let mut routed = Circuit::new(format!("{}_sabre", circuit.name));
+    routed
+        .add_quantum_register("p", num_physical)
+        .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    for creg in &circuit.classical_registers {
+        routed
+            .add_classical_register(&creg.name, creg.size)
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    }
+    routed.set_global_phase(circuit.global_phase().clone());
+
+    let mut provenance = RouteProvenanceTracker::new();
+    let mut log_to_phys = vec![0usize; num_logical];
+    for (q, slot) in log_to_phys.iter_mut().enumerate() {
+        *slot = initial_layout
+            .get_physical(QubitId(q))
+            .ok_or_else(|| RoutingError::Layout(format!("qubit q[{q}] not assigned")))?
+            .index();
+    }
+
+    let pi_2 = ParameterExpr::constant(PI / 2.0);
+    let emit_hadamard_fast = |routed_c: &mut Circuit, p: usize, prov: &[OperationId]| {
+        let q = QubitId(p);
+        if !cache.h_supported && cache.rz_sx_supported {
+            let id1 = routed_c.add_operation_with_provenance(
+                Operation::custom_gate("rz", vec![q], vec![pi_2.clone()]),
+                prov.to_vec(),
+            )?;
+            let id2 = routed_c.add_operation_with_provenance(
+                Operation::custom_gate("sx", vec![q], vec![]),
+                prov.to_vec(),
+            )?;
+            let id3 = routed_c.add_operation_with_provenance(
+                Operation::custom_gate("rz", vec![q], vec![pi_2.clone()]),
+                prov.to_vec(),
+            )?;
+            Ok::<Vec<OperationId>, RoutingError>(vec![id1, id2, id3])
+        } else {
+            let id = routed_c.add_operation_with_provenance(
+                Operation::custom_gate("h", vec![q], vec![]),
+                prov.to_vec(),
+            )?;
+            Ok(vec![id])
+        }
+    };
+
+    for &ev in events {
+        match ev {
+            RoutedEvent::Non2Q { orig_slot } => {
+                let op_id = indexed.op_ids[orig_slot as usize];
+                let op = circuit.graph.get_operation(op_id).ok_or_else(|| {
+                    RoutingError::Ir(format!(
+                        "operation {op_id} not found during materialization"
+                    ))
+                })?;
+                match op {
+                    Operation::Gate {
+                        gate_name,
+                        qubits,
+                        parameters,
+                    } => {
+                        let phys_qubits: Vec<QubitId> =
+                            qubits.iter().map(|q| QubitId(log_to_phys[q.0])).collect();
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::Gate {
+                                gate_name: gate_name.clone(),
+                                qubits: phys_qubits,
+                                parameters: parameters.clone(),
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(
+                            phys_id,
+                            op_id,
+                            format!("mapped logical {gate_name}"),
+                        );
+                    }
+                    Operation::Measure { qubit, destination } => {
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::Measure {
+                                qubit: QubitId(log_to_phys[qubit.0]),
+                                destination: *destination,
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(phys_id, op_id, "mapped measurement");
+                    }
+                    Operation::Reset { qubit } => {
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::Reset {
+                                qubit: QubitId(log_to_phys[qubit.0]),
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(phys_id, op_id, "mapped reset");
+                    }
+                    Operation::Barrier { qubits } => {
+                        let phys_qubits: Vec<QubitId> =
+                            qubits.iter().map(|q| QubitId(log_to_phys[q.0])).collect();
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::Barrier {
+                                qubits: phys_qubits,
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(phys_id, op_id, "mapped barrier");
+                    }
+                    Operation::Classical {
+                        name,
+                        reads,
+                        writes,
+                    } => {
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::Classical {
+                                name: name.clone(),
+                                reads: reads.clone(),
+                                writes: writes.clone(),
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(phys_id, op_id, "mapped classical");
+                    }
+                }
+            }
+            RoutedEvent::TwoQ { orig_slot, p1, p2 } => {
+                let op_id = indexed.op_ids[orig_slot as usize];
+                let op = circuit.graph.get_operation(op_id).ok_or_else(|| {
+                    RoutingError::Ir(format!(
+                        "operation {op_id} not found during materialization"
+                    ))
+                })?;
+                let parameters = match op {
+                    Operation::Gate { parameters, .. } => parameters.clone(),
+                    _ => Vec::new(),
+                };
+                let phys_id = routed.add_operation_with_provenance(
+                    Operation::Gate {
+                        gate_name: op.name().to_string(),
+                        qubits: vec![QubitId(p1), QubitId(p2)],
+                        parameters,
+                    },
+                    vec![op_id],
+                )?;
+                provenance.record_logical_operation(
+                    phys_id,
+                    op_id,
+                    format!("mapped logical {}", op.name()),
+                );
+            }
+            RoutedEvent::RoutingSwap {
+                u,
+                v,
+                caused_by_slot,
+                step,
+            } => {
+                for slot in &mut log_to_phys {
+                    if *slot == u {
+                        *slot = v;
+                    } else if *slot == v {
+                        *slot = u;
+                    }
+                }
+
+                let caused_by = caused_by_slot.map(|s| indexed.op_ids[s as usize]);
+                let prov: Vec<OperationId> = caused_by.into_iter().collect();
+                let qu = QubitId(u);
+                let qv = QubitId(v);
+                let mut inserted_ids = Vec::with_capacity(7);
+
+                if cache.swap_supported && (cache.swap_legal(u, v) || cache.swap_legal(v, u)) {
+                    let (qa, qb) = if cache.swap_legal(u, v) {
+                        (qu, qv)
+                    } else {
+                        (qv, qu)
+                    };
+                    let id = routed.add_operation_with_provenance(
+                        Operation::custom_gate("swap", vec![qa, qb], vec![]),
+                        prov,
+                    )?;
+                    inserted_ids.push(id);
+                } else if cache.cx_supported {
+                    let uv_legal = cache.cx_legal(u, v);
+                    let vu_legal = cache.cx_legal(v, u);
+                    if uv_legal && vu_legal {
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qu, qv], vec![]),
+                            prov.clone(),
+                        )?);
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qv, qu], vec![]),
+                            prov.clone(),
+                        )?);
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qu, qv], vec![]),
+                            prov,
+                        )?);
+                    } else if uv_legal || vu_legal {
+                        let (a, b, qa, qb) = if uv_legal {
+                            (u, v, qu, qv)
+                        } else {
+                            (v, u, qv, qu)
+                        };
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qa, qb], vec![]),
+                            prov.clone(),
+                        )?);
+                        inserted_ids.extend(emit_hadamard_fast(&mut routed, a, &prov)?);
+                        inserted_ids.extend(emit_hadamard_fast(&mut routed, b, &prov)?);
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qa, qb], vec![]),
+                            prov.clone(),
+                        )?);
+                        inserted_ids.extend(emit_hadamard_fast(&mut routed, a, &prov)?);
+                        inserted_ids.extend(emit_hadamard_fast(&mut routed, b, &prov)?);
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cx", vec![qa, qb], vec![]),
+                            prov,
+                        )?);
+                    } else {
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("swap", vec![qu, qv], vec![]),
+                            prov,
+                        )?);
+                    }
+                } else {
+                    inserted_ids.push(routed.add_operation_with_provenance(
+                        Operation::custom_gate("swap", vec![qu, qv], vec![]),
+                        prov,
+                    )?);
+                }
+
+                let pu = PhysicalQubitId::new(u as u32);
+                let pv = PhysicalQubitId::new(v as u32);
+                for (substep, &nid) in inserted_ids.iter().enumerate() {
+                    provenance.record_routing_swap(
+                        nid,
+                        caused_by,
+                        step,
+                        format!("swap({pu}, {pv}) substep {substep}"),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok((routed, provenance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::CircuitBuilder;
+    use crate::gate_signature::ParameterDomain;
+    use crate::routing::sabre::front_layer::FrontLayerOp;
+    use crate::routing::sabre::heuristic::SabreHeuristic;
+    use crate::routing::sabre::SabreFrontierState;
+    use crate::routing::swap_insertion::{
+        emit_physical_swap_with_provenance, ensure_legal_orientation_with_provenance,
+    };
+    use crate::target::connectivity::OperationConnectivity;
+    use crate::target::operation::TargetOperationBuilder;
+    use crate::target::topologies::grid_target;
+    use crate::target::TargetBuilder;
+
+    fn reference_single_pass(
+        circuit: &Circuit,
+        target: &Target,
+        initial_layout: &LayoutMap,
+        config: &SabreRouterConfig,
+    ) -> (Circuit, CircuitLayout, RoutingMetrics, usize) {
+        let mut circuit_layout = CircuitLayout::new(initial_layout.clone());
+        let mut provenance = RouteProvenanceTracker::new();
+        let mut routed = Circuit::new(format!("{}_sabre", circuit.name));
+        routed
+            .add_quantum_register("p", target.num_qubits())
+            .unwrap();
+        for creg in &circuit.classical_registers {
+            routed
+                .add_classical_register(&creg.name, creg.size)
+                .unwrap();
+        }
+        routed.set_global_phase(circuit.global_phase().clone());
+
+        let mut state = SabreFrontierState::new_routing(
+            circuit,
+            initial_layout.clone(),
+            config.lookahead_config.clone(),
+        )
+        .unwrap();
+        let mut heuristic =
+            SabreHeuristic::with_seed(target, config.heuristic_config.clone(), config.random_seed)
+                .unwrap();
+        let mut iterations = 0usize;
+        let mut swaps_inserted = 0usize;
+
+        while !state.is_fully_completed() {
+            iterations += 1;
+            let ready_1q = state.frontier().executable_single_qubit_operations(circuit);
+            if !ready_1q.is_empty() {
+                for op_id in ready_1q {
+                    let op = circuit.graph.get_operation(op_id).unwrap();
+                    let mapped_op = match op {
+                        Operation::Gate {
+                            gate_name,
+                            qubits,
+                            parameters,
+                        } => {
+                            let pq = qubits
+                                .iter()
+                                .map(|q| QubitId(state.layout().get_physical(*q).unwrap().index()))
+                                .collect();
+                            Operation::Gate {
+                                gate_name: gate_name.clone(),
+                                qubits: pq,
+                                parameters: parameters.clone(),
+                            }
+                        }
+                        Operation::Measure { qubit, destination } => Operation::Measure {
+                            qubit: QubitId(state.layout().get_physical(*qubit).unwrap().index()),
+                            destination: *destination,
+                        },
+                        Operation::Reset { qubit } => Operation::Reset {
+                            qubit: QubitId(state.layout().get_physical(*qubit).unwrap().index()),
+                        },
+                        Operation::Barrier { qubits } => Operation::Barrier {
+                            qubits: qubits
+                                .iter()
+                                .map(|q| QubitId(state.layout().get_physical(*q).unwrap().index()))
+                                .collect(),
+                        },
+                        Operation::Classical {
+                            name,
+                            reads,
+                            writes,
+                        } => Operation::Classical {
+                            name: name.clone(),
+                            reads: reads.clone(),
+                            writes: writes.clone(),
+                        },
+                    };
+                    let pid = routed
+                        .add_operation_with_provenance(mapped_op, vec![op_id])
+                        .unwrap();
+                    provenance.record_logical_operation(pid, op_id, "mapped non-2q");
+                    state.advance_operation(circuit, op_id).unwrap();
+                }
+                continue;
+            }
+
+            let mut exec: Option<FrontLayerOp> = None;
+            for op in state.front_layer().operations() {
+                let (p1, p2) = op.physical_operands();
+                if target.is_valid_operand_tuple(&op.name, &[p1, p2]) {
+                    exec = Some(op.clone());
+                    break;
+                }
+            }
+            if let Some(op) = exec {
+                let parameters = match circuit.graph.get_operation(op.id).unwrap() {
+                    Operation::Gate { parameters, .. } => parameters.clone(),
+                    _ => Vec::new(),
+                };
+                let pid = routed
+                    .add_operation_with_provenance(
+                        Operation::Gate {
+                            gate_name: op.name.clone(),
+                            qubits: vec![
+                                QubitId(op.physical_p1.index()),
+                                QubitId(op.physical_p2.index()),
+                            ],
+                            parameters,
+                        },
+                        vec![op.id],
+                    )
+                    .unwrap();
+                provenance.record_logical_operation(pid, op.id, "mapped 2q");
+                state.advance_operation(circuit, op.id).unwrap();
+                heuristic.reset_decay();
+                continue;
+            }
+
+            let mut dir_op: Option<(FrontLayerOp, PhysicalQubitId, PhysicalQubitId)> = None;
+            for op in state.front_layer().operations() {
+                let (p1, p2) = op.physical_operands();
+                if heuristic.distances().distance(p1, p2) == Some(1) {
+                    dir_op = Some((op.clone(), p1, p2));
+                    break;
+                }
+            }
+            if let Some((op, p1, p2)) = dir_op {
+                let (lp1, lp2, dir_swap) = ensure_legal_orientation_with_provenance(
+                    target,
+                    &mut routed,
+                    &mut circuit_layout,
+                    &op.name,
+                    p1,
+                    p2,
+                    Some(op.id),
+                    Some(&mut provenance),
+                )
+                .unwrap();
+                if let Some(sr) = dir_swap {
+                    swaps_inserted += 1;
+                    state.apply_physical_swap(sr.u, sr.v).unwrap();
+                    heuristic
+                        .record_swap(CandidateSwap::new(sr.u, sr.v))
+                        .unwrap();
+                }
+                let parameters = match circuit.graph.get_operation(op.id).unwrap() {
+                    Operation::Gate { parameters, .. } => parameters.clone(),
+                    _ => Vec::new(),
+                };
+                let pid = routed
+                    .add_operation_with_provenance(
+                        Operation::Gate {
+                            gate_name: op.name.clone(),
+                            qubits: vec![QubitId(lp1.index()), QubitId(lp2.index())],
+                            parameters,
+                        },
+                        vec![op.id],
+                    )
+                    .unwrap();
+                provenance.record_logical_operation(pid, op.id, "mapped 2q dir");
+                state.advance_operation(circuit, op.id).unwrap();
+                heuristic.reset_decay();
+                continue;
+            }
+
+            let ranked = heuristic
+                .evaluate_and_rank_candidates(&state, target)
+                .unwrap();
+            let best_cand = ranked[0].candidate;
+            let caused_by = state.front_layer().operations().first().map(|op| op.id);
+            let _ = emit_physical_swap_with_provenance(
+                target,
+                &mut routed,
+                &mut circuit_layout,
+                best_cand.u,
+                best_cand.v,
+                caused_by,
+                swaps_inserted,
+                Some(&mut provenance),
+            )
+            .unwrap();
+            swaps_inserted += 1;
+            state.apply_physical_swap(best_cand.u, best_cand.v).unwrap();
+            heuristic.record_swap(best_cand).unwrap();
+        }
+
+        circuit_layout.commit_final();
+        let metrics = RoutingMetrics::evaluate_with_weights(
+            &routed,
+            target,
+            &circuit_layout,
+            &provenance,
+            &config.cost_weights,
+            config.random_seed,
+            None,
+        );
+        (routed, circuit_layout, metrics, iterations)
+    }
+
+    fn build_directed_linear_target(n: usize) -> Target {
+        let edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = (0..n.saturating_sub(1))
+            .map(|i| {
+                (
+                    PhysicalQubitId::new(i as u32),
+                    PhysicalQubitId::new((i + 1) as u32),
+                )
+            })
+            .collect();
+        let rz_desc = TargetOperationBuilder::new("rz", 1)
+            .add_parameter_domain(ParameterDomain::Angle4Pi)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let s_desc = TargetOperationBuilder::new("s", 1)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let h_desc = TargetOperationBuilder::new("h", 1)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let cx_desc = TargetOperationBuilder::new("cx", 2)
+            .connectivity(OperationConnectivity::directed_two_qubit(edges))
+            .build();
+        TargetBuilder::new("directed_linear", n)
+            .add_operation(rz_desc)
+            .add_operation(s_desc)
+            .add_operation(h_desc)
+            .add_operation(cx_desc)
+            .build()
+            .unwrap()
+    }
+
+    fn build_ring_target(n: usize) -> Target {
+        let mut edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = (0..n.saturating_sub(1))
+            .map(|i| {
+                (
+                    PhysicalQubitId::new(i as u32),
+                    PhysicalQubitId::new((i + 1) as u32),
+                )
+            })
+            .collect();
+        if n > 2 {
+            edges.push((
+                PhysicalQubitId::new((n - 1) as u32),
+                PhysicalQubitId::new(0),
+            ));
+        }
+        let rz_desc = TargetOperationBuilder::new("rz", 1)
+            .add_parameter_domain(ParameterDomain::Angle4Pi)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let s_desc = TargetOperationBuilder::new("s", 1)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let h_desc = TargetOperationBuilder::new("h", 1)
+            .connectivity(OperationConnectivity::all_single_qubits(n))
+            .build();
+        let cx_desc = TargetOperationBuilder::new("cx", 2)
+            .connectivity(OperationConnectivity::undirected_two_qubit(edges))
+            .build();
+        TargetBuilder::new("ring_test", n)
+            .add_operation(rz_desc)
+            .add_operation(s_desc)
+            .add_operation(h_desc)
+            .add_operation(cx_desc)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_differential_fast_sabre_matches_reference_loop() {
+        let mut b = CircuitBuilder::new("diff_test");
+        let q = b.add_quantum_register("q", 4).unwrap();
+        b.rz(q[0], 0.4).unwrap();
+        b.s(q[1]).unwrap();
+        b.cx(q[0], q[3]).unwrap();
+        b.cx(q[2], q[0]).unwrap();
+        b.barrier(&[q[0], q[1], q[2]]).unwrap();
+        b.cx(q[3], q[1]).unwrap();
+        b.cx(q[1], q[0]).unwrap();
+        b.cx(q[1], q[0]).unwrap(); // consecutive same-pair 2Q edges
+        let circuit = b.finish().unwrap();
+
+        let linear = grid_target(1, 4).unwrap();
+        let ring = build_ring_target(4);
+        let directed = build_directed_linear_target(4);
+        let init = LayoutMap::identity(4, 4).unwrap();
+
+        for (tname, target) in [("linear", linear), ("ring", ring), ("directed", directed)] {
+            for seed in [None, Some(42u64)] {
+                let cfg = SabreRouterConfig {
+                    random_seed: seed,
+                    ..Default::default()
+                };
+
+                let (ref_c, ref_layout, ref_m, ref_iters) =
+                    reference_single_pass(&circuit, &target, &init, &cfg);
+
+                let mut cache = FastTargetCache::new(&target);
+                let indexed =
+                    FastIndexedCircuit::from_circuit(&circuit, &mut cache, &target).expect("index");
+                let out = fast_route_single_pass(&circuit, &indexed, &cache, &target, &init, &cfg)
+                    .expect("fast route");
+                let (fast_c, _) =
+                    materialize_routed_circuit(&circuit, &indexed, &out.events, &cache, &init)
+                        .expect("materialize");
+
+                assert_eq!(out.iterations, ref_iters, "{tname} seed={seed:?} iters");
+                assert_eq!(out.layout, ref_layout, "{tname} seed={seed:?} layout");
+                assert!(
+                    out.metrics.is_deterministic_match(&ref_m),
+                    "{tname} seed={seed:?} metrics mismatch:\nfast={:?}\nref={:?}",
+                    out.metrics,
+                    ref_m
+                );
+
+                let ref_ops: Vec<String> = ref_c
+                    .graph
+                    .ordered_nodes()
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.operation.to_string())
+                    .collect();
+                let fast_ops: Vec<String> = fast_c
+                    .graph
+                    .ordered_nodes()
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.operation.to_string())
+                    .collect();
+                assert_eq!(fast_ops, ref_ops, "{tname} seed={seed:?} emitted ops");
+            }
+        }
+    }
+}

@@ -23,35 +23,29 @@
 //! - **Target Legality**:
 //!   - All routed physical operations satisfy the hardware target's coupling graph and directionality constraints.
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize};
 
 use crate::ir::circuit::Circuit;
-use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
-use crate::ir::wire::QubitId;
 use crate::optimizer::algebra::invert_operation;
 use crate::routing::cost::RoutingCostWeights;
 use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
 use crate::routing::metrics::RoutingMetrics;
 use crate::routing::pathfinding::RoutingError;
-use crate::routing::placement::{place_circuit, PlacementStrategy};
+use crate::routing::placement::{place_circuit_with_distances, PlacementStrategy};
 use crate::routing::provenance::RouteProvenanceTracker;
-use crate::routing::sabre::front_layer::FrontLayerOp;
-use crate::routing::sabre::heuristic::{SabreHeuristic, SabreHeuristicConfig};
+use crate::routing::sabre::fast::{
+    fast_route_single_pass, materialize_routed_circuit, FastIndexedCircuit, FastTargetCache,
+    RoutedEvent,
+};
+use crate::routing::sabre::heuristic::SabreHeuristicConfig;
 use crate::routing::sabre::layout_refinement::{
     is_refinement_improvement, RefinementRoundRecord, RefinementSummary,
 };
 use crate::routing::sabre::lookahead::LookaheadConfig;
-use crate::routing::sabre::SabreFrontierState;
-use crate::routing::swap_insertion::{
-    emit_physical_swap_with_provenance, ensure_legal_orientation_with_provenance,
-};
 use crate::target::legality::TargetLegalityValidator;
 use crate::target::model::Target;
-use crate::target::operation::PhysicalQubitId;
 use crate::verification::layout_equivalence::LayoutEquivalenceChecker;
 
 /// Configuration options for the SABRE bidirectional router and refinement passes.
@@ -203,110 +197,6 @@ pub fn reverse_circuit(circuit: &Circuit) -> Result<Circuit, RoutingError> {
     Ok(rev)
 }
 
-/// Emits a single-qubit or non-2Q operation onto the physical circuit mapped through the active layout.
-fn emit_non_2q_operation(
-    logical_circuit: &Circuit,
-    op_id: OperationId,
-    routed: &mut Circuit,
-    layout: &LayoutMap,
-    provenance: &mut RouteProvenanceTracker,
-) -> Result<OperationId, RoutingError> {
-    let op = logical_circuit
-        .graph
-        .get_operation(op_id)
-        .ok_or_else(|| RoutingError::Ir(format!("operation {op_id} not found")))?;
-
-    match op {
-        Operation::Gate {
-            gate_name,
-            qubits,
-            parameters,
-        } => {
-            let mut phys_qubits = Vec::with_capacity(qubits.len());
-            for &q in qubits {
-                let p = layout
-                    .get_physical(q)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q} not assigned")))?;
-                phys_qubits.push(QubitId(p.index()));
-            }
-            let phys_id = routed.add_operation_with_provenance(
-                Operation::Gate {
-                    gate_name: gate_name.clone(),
-                    qubits: phys_qubits,
-                    parameters: parameters.clone(),
-                },
-                vec![op_id],
-            )?;
-            provenance.record_logical_operation(
-                phys_id,
-                op_id,
-                format!("mapped logical {gate_name}"),
-            );
-            Ok(phys_id)
-        }
-        Operation::Measure { qubit, destination } => {
-            let p = layout
-                .get_physical(*qubit)
-                .ok_or_else(|| RoutingError::Layout(format!("qubit {qubit} not assigned")))?;
-            let phys_id = routed.add_operation_with_provenance(
-                Operation::Measure {
-                    qubit: QubitId(p.index()),
-                    destination: *destination,
-                },
-                vec![op_id],
-            )?;
-            provenance.record_logical_operation(phys_id, op_id, "mapped measurement");
-            Ok(phys_id)
-        }
-        Operation::Reset { qubit } => {
-            let p = layout
-                .get_physical(*qubit)
-                .ok_or_else(|| RoutingError::Layout(format!("qubit {qubit} not assigned")))?;
-            let phys_id = routed.add_operation_with_provenance(
-                Operation::Reset {
-                    qubit: QubitId(p.index()),
-                },
-                vec![op_id],
-            )?;
-            provenance.record_logical_operation(phys_id, op_id, "mapped reset");
-            Ok(phys_id)
-        }
-        Operation::Barrier { qubits } => {
-            let mut phys_qubits = Vec::with_capacity(qubits.len());
-            for &q in qubits {
-                let p = layout
-                    .get_physical(q)
-                    .ok_or_else(|| RoutingError::Layout(format!("qubit {q} not assigned")))?;
-                phys_qubits.push(QubitId(p.index()));
-            }
-            let phys_id = routed.add_operation_with_provenance(
-                Operation::Barrier {
-                    qubits: phys_qubits,
-                },
-                vec![op_id],
-            )?;
-            provenance.record_logical_operation(phys_id, op_id, "mapped barrier");
-            Ok(phys_id)
-        }
-        Operation::Classical {
-            name,
-            reads,
-            writes,
-        } => {
-            let phys_id = routed.add_operation_with_provenance(
-                Operation::Classical {
-                    name: name.clone(),
-                    reads: reads.clone(),
-                    writes: writes.clone(),
-                },
-                vec![op_id],
-            )?;
-            provenance.record_logical_operation(phys_id, op_id, "mapped classical");
-            Ok(phys_id)
-        }
-    }
-}
-
 /// The SABRE Bidirectional Router with multi-round layout refinement.
 #[derive(Clone, Debug)]
 pub struct SabreBidirectionalRouter {
@@ -356,241 +246,19 @@ impl SabreBidirectionalRouter {
         ),
         RoutingError,
     > {
-        let run_start = Instant::now();
-        let num_logical = circuit.num_qubits();
-        let num_physical = target.num_qubits();
-
-        if num_physical < num_logical {
-            return Err(RoutingError::InsufficientCapacity {
-                required: num_logical,
-                capacity: num_physical,
-            });
-        }
-
-        initial_layout.validate()?;
-        let mut circuit_layout = CircuitLayout::new(initial_layout.clone());
-        let mut provenance = RouteProvenanceTracker::new();
-
-        // 1. Initialize routed physical circuit
-        let mut routed = Circuit::new(format!("{}_sabre", circuit.name));
-        routed
-            .add_quantum_register("p", num_physical)
-            .map_err(|e| RoutingError::Ir(e.to_string()))?;
-        for creg in &circuit.classical_registers {
-            routed
-                .add_classical_register(&creg.name, creg.size)
-                .map_err(|e| RoutingError::Ir(e.to_string()))?;
-        }
-        routed.set_global_phase(circuit.global_phase().clone());
-
-        // 2. Initialize SABRE frontier and heuristic engines
-        let mut state = SabreFrontierState::new_routing(
+        let mut cache = FastTargetCache::new(target);
+        let indexed = FastIndexedCircuit::from_circuit(circuit, &mut cache, target)?;
+        let out = fast_route_single_pass(
             circuit,
-            initial_layout.clone(),
-            self.config.lookahead_config.clone(),
-        )?;
-        let mut heuristic = SabreHeuristic::with_seed(
+            &indexed,
+            &cache,
             target,
-            self.config.heuristic_config.clone(),
-            self.config.random_seed,
+            initial_layout,
+            &self.config,
         )?;
-
-        let mut iterations = 0usize;
-        let mut swaps_inserted = 0usize;
-
-        // 3. Main SABRE routing loop
-        while !state.is_fully_completed() {
-            iterations += 1;
-            if iterations > self.config.max_iterations {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: self.config.max_iterations,
-                    details: format!(
-                        "scheduling loop exceeded {} iterations",
-                        self.config.max_iterations
-                    ),
-                    partial_swaps: swaps_inserted,
-                    partial_iterations: iterations,
-                });
-            }
-            if swaps_inserted > self.config.max_swaps {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: self.config.max_swaps,
-                    details: format!("inserted SWAPs exceeded limit of {}", self.config.max_swaps),
-                    partial_swaps: swaps_inserted,
-                    partial_iterations: iterations,
-                });
-            }
-
-            // Step A: Immediately execute any ready single-qubit / non-2Q operations
-            let ready_1q = state.frontier().executable_single_qubit_operations(circuit);
-            if !ready_1q.is_empty() {
-                for op_id in ready_1q {
-                    emit_non_2q_operation(
-                        circuit,
-                        op_id,
-                        &mut routed,
-                        state.layout(),
-                        &mut provenance,
-                    )?;
-                    state.advance_operation(circuit, op_id)?;
-                }
-                continue;
-            }
-
-            // Step B: Check if any front-layer two-qubit operation is directly executable
-            let mut executable_front_op: Option<FrontLayerOp> = None;
-            for op in state.front_layer().operations() {
-                let (p1, p2) = op.physical_operands();
-                if target.is_valid_operand_tuple(&op.name, &[p1, p2]) {
-                    executable_front_op = Some(op.clone());
-                    break;
-                }
-            }
-
-            if let Some(op) = executable_front_op {
-                // Directly legal on target: emit operation to physical circuit
-                let orig_op = circuit.graph.get_operation(op.id).unwrap();
-                let parameters = match orig_op {
-                    Operation::Gate { parameters, .. } => parameters.clone(),
-                    _ => Vec::new(),
-                };
-                let phys_id = routed.add_operation_with_provenance(
-                    Operation::Gate {
-                        gate_name: op.name.clone(),
-                        qubits: vec![
-                            QubitId(op.physical_p1.index()),
-                            QubitId(op.physical_p2.index()),
-                        ],
-                        parameters,
-                    },
-                    vec![op.id],
-                )?;
-                provenance.record_logical_operation(
-                    phys_id,
-                    op.id,
-                    format!("mapped logical {}", op.name),
-                );
-
-                // Advance operation and reset decay table upon forward progress
-                state.advance_operation(circuit, op.id)?;
-                heuristic.reset_decay();
-                continue;
-            }
-
-            // Step C: Check if any adjacent front-layer operation needs direction correction
-            let mut directional_op: Option<(FrontLayerOp, PhysicalQubitId, PhysicalQubitId)> = None;
-            for op in state.front_layer().operations() {
-                let (p1, p2) = op.physical_operands();
-                if heuristic.distances().distance(p1, p2) == Some(1) {
-                    directional_op = Some((op.clone(), p1, p2));
-                    break;
-                }
-            }
-
-            if let Some((op, p1, p2)) = directional_op {
-                let (legal_p1, legal_p2, dir_swap) = ensure_legal_orientation_with_provenance(
-                    target,
-                    &mut routed,
-                    &mut circuit_layout,
-                    &op.name,
-                    p1,
-                    p2,
-                    Some(op.id),
-                    Some(&mut provenance),
-                )?;
-
-                if let Some(swap_res) = dir_swap {
-                    swaps_inserted += 1;
-                    state.apply_physical_swap(swap_res.u, swap_res.v)?;
-                    heuristic.record_swap(crate::routing::sabre::CandidateSwap::new(
-                        swap_res.u, swap_res.v,
-                    ))?;
-                }
-
-                // Now legal: emit gate
-                let orig_op = circuit.graph.get_operation(op.id).unwrap();
-                let parameters = match orig_op {
-                    Operation::Gate { parameters, .. } => parameters.clone(),
-                    _ => Vec::new(),
-                };
-                let phys_id = routed.add_operation_with_provenance(
-                    Operation::Gate {
-                        gate_name: op.name.clone(),
-                        qubits: vec![QubitId(legal_p1.index()), QubitId(legal_p2.index())],
-                        parameters,
-                    },
-                    vec![op.id],
-                )?;
-                provenance.record_logical_operation(
-                    phys_id,
-                    op.id,
-                    format!("mapped logical {}", op.name),
-                );
-
-                state.advance_operation(circuit, op.id)?;
-                heuristic.reset_decay();
-                continue;
-            }
-
-            // Step D: No front-layer gate is adjacent: evaluate and insert best candidate SWAP
-            let ranked = heuristic.evaluate_and_rank_candidates(&state, target)?;
-            if ranked.is_empty() {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: self.config.max_iterations,
-                    details:
-                        "no viable candidate SWAPs could be generated on target coupling graph"
-                            .to_string(),
-                    partial_swaps: swaps_inserted,
-                    partial_iterations: iterations,
-                });
-            }
-
-            if swaps_inserted >= self.config.max_swaps {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: self.config.max_swaps,
-                    details: format!(
-                        "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{}",
-                        self.config.max_swaps,
-                        swaps_inserted + 1
-                    ),
-                    partial_swaps: swaps_inserted,
-                    partial_iterations: iterations,
-                });
-            }
-
-            let best_cand = ranked[0].candidate;
-            let caused_by = state.front_layer().operations().first().map(|op| op.id);
-
-            let _res = emit_physical_swap_with_provenance(
-                target,
-                &mut routed,
-                &mut circuit_layout,
-                best_cand.u,
-                best_cand.v,
-                caused_by,
-                swaps_inserted,
-                Some(&mut provenance),
-            )?;
-
-            swaps_inserted += 1;
-            state.apply_physical_swap(best_cand.u, best_cand.v)?;
-            heuristic.record_swap(best_cand)?;
-        }
-
-        circuit_layout.commit_final();
-
-        let run_duration = run_start.elapsed();
-        let metrics = RoutingMetrics::evaluate_with_weights(
-            &routed,
-            target,
-            &circuit_layout,
-            &provenance,
-            &self.config.cost_weights,
-            self.config.random_seed,
-            Some(run_duration),
-        );
-
-        Ok((routed, circuit_layout, provenance, metrics, iterations))
+        let (routed, provenance) =
+            materialize_routed_circuit(circuit, &indexed, &out.events, &cache, initial_layout)?;
+        Ok((routed, out.layout, provenance, out.metrics, out.iterations))
     }
 
     /// Routes a logical [`Circuit`] onto `target` with bidirectional layout refinement.
@@ -618,7 +286,9 @@ impl SabreBidirectionalRouter {
             });
         }
 
-        // 1. Determine base initial layout
+        let mut cache = FastTargetCache::new(target);
+
+        // 1. Determine base initial layout (reusing cached topology distances)
         let base_initial = match initial_layout {
             Some(layout) => {
                 layout.validate()?;
@@ -631,19 +301,39 @@ impl SabreBidirectionalRouter {
                 layout
             }
             None => {
-                let placement_res = place_circuit(circuit, target, self.config.placement_strategy)?;
+                let placement_res = place_circuit_with_distances(
+                    circuit,
+                    &cache.distances,
+                    self.config.placement_strategy,
+                )?;
                 placement_res.layout
             }
         };
 
+        let fwd_indexed = FastIndexedCircuit::from_circuit(circuit, &mut cache, target)?;
+
         // If refinement_rounds <= 1, execute standard forward SABRE without reverse refinement
         if self.config.refinement_rounds <= 1 {
-            let (routed, circuit_layout, provenance, metrics, forward_iterations) =
-                self.route_single_pass(circuit, target, &base_initial)?;
+            let fwd_out = fast_route_single_pass(
+                circuit,
+                &fwd_indexed,
+                &cache,
+                target,
+                &base_initial,
+                &self.config,
+            )?;
+            let (routed, provenance) = materialize_routed_circuit(
+                circuit,
+                &fwd_indexed,
+                &fwd_out.events,
+                &cache,
+                &base_initial,
+            )?;
 
-            let forward_swaps = metrics.routing_swaps_count;
-            let forward_depth = metrics.circuit_depth;
-            let forward_cost = metrics.weighted_cost;
+            let forward_swaps = fwd_out.metrics.routing_swaps_count;
+            let forward_depth = fwd_out.metrics.circuit_depth;
+            let forward_cost = fwd_out.metrics.weighted_cost;
+            let circuit_layout = fwd_out.layout;
 
             let summary = RefinementSummary::new(
                 vec![RefinementRoundRecord {
@@ -669,11 +359,11 @@ impl SabreBidirectionalRouter {
                 original_operations: circuit.num_operations(),
                 routed_operations: routed.num_operations(),
                 swaps_inserted: forward_swaps,
-                total_iterations: forward_iterations,
+                total_iterations: fwd_out.iterations,
                 total_swaps_executed: forward_swaps,
                 layout: circuit_layout,
                 provenance,
-                metrics,
+                metrics: fwd_out.metrics,
                 refinement: summary,
             };
 
@@ -681,20 +371,16 @@ impl SabreBidirectionalRouter {
             return Ok((routed, report));
         }
 
-        // 2. Multi-round bidirectional refinement
+        // 2. Multi-round bidirectional refinement (deferred CircuitGraph materialization)
         let reversed_circuit = reverse_circuit(circuit)?;
+        let rev_indexed = FastIndexedCircuit::from_circuit(&reversed_circuit, &mut cache, target)?;
         let mut current_initial = base_initial.clone();
         let mut rounds_history = Vec::with_capacity(self.config.refinement_rounds);
         let mut total_iterations = 0usize;
         let mut total_swaps_executed = 0usize;
 
-        let mut best_result: Option<(
-            Circuit,
-            CircuitLayout,
-            RouteProvenanceTracker,
-            RoutingMetrics,
-            usize,
-        )> = None;
+        let mut best_result: Option<(Vec<RoutedEvent>, CircuitLayout, RoutingMetrics, usize)> =
+            None;
 
         for round_idx in 1..=self.config.refinement_rounds {
             // Check remaining candidate budget before forward pass
@@ -723,11 +409,15 @@ impl SabreBidirectionalRouter {
             let mut fwd_config = self.config.clone();
             fwd_config.max_swaps = rem_swaps;
             fwd_config.max_iterations = rem_iters;
-            let fwd_router = SabreBidirectionalRouter::with_config(fwd_config);
 
-            let (fwd_routed, fwd_layout, fwd_prov, fwd_metrics, fwd_iters) = match fwd_router
-                .route_single_pass(circuit, target, &current_initial)
-            {
+            let fwd_out = match fast_route_single_pass(
+                circuit,
+                &fwd_indexed,
+                &cache,
+                target,
+                &current_initial,
+                &fwd_config,
+            ) {
                 Ok(res) => res,
                 Err(mut err) => {
                     if let RoutingError::IterationLimitExceeded {
@@ -751,25 +441,24 @@ impl SabreBidirectionalRouter {
                 }
             };
 
-            total_iterations += fwd_iters;
-            total_swaps_executed += fwd_metrics.routing_swaps_count;
+            total_iterations += fwd_out.iterations;
+            total_swaps_executed += fwd_out.metrics.routing_swaps_count;
 
-            let fwd_swaps = fwd_metrics.routing_swaps_count;
-            let fwd_depth = fwd_metrics.circuit_depth;
-            let fwd_cost = fwd_metrics.weighted_cost;
+            let fwd_swaps = fwd_out.metrics.routing_swaps_count;
+            let fwd_depth = fwd_out.metrics.circuit_depth;
+            let fwd_cost = fwd_out.metrics.weighted_cost;
 
             // Determine acceptance
             let is_accepted = match &best_result {
                 None => true,
-                Some((_, _, _, best_m, _)) => is_refinement_improvement(&fwd_metrics, best_m),
+                Some((_, _, best_m, _)) => is_refinement_improvement(&fwd_out.metrics, best_m),
             };
 
             if is_accepted {
                 best_result = Some((
-                    fwd_routed,
-                    fwd_layout.clone(),
-                    fwd_prov,
-                    fwd_metrics,
+                    fwd_out.events,
+                    fwd_out.layout.clone(),
+                    fwd_out.metrics,
                     round_idx,
                 ));
             }
@@ -784,7 +473,7 @@ impl SabreBidirectionalRouter {
                     forward_cost: fwd_cost,
                     reverse_swaps: 0,
                     reverse_cost: 0.0,
-                    next_initial_layout: fwd_layout.current().clone(),
+                    next_initial_layout: fwd_out.layout.current().clone(),
                     accepted: is_accepted,
                 });
                 break;
@@ -812,16 +501,20 @@ impl SabreBidirectionalRouter {
             let rem_swaps = self.config.max_swaps.saturating_sub(total_swaps_executed);
             let rem_iters = self.config.max_iterations.saturating_sub(total_iterations);
 
-            // Reverse Pass: Route C_rev starting from fwd_layout.final_layout() clamped to remaining candidate budget
+            // Reverse Pass: Route C_rev starting from fwd_layout.final_layout()
             let mut rev_config = self.config.clone();
             rev_config.max_swaps = rem_swaps;
             rev_config.max_iterations = rem_iters;
-            let rev_router = SabreBidirectionalRouter::with_config(rev_config);
 
-            let rev_start_layout = fwd_layout.current().clone();
-            let (_rev_routed, rev_layout, _rev_prov, rev_metrics, rev_iters) = match rev_router
-                .route_single_pass(&reversed_circuit, target, &rev_start_layout)
-            {
+            let rev_start_layout = fwd_out.layout.current().clone();
+            let rev_out = match fast_route_single_pass(
+                &reversed_circuit,
+                &rev_indexed,
+                &cache,
+                target,
+                &rev_start_layout,
+                &rev_config,
+            ) {
                 Ok(res) => res,
                 Err(mut err) => {
                     if let RoutingError::IterationLimitExceeded {
@@ -845,12 +538,12 @@ impl SabreBidirectionalRouter {
                 }
             };
 
-            total_iterations += rev_iters;
-            total_swaps_executed += rev_metrics.routing_swaps_count;
+            total_iterations += rev_out.iterations;
+            total_swaps_executed += rev_out.metrics.routing_swaps_count;
 
-            let rev_swaps = rev_metrics.routing_swaps_count;
-            let rev_cost = rev_metrics.weighted_cost;
-            let next_initial = rev_layout.current().clone();
+            let rev_swaps = rev_out.metrics.routing_swaps_count;
+            let rev_cost = rev_out.metrics.weighted_cost;
+            let next_initial = rev_out.layout.current().clone();
 
             rounds_history.push(RefinementRoundRecord {
                 round: round_idx,
@@ -867,8 +560,17 @@ impl SabreBidirectionalRouter {
             current_initial = next_initial;
         }
 
-        let (winning_routed, winning_layout, winning_prov, winning_metrics, winning_round) =
+        let (winning_events, winning_layout, winning_metrics, winning_round) =
             best_result.expect("at least one round executed");
+
+        // Materialize CircuitGraph + RouteProvenanceTracker ONCE for the winning round.
+        let (winning_routed, winning_prov) = materialize_routed_circuit(
+            circuit,
+            &fwd_indexed,
+            &winning_events,
+            &cache,
+            winning_layout.initial(),
+        )?;
 
         let winning_swaps = winning_metrics.routing_swaps_count;
         let winning_depth = winning_metrics.circuit_depth;

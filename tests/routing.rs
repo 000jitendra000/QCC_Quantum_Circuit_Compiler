@@ -42,5 +42,8 @@ mod candidate_selection;
 #[path = "routing/wp2b_diversification.rs"]
 mod wp2b_diversification;
 
+#[path = "routing/fast_sabre.rs"]
+mod fast_sabre;
+
 #[path = "routing/regressions/mod.rs"]
 mod regressions;

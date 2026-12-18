@@ -14,10 +14,22 @@ use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::QubitId;
 use crate::routing::layout::CircuitLayout;
-use crate::routing::pathfinding::{are_physical_neighbors, RoutingError};
+use crate::routing::pathfinding::RoutingError;
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::target::model::Target;
 use crate::target::operation::PhysicalQubitId;
+
+#[inline]
+fn target_has_undirected_edge(target: &Target, u: PhysicalQubitId, v: PhysicalQubitId) -> bool {
+    if u == v || u.index() >= target.num_qubits() || v.index() >= target.num_qubits() {
+        return false;
+    }
+    target.operations().values().any(|desc| {
+        desc.is_two_qubit()
+            && (desc.connectivity.is_valid_operands(&[u, v])
+                || desc.connectivity.is_valid_operands(&[v, u]))
+    })
+}
 
 /// Strategy for moving operands along a shortest physical path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -102,8 +114,7 @@ pub fn emit_physical_swap_with_provenance(
         return Err(RoutingError::DuplicateOperand { qubit: u });
     }
 
-    let coupling = target.combined_coupling_graph();
-    if !are_physical_neighbors(&coupling, u, v) {
+    if !target_has_undirected_edge(target, u, v) {
         return Err(RoutingError::DisconnectedTopology { src: u, dst: v });
     }
 

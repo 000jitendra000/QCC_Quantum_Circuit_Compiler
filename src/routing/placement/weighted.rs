@@ -4,8 +4,6 @@
 //! pairs of logical qubits, anchoring heavy interaction edges across candidate
 //! target sites and minimizing total weighted physical routing distance.
 
-use std::collections::BTreeSet;
-
 use crate::ir::wire::QubitId;
 use crate::routing::layout_map::Layout;
 use crate::routing::placement::distance::TopologyDistances;
@@ -17,6 +15,32 @@ use crate::target::operation::PhysicalQubitId;
 /// Interaction-weighted placement directly minimizing weighted physical distance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WeightedPlacer;
+
+struct PlacementScratch {
+    placed: Vec<bool>,
+    assigned_p: Vec<bool>,
+    logical_affinity: Vec<usize>,
+    log_to_phys: Vec<usize>,
+    cost_buf: Vec<usize>,
+}
+
+impl PlacementScratch {
+    fn new(m: usize, n: usize) -> Self {
+        Self {
+            placed: vec![false; m],
+            assigned_p: vec![false; n],
+            logical_affinity: vec![0; m],
+            log_to_phys: vec![0; m],
+            cost_buf: vec![0; n],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.placed.fill(false);
+        self.assigned_p.fill(false);
+        self.logical_affinity.fill(0);
+    }
+}
 
 impl WeightedPlacer {
     /// Creates a new `WeightedPlacer`.
@@ -73,139 +97,242 @@ impl WeightedPlacer {
         let sorted_edges = interactions.sorted_edges_by_weight_descending();
         let (q_a, q_b) = sorted_edges[0].0;
 
-        // Collect all available physical edges (distance = 1) as candidate anchors
-        let mut candidate_anchors: Vec<(PhysicalQubitId, PhysicalQubitId)> = Vec::new();
+        // Precompute dense interaction adjacency and flat edge list once.
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
+        let mut weighted_deg = vec![0usize; m];
+        let mut edges_flat = Vec::with_capacity(interactions.edges().len());
+        let mut total_interactions = 0usize;
+
+        for (&(u, v), &w) in interactions.edges() {
+            adj[u.0].push((v.0, w));
+            adj[v.0].push((u.0, w));
+            weighted_deg[u.0] += w;
+            weighted_deg[v.0] += w;
+            edges_flat.push((u.0, v.0, w));
+            total_interactions += w;
+        }
+        let total_edges = edges_flat.len();
+
+        // Precompute dense distance matrix (disconnected -> penalty) and physical degrees.
+        let penalty = distances.disconnected_penalty();
+        let raw_dist = distances.raw_distances();
+        let mut flat_dist = Vec::with_capacity(n * n);
+        let mut flat_is_connected = Vec::with_capacity(n * n);
+        for d_opt in raw_dist {
+            match d_opt {
+                Some(d) => {
+                    flat_dist.push(*d);
+                    flat_is_connected.push(true);
+                }
+                None => {
+                    flat_dist.push(penalty);
+                    flat_is_connected.push(false);
+                }
+            }
+        }
+
+        let mut phys_deg = Vec::with_capacity(n);
+        let mut candidate_anchors: Vec<(usize, usize)> = Vec::new();
         for u_idx in 0..n {
             let u = PhysicalQubitId::new(u_idx as u32);
+            phys_deg.push(distances.degree(u));
             for &v in distances.neighbors(u) {
-                candidate_anchors.push((u, v));
+                candidate_anchors.push((u_idx, v.index()));
             }
         }
 
         // If topology has no edges, fallback to first two physical qubits
         if candidate_anchors.is_empty() {
-            candidate_anchors.push((PhysicalQubitId::new(0), PhysicalQubitId::new(1)));
+            candidate_anchors.push((0, 1));
         }
 
-        let mut best_result: Option<PlacementResult> = None;
+        let mut scratch = PlacementScratch::new(m, n);
+        let mut best_score: Option<PlacementScore> = None;
+        let mut best_log_to_phys: Vec<usize> = Vec::new();
 
         for (p_a, p_b) in candidate_anchors {
-            let res =
-                self.place_with_anchor(interactions, distances, m, n, (q_a, q_b), (p_a, p_b))?;
+            let score = self.place_with_anchor_dense(
+                &adj,
+                &weighted_deg,
+                &edges_flat,
+                total_interactions,
+                total_edges,
+                &flat_dist,
+                &flat_is_connected,
+                &phys_deg,
+                penalty,
+                m,
+                n,
+                (q_a.0, q_b.0),
+                (p_a, p_b),
+                &mut scratch,
+            );
 
-            match &best_result {
-                None => best_result = Some(res),
-                Some(curr) => {
-                    if res.score < curr.score {
-                        best_result = Some(res);
-                    }
-                }
+            let take = match best_score {
+                None => true,
+                Some(curr) => score < curr,
+            };
+            if take {
+                best_score = Some(score);
+                best_log_to_phys.clear();
+                best_log_to_phys.extend_from_slice(&scratch.log_to_phys);
             }
         }
 
-        Ok(best_result.expect("candidate anchors list was non-empty"))
-    }
-
-    /// Constructs a placement grown greedily starting from an anchored pair `(q_a -> p_a, q_b -> p_b)`.
-    fn place_with_anchor(
-        &self,
-        interactions: &InteractionGraph,
-        distances: &TopologyDistances,
-        m: usize,
-        n: usize,
-        anchor_q: (QubitId, QubitId),
-        anchor_p: (PhysicalQubitId, PhysicalQubitId),
-    ) -> Result<PlacementResult, PlacementError> {
-        let (q_a, q_b) = anchor_q;
-        let (p_a, p_b) = anchor_p;
-
-        let mut assigned_physical = BTreeSet::new();
-        let mut placed_logical = BTreeSet::new();
-        let mut mappings: Vec<(QubitId, PhysicalQubitId)> = Vec::with_capacity(m);
-
-        mappings.push((q_a, p_a));
-        assigned_physical.insert(p_a);
-        placed_logical.insert(q_a);
-
-        mappings.push((q_b, p_b));
-        assigned_physical.insert(p_b);
-        placed_logical.insert(q_b);
-
-        // Iteratively place remaining logical qubits
-        while placed_logical.len() < m {
-            let mut best_candidate_q = None;
-            let mut best_affinity = None;
-
-            for q_idx in 0..m {
-                let q = QubitId(q_idx);
-                if placed_logical.contains(&q) {
-                    continue;
-                }
-
-                // Compute affinity: sum of interaction weights with already placed qubits
-                let mut affinity = 0;
-                for &placed_q in &placed_logical {
-                    affinity += interactions.edge_weight(q, placed_q);
-                }
-
-                let total_w = interactions.weighted_degree(q);
-                let score_tuple = (affinity, total_w, usize::MAX - q_idx);
-
-                if best_affinity.is_none() || score_tuple > best_affinity.unwrap() {
-                    best_affinity = Some(score_tuple);
-                    best_candidate_q = Some(q);
-                }
-            }
-
-            let next_q = best_candidate_q.expect("must find unplaced logical qubit");
-
-            // Find the best available physical location that minimizes weighted distance to placed neighbors
-            let mut best_target_p = None;
-            let mut best_cost = None; // (weighted_distance_cost, usize::MAX - physical_degree, p_id)
-
-            for p_idx in 0..n {
-                let candidate_p = PhysicalQubitId::new(p_idx as u32);
-                if assigned_physical.contains(&candidate_p) {
-                    continue;
-                }
-
-                let mut weighted_dist_sum = 0;
-                for &(placed_q, placed_p) in &mappings {
-                    let w = interactions.edge_weight(next_q, placed_q);
-                    if w > 0 {
-                        let d = distances.distance_or(
-                            candidate_p,
-                            placed_p,
-                            distances.disconnected_penalty(),
-                        );
-                        weighted_dist_sum += w * d;
-                    }
-                }
-
-                let phys_deg = distances.degree(candidate_p);
-                let cost_tuple = (weighted_dist_sum, usize::MAX - phys_deg, candidate_p);
-
-                if best_cost.is_none() || cost_tuple < best_cost.unwrap() {
-                    best_cost = Some(cost_tuple);
-                    best_target_p = Some(candidate_p);
-                }
-            }
-
-            let chosen_p = best_target_p.expect("must find available physical qubit");
-            mappings.push((next_q, chosen_p));
-            assigned_physical.insert(chosen_p);
-            placed_logical.insert(next_q);
-        }
-
+        let mappings: Vec<(QubitId, PhysicalQubitId)> = best_log_to_phys
+            .iter()
+            .enumerate()
+            .map(|(q_idx, &p_idx)| (QubitId(q_idx), PhysicalQubitId::new(p_idx as u32)))
+            .collect();
         let layout = Layout::from_mappings(m, n, mappings)?;
-        let score = PlacementScore::evaluate(&layout, interactions, distances);
 
         Ok(PlacementResult {
             layout,
             strategy: PlacementStrategy::Weighted,
-            score,
+            score: best_score.expect("candidate anchors list was non-empty"),
             logical_qubits: m,
             physical_qubits: n,
         })
+    }
+
+    /// Constructs a placement greedily using dense array structures and incremental affinity,
+    /// producing selections bit-for-bit identical to the exact weighted greedy rule.
+    #[allow(clippy::too_many_arguments)]
+    fn place_with_anchor_dense(
+        &self,
+        adj: &[Vec<(usize, usize)>],
+        weighted_deg: &[usize],
+        edges_flat: &[(usize, usize, usize)],
+        total_interactions: usize,
+        total_edges: usize,
+        flat_dist: &[usize],
+        flat_is_connected: &[bool],
+        phys_deg: &[usize],
+        penalty: usize,
+        m: usize,
+        n: usize,
+        anchor_q: (usize, usize),
+        anchor_p: (usize, usize),
+        scratch: &mut PlacementScratch,
+    ) -> PlacementScore {
+        scratch.reset();
+
+        let (q_a, q_b) = anchor_q;
+        let (p_a, p_b) = anchor_p;
+
+        scratch.placed[q_a] = true;
+        scratch.assigned_p[p_a] = true;
+        scratch.log_to_phys[q_a] = p_a;
+        for &(nbr, w) in &adj[q_a] {
+            if !scratch.placed[nbr] {
+                scratch.logical_affinity[nbr] += w;
+            }
+        }
+
+        scratch.placed[q_b] = true;
+        scratch.assigned_p[p_b] = true;
+        scratch.log_to_phys[q_b] = p_b;
+        for &(nbr, w) in &adj[q_b] {
+            if !scratch.placed[nbr] {
+                scratch.logical_affinity[nbr] += w;
+            }
+        }
+
+        for _placed_count in 2..m {
+            let mut next_q = 0usize;
+            let mut best_affinity = (0usize, 0usize, 0usize);
+            let mut found_q = false;
+
+            for (q_idx, &w_deg) in weighted_deg.iter().enumerate().take(m) {
+                if scratch.placed[q_idx] {
+                    continue;
+                }
+                let score_tuple = (scratch.logical_affinity[q_idx], w_deg, usize::MAX - q_idx);
+                if !found_q || score_tuple > best_affinity {
+                    best_affinity = score_tuple;
+                    next_q = q_idx;
+                    found_q = true;
+                }
+            }
+
+            // Accumulate weighted physical distance cost across already-placed logical neighbors
+            // via contiguous row slices (`cost_buf[p] += w * row[p]`).
+            scratch.cost_buf.fill(0);
+            for &(nbr_q, w) in &adj[next_q] {
+                if scratch.placed[nbr_q] {
+                    let row_start = scratch.log_to_phys[nbr_q] * n;
+                    let row = &flat_dist[row_start..row_start + n];
+                    for (dst, &d) in scratch.cost_buf[..n].iter_mut().zip(row.iter()) {
+                        *dst += w * d;
+                    }
+                }
+            }
+
+            let mut chosen_p = 0usize;
+            let mut best_cost = (0usize, 0usize, 0usize);
+            let mut found_p = false;
+            for (p_idx, &p_deg) in phys_deg.iter().enumerate().take(n) {
+                if scratch.assigned_p[p_idx] {
+                    continue;
+                }
+                let cost_tuple = (scratch.cost_buf[p_idx], usize::MAX - p_deg, p_idx);
+                if !found_p || cost_tuple < best_cost {
+                    best_cost = cost_tuple;
+                    chosen_p = p_idx;
+                    found_p = true;
+                }
+            }
+
+            scratch.placed[next_q] = true;
+            scratch.assigned_p[chosen_p] = true;
+            scratch.log_to_phys[next_q] = chosen_p;
+            for &(nbr, w) in &adj[next_q] {
+                if !scratch.placed[nbr] {
+                    scratch.logical_affinity[nbr] += w;
+                }
+            }
+        }
+
+        // Evaluate PlacementScore directly from flat arrays without allocating Layout/BTreeMaps.
+        let mut disconnected_pairs = 0usize;
+        let mut weighted_distance_sum = 0usize;
+        let mut unweighted_distance_sum = 0usize;
+        let mut max_distance = 0usize;
+        let mut direct_edges = 0usize;
+        let mut direct_interactions = 0usize;
+
+        for &(q0, q1, weight) in edges_flat {
+            let slot = scratch.log_to_phys[q0] * n + scratch.log_to_phys[q1];
+            if flat_is_connected[slot] {
+                let d = flat_dist[slot];
+                weighted_distance_sum += weight * d;
+                unweighted_distance_sum += d;
+                if d > max_distance {
+                    max_distance = d;
+                }
+                if d == 1 {
+                    direct_edges += 1;
+                    direct_interactions += weight;
+                }
+            } else {
+                disconnected_pairs += 1;
+                weighted_distance_sum += weight * penalty;
+                unweighted_distance_sum += penalty;
+                if penalty > max_distance {
+                    max_distance = penalty;
+                }
+            }
+        }
+
+        PlacementScore {
+            disconnected_pairs,
+            weighted_distance_sum,
+            unweighted_distance_sum,
+            max_distance,
+            direct_edges,
+            direct_interactions,
+            total_interactions,
+            total_edges,
+        }
     }
 }

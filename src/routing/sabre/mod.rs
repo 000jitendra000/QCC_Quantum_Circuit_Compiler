@@ -12,10 +12,16 @@
 //!   operand mappings are updated immediately with monotonic version tracking.
 //! - **Phase 50 Bounded Scope**: This module implements frontier and lookahead analysis only.
 //!   Heuristic scoring, decay, SWAP selection, and bidirectional refinement belong to Phases 51–52.
+//! - **WP10 Dual-Implementation Architecture Note**: [`SabreFrontier`], [`FrontLayer`],
+//!   [`LookaheadSet`], [`SabreFrontierState`], and [`SabreHeuristic`] remain preserved as the
+//!   reference public API structs, while [`SabreBidirectionalRouter`] delegates single-pass and
+//!   bidirectional routing execution to the flat-array, zero-clone kernel in `fast.rs`. Any
+//!   heuristic, tie-breaking, or legality change must maintain strict parity between both.
 
 pub mod bidirectional;
 pub mod candidate;
 pub mod decay;
+pub(crate) mod fast;
 pub mod front_layer;
 pub mod frontier;
 pub mod heuristic;
