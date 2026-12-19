@@ -185,6 +185,16 @@ pub fn reverse_circuit(circuit: &Circuit) -> Result<Circuit, RoutingError> {
                 )
                 .map_err(|e| RoutingError::Ir(e.to_string()))?;
             }
+            Operation::BoxBoundary { qubits, annotation } => {
+                rev.add_operation_with_provenance(
+                    Operation::BoxBoundary {
+                        qubits: qubits.clone(),
+                        annotation: annotation.clone(),
+                    },
+                    vec![op_id],
+                )
+                .map_err(|e| RoutingError::Ir(e.to_string()))?;
+            }
             Operation::Measure { .. } => {
                 return Err(RoutingError::NonUnitaryReverseTraversal(
                     "measurement operation is non-unitary and cannot be semantically inverted; reverse circuit traversal is strictly restricted to unitary operations and barriers".to_string(),

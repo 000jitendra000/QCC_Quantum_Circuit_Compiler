@@ -252,6 +252,24 @@ pub fn elide_logical_swaps(circuit: &Circuit) -> Result<(Circuit, ElidedSwapPerm
                 let prov = vec![node.id];
                 elided.add_operation_with_provenance(rewritten_op, prov)?;
             }
+            Operation::BoxBoundary { qubits, annotation } => {
+                let rewritten_qubits: Vec<QubitId> = qubits
+                    .iter()
+                    .map(|q| {
+                        let w = permutation.wire_of(q.0).ok_or(IrError::InvalidQubit {
+                            qubit: q.0,
+                            total: num_qubits,
+                        })?;
+                        Ok(QubitId(w))
+                    })
+                    .collect::<Result<Vec<_>, IrError>>()?;
+                let rewritten_op = Operation::BoxBoundary {
+                    qubits: rewritten_qubits,
+                    annotation: annotation.clone(),
+                };
+                let prov = vec![node.id];
+                elided.add_operation_with_provenance(rewritten_op, prov)?;
+            }
             Operation::Classical {
                 name,
                 reads,

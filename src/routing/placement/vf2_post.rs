@@ -188,7 +188,7 @@ pub fn apply_vf2_post_layout(
                     touched_phys[qubit.0] = true;
                 }
             }
-            Operation::Barrier { qubits } => {
+            Operation::Barrier { qubits } | Operation::BoxBoundary { qubits, .. } => {
                 for &q in qubits {
                     if q.0 < num_physical {
                         touched_phys[q.0] = true;
@@ -370,7 +370,9 @@ fn embedding_is_target_legal(ops: &[Operation], perm: &[usize], target: &Target)
                     return false;
                 }
             }
-            Operation::Barrier { .. } | Operation::Classical { .. } => {}
+            Operation::Barrier { .. }
+            | Operation::BoxBoundary { .. }
+            | Operation::Classical { .. } => {}
         }
     }
     true
@@ -493,6 +495,10 @@ fn rebuild_remapped_circuit(
             },
             Operation::Barrier { qubits } => Operation::Barrier {
                 qubits: qubits.iter().map(|q| QubitId(perm[q.0])).collect(),
+            },
+            Operation::BoxBoundary { qubits, annotation } => Operation::BoxBoundary {
+                qubits: qubits.iter().map(|q| QubitId(perm[q.0])).collect(),
+                annotation: annotation.clone(),
             },
             Operation::Classical {
                 name,

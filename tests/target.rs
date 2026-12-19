@@ -670,6 +670,7 @@ fn test_provenance_metadata_survives_round_trip() {
         provenance: Some(
             Provenance::new("qubit_spectroscopy").with_timestamp("2026-11-04T04:00:00Z"),
         ),
+        metric_kind: None,
     };
     cal.set_qubit(p0, q0_cal);
 

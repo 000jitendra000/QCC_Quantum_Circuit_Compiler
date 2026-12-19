@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ir::annotation::BoxAnnotation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::{ClassicalBitId, QubitId};
 use crate::quantum::gate::Gate;
@@ -50,6 +51,17 @@ pub enum Operation {
     Barrier {
         /// Qubit wires synchronized.
         qubits: Vec<QubitId>,
+    },
+    /// Opaque timing-region (`BoxOp`) or stretch-delay ordering boundary (ADR-0010).
+    ///
+    /// Acts as a barrier across its operand qubits: optimizers must never merge, cancel,
+    /// fuse, or commute gates across it, and static unitary simulators fail closed rather
+    /// than silently dropping timing constraints.
+    BoxBoundary {
+        /// Qubit wires bound to this timing region.
+        qubits: Vec<QubitId>,
+        /// Strict annotation carrying label, optional fixed/stretch duration, and attributes.
+        annotation: BoxAnnotation,
     },
     /// Classical computation with declared read and write registers.
     Classical {
@@ -107,6 +119,11 @@ impl Operation {
         Self::Barrier { qubits }
     }
 
+    /// Constructs an opaque timing-region (`BoxOp`) or stretch-delay boundary.
+    pub fn box_boundary(qubits: Vec<QubitId>, annotation: BoxAnnotation) -> Self {
+        Self::BoxBoundary { qubits, annotation }
+    }
+
     /// Constructs a classical operation with declared reads and writes.
     pub fn classical(
         name: impl Into<String>,
@@ -141,7 +158,7 @@ impl Operation {
                 classical_writes: Vec::new(),
                 is_barrier: false,
             },
-            Self::Barrier { qubits } => WireEffects {
+            Self::Barrier { qubits } | Self::BoxBoundary { qubits, .. } => WireEffects {
                 quantum_writes: qubits.clone(),
                 classical_reads: Vec::new(),
                 classical_writes: Vec::new(),
@@ -159,7 +176,9 @@ impl Operation {
     /// Returns a slice of the qubits touched by this operation, if any.
     pub fn qubits(&self) -> &[QubitId] {
         match self {
-            Self::Gate { qubits, .. } | Self::Barrier { qubits } => qubits,
+            Self::Gate { qubits, .. }
+            | Self::Barrier { qubits }
+            | Self::BoxBoundary { qubits, .. } => qubits,
             Self::Measure { qubit, .. } | Self::Reset { qubit } => std::slice::from_ref(qubit),
             Self::Classical { .. } => &[],
         }
@@ -180,6 +199,7 @@ impl Operation {
             Self::Measure { .. } => "measure",
             Self::Reset { .. } => "reset",
             Self::Barrier { .. } => "barrier",
+            Self::BoxBoundary { annotation, .. } => annotation.label.as_str(),
             Self::Classical { name, .. } => name,
         }
     }
@@ -202,7 +222,7 @@ impl Operation {
             Self::Gate { .. } => SemanticClass::UnitaryGate,
             Self::Measure { .. } => SemanticClass::Measurement,
             Self::Reset { .. } => SemanticClass::Reset,
-            Self::Barrier { .. } => SemanticClass::Barrier,
+            Self::Barrier { .. } | Self::BoxBoundary { .. } => SemanticClass::Barrier,
             Self::Classical { .. } => SemanticClass::ClassicalControl,
         }
     }
@@ -238,6 +258,13 @@ impl fmt::Display for Operation {
             Self::Reset { qubit } => write!(f, "reset {qubit}"),
             Self::Barrier { qubits } => {
                 write!(f, "barrier")?;
+                for q in qubits {
+                    write!(f, " {q}")?;
+                }
+                Ok(())
+            }
+            Self::BoxBoundary { qubits, annotation } => {
+                write!(f, "{annotation}")?;
                 for q in qubits {
                     write!(f, " {q}")?;
                 }

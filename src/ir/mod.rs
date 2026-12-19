@@ -14,6 +14,7 @@
 //! - **Deterministic Traversals**: Kahn's topological sort breaks ties using a deterministic
 //!   priority queue on [`OperationId`], ensuring reproducible compiler passes.
 
+pub mod annotation;
 pub mod circuit;
 pub mod edge;
 pub mod error;
@@ -27,6 +28,7 @@ pub mod validation;
 pub mod wire;
 
 // Re-export primary types for ergonomic compiler access
+pub use annotation::{BoxAnnotation, DurationSpec, IrDurationUnit};
 pub use circuit::{Circuit, ClassicalRegister, QuantumRegister};
 pub use edge::{DependencyKind, WireDependency};
 pub use error::{IrError, IrValidationError};

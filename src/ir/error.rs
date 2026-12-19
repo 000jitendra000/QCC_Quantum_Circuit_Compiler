@@ -108,4 +108,8 @@ pub enum IrValidationError {
     /// Empty register or invalid register configuration.
     #[error("invalid register configuration: {reason}")]
     InvalidRegisterConfiguration { reason: String },
+
+    /// Invalid timing-region (`BoxOp`) or stretch-delay annotation.
+    #[error("invalid box annotation in operation {op_id:?}: {reason}")]
+    InvalidBoxAnnotation { op_id: OperationId, reason: String },
 }

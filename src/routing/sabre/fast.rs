@@ -1399,6 +1399,22 @@ pub(crate) fn materialize_routed_circuit(
                         )?;
                         provenance.record_logical_operation(phys_id, op_id, "mapped barrier");
                     }
+                    Operation::BoxBoundary { qubits, annotation } => {
+                        let phys_qubits: Vec<QubitId> =
+                            qubits.iter().map(|q| QubitId(log_to_phys[q.0])).collect();
+                        let phys_id = routed.add_operation_with_provenance(
+                            Operation::BoxBoundary {
+                                qubits: phys_qubits,
+                                annotation: annotation.clone(),
+                            },
+                            vec![op_id],
+                        )?;
+                        provenance.record_logical_operation(
+                            phys_id,
+                            op_id,
+                            format!("mapped box boundary '{}'", annotation.label),
+                        );
+                    }
                     Operation::Classical {
                         name,
                         reads,
@@ -1652,6 +1668,13 @@ mod tests {
                                 .iter()
                                 .map(|q| QubitId(state.layout().get_physical(*q).unwrap().index()))
                                 .collect(),
+                        },
+                        Operation::BoxBoundary { qubits, annotation } => Operation::BoxBoundary {
+                            qubits: qubits
+                                .iter()
+                                .map(|q| QubitId(state.layout().get_physical(*q).unwrap().index()))
+                                .collect(),
+                            annotation: annotation.clone(),
                         },
                         Operation::Classical {
                             name,

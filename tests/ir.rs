@@ -560,3 +560,95 @@ proptest! {
         prop_assert_eq!(circuit, deserialized1);
     }
 }
+
+#[test]
+fn test_box_annotation_strict_equality_and_json_roundtrip() {
+    use qcc::ir::{BoxAnnotation, DurationSpec, IrDurationUnit};
+
+    let b_ns = BoxAnnotation::new("wait")
+        .with_duration(DurationSpec::fixed(100.0, IrDurationUnit::Ns))
+        .with_attribute("role", "dd");
+    let b_ns_clone = BoxAnnotation::new("wait")
+        .with_duration(DurationSpec::fixed(100.0, IrDurationUnit::Ns))
+        .with_attribute("role", "dd");
+    let b_dt = BoxAnnotation::new("wait")
+        .with_duration(DurationSpec::fixed(100.0, IrDurationUnit::Dt))
+        .with_attribute("role", "dd");
+    let b_stretch = BoxAnnotation::new("wait")
+        .with_duration(DurationSpec::stretch("s0", 1.0))
+        .with_attribute("role", "dd");
+    let b_attr = BoxAnnotation::new("wait")
+        .with_duration(DurationSpec::fixed(100.0, IrDurationUnit::Ns))
+        .with_attribute("role", "idle");
+    let b_label = BoxAnnotation::new("other")
+        .with_duration(DurationSpec::fixed(100.0, IrDurationUnit::Ns))
+        .with_attribute("role", "dd");
+
+    assert_eq!(b_ns, b_ns_clone);
+    assert_ne!(b_ns, b_dt, "Fixed(100, Ns) must != Fixed(100, Dt)");
+    assert_ne!(b_ns, b_stretch, "Fixed must != Stretch");
+    assert_ne!(b_ns, b_attr, "differing attributes must compare unequal");
+    assert_ne!(b_ns, b_label, "differing labels must compare unequal");
+
+    let mut circuit = Circuit::new("box_roundtrip");
+    circuit.add_quantum_register("q", 2).unwrap();
+    circuit
+        .add_operation(Operation::box_boundary(
+            vec![QubitId(0), QubitId(1)],
+            b_ns.clone(),
+        ))
+        .unwrap();
+    circuit
+        .add_operation(Operation::box_boundary(vec![QubitId(0)], b_stretch.clone()))
+        .unwrap();
+    assert!(circuit.validate().is_ok());
+
+    let json1 = circuit_to_json(&circuit).unwrap();
+    let rt = circuit_from_json(&json1).unwrap();
+    let json2 = circuit_to_json(&rt).unwrap();
+    assert_eq!(json1, json2);
+    assert_eq!(circuit, rt);
+}
+
+#[test]
+fn test_box_boundary_validation_rejects_invalid_inputs() {
+    use qcc::ir::{BoxAnnotation, DurationSpec, IrDurationUnit};
+
+    // Empty qubit operands rejected
+    let mut c = Circuit::new("empty_box");
+    c.add_quantum_register("q", 1).unwrap();
+    c.add_operation(Operation::box_boundary(vec![], BoxAnnotation::new("b")))
+        .unwrap();
+    assert!(matches!(
+        c.validate(),
+        Err(IrValidationError::InvalidBoxAnnotation { .. })
+    ));
+
+    // Zero/negative/NaN/Inf fixed duration rejected
+    for bad in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+        let mut c = Circuit::new("bad_dur");
+        c.add_quantum_register("q", 1).unwrap();
+        c.add_operation(Operation::box_boundary(
+            vec![QubitId(0)],
+            BoxAnnotation::new("delay").with_duration(DurationSpec::fixed(bad, IrDurationUnit::Ns)),
+        ))
+        .unwrap();
+        assert!(matches!(
+            c.validate(),
+            Err(IrValidationError::InvalidBoxAnnotation { .. })
+        ));
+    }
+
+    // Empty stretch id or non-positive weight rejected
+    let mut c = Circuit::new("bad_stretch");
+    c.add_quantum_register("q", 1).unwrap();
+    c.add_operation(Operation::box_boundary(
+        vec![QubitId(0)],
+        BoxAnnotation::new("delay").with_duration(DurationSpec::stretch("  ", 1.0)),
+    ))
+    .unwrap();
+    assert!(matches!(
+        c.validate(),
+        Err(IrValidationError::InvalidBoxAnnotation { .. })
+    ));
+}

@@ -277,6 +277,15 @@ impl OpenQasmEmitter {
                         ),
                     });
                 }
+                Operation::BoxBoundary { annotation, .. } => {
+                    return Err(OpenQasmError::UnsupportedOperation {
+                        op_id: Some(op_id),
+                        operation: annotation.label.clone(),
+                        reason: format!(
+                            "timing-region box boundary '{annotation}' cannot be silently dropped in OpenQASM 3 output"
+                        ),
+                    });
+                }
             }
         }
 

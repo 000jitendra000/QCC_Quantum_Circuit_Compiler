@@ -286,6 +286,7 @@ impl CompilerPass for IdentityEliminationPass {
             match &node.operation {
                 // Non-removable operations are strictly preserved
                 Operation::Barrier { .. }
+                | Operation::BoxBoundary { .. }
                 | Operation::Reset { .. }
                 | Operation::Measure { .. }
                 | Operation::Classical { .. } => {

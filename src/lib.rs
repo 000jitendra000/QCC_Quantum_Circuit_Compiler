@@ -106,10 +106,10 @@ pub use gate_signature::{GateClassification, GateId, GateSignature, InverseKind,
 pub use ir::{
     check_convexity, circuit_from_json, circuit_to_json, circuit_to_json_pretty, expand_operation,
     fuse_operations, insert_after, insert_at_end, insert_at_start, insert_before, remove_operation,
-    replace_operation, Circuit, CircuitGraph, CircuitTransaction, ClassicalBitId,
-    ClassicalRegister, DependencyKind, IrError, IrValidationError, NodeData, Operation,
-    OperationId, ParameterExpr, QuantumRegister, QubitId, RewriteError, RewriteResult,
-    WireAccessState, WireDependency, WireId,
+    replace_operation, BoxAnnotation, Circuit, CircuitGraph, CircuitTransaction, ClassicalBitId,
+    ClassicalRegister, DependencyKind, DurationSpec, IrDurationUnit, IrError, IrValidationError,
+    NodeData, Operation, OperationId, ParameterExpr, QuantumRegister, QubitId, RewriteError,
+    RewriteResult, WireAccessState, WireDependency, WireId,
 };
 pub use opt::{
     AnalysisId, CompilerPass, PassContext, PassError, PassExecutionStatus, PassExecutionTrace,

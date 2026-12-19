@@ -494,9 +494,10 @@ fn check_cx_intervening(
     t: QubitId,
 ) -> Result<(), CommutativeRejectionReason> {
     match op {
-        Operation::Barrier { .. } | Operation::Measure { .. } | Operation::Reset { .. } => {
-            Err(CommutativeRejectionReason::NonUnitaryOrBarrier)
-        }
+        Operation::Barrier { .. }
+        | Operation::BoxBoundary { .. }
+        | Operation::Measure { .. }
+        | Operation::Reset { .. } => Err(CommutativeRejectionReason::NonUnitaryOrBarrier),
         Operation::Classical { .. } => Err(CommutativeRejectionReason::ClassicalHazard),
         Operation::Gate {
             gate_name, qubits, ..
@@ -583,9 +584,10 @@ fn check_cz_intervening(
     q1: QubitId,
 ) -> Result<(), CommutativeRejectionReason> {
     match op {
-        Operation::Barrier { .. } | Operation::Measure { .. } | Operation::Reset { .. } => {
-            Err(CommutativeRejectionReason::NonUnitaryOrBarrier)
-        }
+        Operation::Barrier { .. }
+        | Operation::BoxBoundary { .. }
+        | Operation::Measure { .. }
+        | Operation::Reset { .. } => Err(CommutativeRejectionReason::NonUnitaryOrBarrier),
         Operation::Classical { .. } => Err(CommutativeRejectionReason::ClassicalHazard),
         Operation::Gate {
             gate_name, qubits, ..

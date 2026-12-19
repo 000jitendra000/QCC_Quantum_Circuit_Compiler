@@ -3,11 +3,12 @@
 //! Enforces the Explicit Unknown Principle: unmeasured or unavailable metrics are
 //! represented strictly as `None`, never assumed or defaulted to zero.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::target::error::TargetError;
+use crate::target::metrics::{MetricKind, MetricValue};
 use crate::target::operation::{PhysicalQubitId, TargetOpId};
 
 /// Calibration and timing provenance metadata.
@@ -167,6 +168,35 @@ pub struct QubitCalibration {
     /// Provenance metadata for this qubit's calibration metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// Optional classification indicating whether populated metrics were empirically measured or estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_kind: Option<MetricKind>,
+}
+
+/// Converts an optional scalar metric and optional kind/provenance into a [`MetricValue`].
+///
+/// Preserves the Explicit Unknown Principle: `None` always maps to [`MetricValue::Absent`],
+/// and populated values are classified as `Measured` only when explicitly tagged `MetricKind::Measured`.
+fn to_metric_value(
+    value: Option<f64>,
+    metric_kind: Option<MetricKind>,
+    provenance: Option<&Provenance>,
+) -> MetricValue<f64> {
+    let Some(val) = value else {
+        return MetricValue::Absent;
+    };
+    match metric_kind {
+        Some(MetricKind::Measured) => MetricValue::Measured {
+            value: val,
+            provenance: provenance
+                .cloned()
+                .unwrap_or_else(|| Provenance::new("measured")),
+        },
+        Some(MetricKind::Estimated) | None => MetricValue::Estimated {
+            value: val,
+            provenance: provenance.cloned(),
+        },
+    }
 }
 
 impl QubitCalibration {
@@ -175,12 +205,51 @@ impl QubitCalibration {
         Self::default()
     }
 
+    /// Sets the qualitative origin tag ([`MetricKind`]) for this qubit's calibration values.
+    pub fn with_metric_kind(mut self, kind: MetricKind) -> Self {
+        self.metric_kind = Some(kind);
+        self
+    }
+
+    /// Returns $T_1$ wrapped in [`MetricValue`] with provenance classification.
+    pub fn t1_metric(&self) -> MetricValue<f64> {
+        to_metric_value(self.t1, self.metric_kind, self.provenance.as_ref())
+    }
+
+    /// Returns $T_2$ wrapped in [`MetricValue`] with provenance classification.
+    pub fn t2_metric(&self) -> MetricValue<f64> {
+        to_metric_value(self.t2, self.metric_kind, self.provenance.as_ref())
+    }
+
+    /// Returns readout error wrapped in [`MetricValue`] with provenance classification.
+    pub fn readout_error_metric(&self) -> MetricValue<f64> {
+        to_metric_value(
+            self.readout_error,
+            self.metric_kind,
+            self.provenance.as_ref(),
+        )
+    }
+
+    /// Returns readout duration wrapped in [`MetricValue`] with provenance classification.
+    pub fn readout_duration_metric(&self) -> MetricValue<f64> {
+        to_metric_value(
+            self.readout_duration,
+            self.metric_kind,
+            self.provenance.as_ref(),
+        )
+    }
+
+    /// Returns operational frequency wrapped in [`MetricValue`] with provenance classification.
+    pub fn frequency_metric(&self) -> MetricValue<f64> {
+        to_metric_value(self.frequency, self.metric_kind, self.provenance.as_ref())
+    }
+
     /// Validates that all defined values are physically meaningful.
     pub fn validate(&self, qubit: PhysicalQubitId) -> Result<(), TargetError> {
         let q_str = format!("{qubit}");
 
         if let Some(t1) = self.t1 {
-            if !t1.is_finite() || t1 < 0.0 {
+            if !t1.is_finite() || t1 <= 0.0 {
                 return Err(TargetError::InvalidDuration {
                     value: t1,
                     context: format!("T1 on {q_str}"),
@@ -188,7 +257,7 @@ impl QubitCalibration {
             }
         }
         if let Some(t2) = self.t2 {
-            if !t2.is_finite() || t2 < 0.0 {
+            if !t2.is_finite() || t2 <= 0.0 {
                 return Err(TargetError::InvalidDuration {
                     value: t2,
                     context: format!("T2 on {q_str}"),
@@ -237,6 +306,9 @@ pub struct TupleCalibration {
     /// Provenance metadata for this tuple calibration record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// Optional classification indicating whether populated metrics were empirically measured or estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_kind: Option<MetricKind>,
 }
 
 impl TupleCalibration {
@@ -261,6 +333,26 @@ impl TupleCalibration {
     pub fn with_provenance(mut self, provenance: Provenance) -> Self {
         self.provenance = Some(provenance);
         self
+    }
+
+    /// Sets the qualitative origin tag ([`MetricKind`]) for this tuple's calibration values.
+    pub fn with_metric_kind(mut self, kind: MetricKind) -> Self {
+        self.metric_kind = Some(kind);
+        self
+    }
+
+    /// Returns gate duration wrapped in [`MetricValue`] with provenance classification.
+    pub fn duration_metric(&self) -> MetricValue<f64> {
+        to_metric_value(self.duration, self.metric_kind, self.provenance.as_ref())
+    }
+
+    /// Returns gate error estimate wrapped in [`MetricValue`] with provenance classification.
+    pub fn error_metric(&self) -> MetricValue<f64> {
+        to_metric_value(
+            self.error_estimate,
+            self.metric_kind,
+            self.provenance.as_ref(),
+        )
     }
 
     /// Validates metric values.
@@ -307,6 +399,70 @@ pub struct TupleCalibrationEntry {
     pub calibration: TupleCalibration,
 }
 
+/// Returns the canonical undirected pair key `(min(a, b), max(a, b))`.
+#[inline]
+pub fn canonical_qubit_pair(
+    a: PhysicalQubitId,
+    b: PhysicalQubitId,
+) -> (PhysicalQubitId, PhysicalQubitId) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Canonical sparse pairwise ZZ crosstalk map keyed by `(min(a, b), max(a, b))`.
+pub type ZzCrosstalkMap = BTreeMap<(PhysicalQubitId, PhysicalQubitId), MetricValue<f64>>;
+
+/// Serializable entry for deterministic JSON encoding of sparse pairwise `zz_crosstalk_hz`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ZzCrosstalkEntry {
+    qubit_a: PhysicalQubitId,
+    qubit_b: PhysicalQubitId,
+    value: MetricValue<f64>,
+}
+
+mod zz_crosstalk_serde {
+    use super::*;
+
+    pub fn serialize<S>(map: &ZzCrosstalkMap, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<ZzCrosstalkEntry> = map
+            .iter()
+            .map(|(&(a, b), v)| {
+                let (qubit_a, qubit_b) = canonical_qubit_pair(a, b);
+                ZzCrosstalkEntry {
+                    qubit_a,
+                    qubit_b,
+                    value: v.clone(),
+                }
+            })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<ZzCrosstalkMap, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<ZzCrosstalkEntry>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            let key = canonical_qubit_pair(entry.qubit_a, entry.qubit_b);
+            if map.insert(key, entry.value).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate canonical zz_crosstalk_hz pair ({}, {})",
+                    key.0, key.1
+                )));
+            }
+        }
+        Ok(map)
+    }
+}
+
 /// Complete calibration and timing database for a target device.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TargetCalibration {
@@ -316,6 +472,16 @@ pub struct TargetCalibration {
     /// Per-operation, per-physical-operand-tuple characterization data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tuples: Vec<TupleCalibrationEntry>,
+    /// Sparse pairwise static ZZ / exchange crosstalk rates in Hz, keyed by canonical
+    /// undirected physical qubit pairs `(min(a, b), max(a, b))`.
+    ///
+    /// Missing pairs are absent (`MetricValue::Absent`), never coerced to `0.0`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "zz_crosstalk_serde"
+    )]
+    pub zz_crosstalk_hz: ZzCrosstalkMap,
 }
 
 impl TargetCalibration {
@@ -397,6 +563,34 @@ impl TargetCalibration {
         self.get_tuple(op, operands).and_then(|t| t.error_estimate)
     }
 
+    /// Sets the pairwise static ZZ crosstalk rate (Hz) for an undirected physical qubit pair.
+    ///
+    /// Keys are canonicalized to `(min(a, b), max(a, b))`.
+    pub fn set_zz_crosstalk(
+        &mut self,
+        a: PhysicalQubitId,
+        b: PhysicalQubitId,
+        value: MetricValue<f64>,
+    ) {
+        let key = canonical_qubit_pair(a, b);
+        self.zz_crosstalk_hz.insert(key, value);
+    }
+
+    /// Retrieves the pairwise static ZZ crosstalk [`MetricValue`] (Hz) for a physical qubit pair.
+    ///
+    /// Returns [`MetricValue::Absent`] if not present (never coerced to `0.0`).
+    pub fn zz_crosstalk(&self, a: PhysicalQubitId, b: PhysicalQubitId) -> &MetricValue<f64> {
+        let key = canonical_qubit_pair(a, b);
+        self.zz_crosstalk_hz
+            .get(&key)
+            .unwrap_or(&MetricValue::Absent)
+    }
+
+    /// Retrieves the scalar ZZ crosstalk rate in Hz if known, or `None` if absent.
+    pub fn zz_crosstalk_hz_value(&self, a: PhysicalQubitId, b: PhysicalQubitId) -> Option<f64> {
+        self.zz_crosstalk(a, b).value().copied()
+    }
+
     /// Validates all calibration records against the target's physical capacity and declared operations.
     pub fn validate(
         &self,
@@ -437,6 +631,37 @@ impl TargetCalibration {
             ))?;
         }
 
+        for (&(a, b), metric) in &self.zz_crosstalk_hz {
+            if a.index() >= capacity {
+                return Err(TargetError::QubitOutOfBounds {
+                    qubit: a,
+                    target: target_name.to_string(),
+                    capacity,
+                });
+            }
+            if b.index() >= capacity {
+                return Err(TargetError::QubitOutOfBounds {
+                    qubit: b,
+                    target: target_name.to_string(),
+                    capacity,
+                });
+            }
+            if a == b {
+                return Err(TargetError::SelfLoopEdge {
+                    operation: "zz_crosstalk_hz".to_string(),
+                    qubit: a,
+                });
+            }
+            if let Some(&hz) = metric.value() {
+                if !hz.is_finite() {
+                    return Err(TargetError::InvalidCrosstalk {
+                        value: hz,
+                        context: format!("zz_crosstalk_hz on ({a}, {b})"),
+                    });
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -465,6 +690,15 @@ impl TargetCalibration {
                     reference_timestamp,
                     max_age_seconds,
                     &format!("operation '{}' on {:?}", entry.operation, entry.operands),
+                )?;
+            }
+        }
+        for (&(a, b), metric) in &self.zz_crosstalk_hz {
+            if let Some(prov) = metric.provenance() {
+                prov.validate_freshness(
+                    reference_timestamp,
+                    max_age_seconds,
+                    &format!("zz_crosstalk_hz on ({a}, {b})"),
                 )?;
             }
         }

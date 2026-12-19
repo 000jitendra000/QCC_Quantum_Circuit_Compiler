@@ -304,6 +304,14 @@ pub fn execute_inspect(opts: &InspectOptions) -> CliExitCode {
                                 .join(", ");
                             format!("barrier {q_str}")
                         }
+                        Operation::BoxBoundary { qubits, annotation } => {
+                            let q_str = qubits
+                                .iter()
+                                .map(|q| format!("q[{}]", q.0))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{annotation} {q_str}")
+                        }
                         Operation::Classical {
                             name,
                             reads,

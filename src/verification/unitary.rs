@@ -262,6 +262,15 @@ impl EquivalenceChecker {
                         reason: format!("circuit contains classical computation '{name}', which cannot be verified unitarily"),
                     });
                 }
+                Operation::BoxBoundary { annotation, .. } => {
+                    return Err(VerificationError::NonUnitaryOperation {
+                        op_id: Some(node.id),
+                        operation: annotation.label.clone(),
+                        reason: format!(
+                            "circuit contains timing-region box boundary '{annotation}', which cannot be silently dropped during unitary equivalence verification"
+                        ),
+                    });
+                }
                 Operation::Gate { .. } | Operation::Barrier { .. } => {}
             }
         }

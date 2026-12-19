@@ -2,6 +2,8 @@
 
 #[path = "optimizer/batched_rewrites.rs"]
 mod batched_rewrites;
+#[path = "optimizer/box_boundary.rs"]
+mod box_boundary;
 #[path = "optimizer/cancellation.rs"]
 mod cancellation;
 #[path = "optimizer/commutation.rs"]

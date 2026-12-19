@@ -134,6 +134,14 @@ impl CircuitExecutor {
                         }
                     }
                 }
+                Operation::BoxBoundary { annotation, .. } => {
+                    return Err(ExecutionError::UnsupportedOperation {
+                        operation: annotation.label.clone(),
+                        reason: format!(
+                            "timing-region box boundary '{annotation}' is unsupported in static statevector execution and cannot be silently ignored"
+                        ),
+                    });
+                }
             }
         }
 

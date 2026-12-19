@@ -195,6 +195,31 @@ pub fn validate_circuit(circuit: &Circuit) -> Result<(), IrValidationError> {
                     }
                 }
             }
+            Operation::BoxBoundary { qubits, annotation } => {
+                if qubits.is_empty() {
+                    return Err(IrValidationError::InvalidBoxAnnotation {
+                        op_id,
+                        reason: "box boundary must reference at least one qubit".to_string(),
+                    });
+                }
+                let mut distinct_qubits = HashSet::new();
+                for &q in qubits {
+                    if q.0 >= total_qubits {
+                        return Err(IrValidationError::UndeclaredQubit { op_id, qubit: q.0 });
+                    }
+                    if !distinct_qubits.insert(q) {
+                        return Err(IrValidationError::WireDependencyInconsistent {
+                            reason: format!(
+                                "box boundary '{}' in op {:?} references duplicate qubit {}",
+                                annotation.label, op_id, q
+                            ),
+                        });
+                    }
+                }
+                if let Err(reason) = annotation.validate() {
+                    return Err(IrValidationError::InvalidBoxAnnotation { op_id, reason });
+                }
+            }
             Operation::Classical { reads, writes, .. } => {
                 for &c in reads {
                     if c.0 >= total_bits {

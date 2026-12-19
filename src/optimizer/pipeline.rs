@@ -89,9 +89,10 @@ pub fn is_unitary_eligible(circuit: &Circuit) -> bool {
     }
     for node in circuit.graph.nodes() {
         match &node.operation {
-            Operation::Measure { .. } | Operation::Reset { .. } | Operation::Classical { .. } => {
-                return false
-            }
+            Operation::Measure { .. }
+            | Operation::Reset { .. }
+            | Operation::Classical { .. }
+            | Operation::BoxBoundary { .. } => return false,
             Operation::Gate { .. } | Operation::Barrier { .. } => {}
         }
     }

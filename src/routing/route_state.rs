@@ -249,6 +249,21 @@ impl RouteState {
                     qubits: phys_qubits?,
                 }
             }
+            Operation::BoxBoundary { qubits, annotation } => {
+                let phys_qubits: Result<Vec<QubitId>, RoutingError> = qubits
+                    .iter()
+                    .map(|&q| {
+                        let p = self.layout.current().get_physical(q).ok_or_else(|| {
+                            RoutingError::Layout(format!("logical qubit {q} unmapped in layout"))
+                        })?;
+                        Ok(QubitId(p.index()))
+                    })
+                    .collect();
+                Operation::BoxBoundary {
+                    qubits: phys_qubits?,
+                    annotation: annotation.clone(),
+                }
+            }
             Operation::Classical {
                 name,
                 reads,

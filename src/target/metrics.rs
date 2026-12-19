@@ -75,6 +75,12 @@ impl<T> MetricValue<T> {
         matches!(self, Self::Absent)
     }
 
+    /// Returns `true` if this metric has a known (`Measured` or `Estimated`) value.
+    #[inline]
+    pub const fn is_known(&self) -> bool {
+        !self.is_absent()
+    }
+
     /// Returns `true` if this metric was empirically measured.
     #[inline]
     pub const fn is_measured(&self) -> bool {

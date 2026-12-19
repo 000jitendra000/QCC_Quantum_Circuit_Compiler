@@ -32,8 +32,8 @@ pub mod timing;
 pub mod topologies;
 
 pub use calibration::{
-    parse_timestamp_to_epoch_seconds, Provenance, QubitCalibration, QubitCalibrationEntry,
-    TargetCalibration, TupleCalibration, TupleCalibrationEntry,
+    canonical_qubit_pair, parse_timestamp_to_epoch_seconds, Provenance, QubitCalibration,
+    QubitCalibrationEntry, TargetCalibration, TupleCalibration, TupleCalibrationEntry,
 };
 pub use connectivity::{CouplingEdge, CouplingGraph, Directionality, OperationConnectivity};
 pub use cost::{CircuitCost, CostModel, CostWeights, OperationCost};

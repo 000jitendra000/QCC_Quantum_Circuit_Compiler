@@ -803,6 +803,11 @@ fn extract_compiled_result(
                     "unexpected classical operation '{name}' in compiled physical circuit"
                 )));
             }
+            Operation::BoxBoundary { annotation, .. } => {
+                return Err(PyValueError::new_err(format!(
+                    "timing-region box boundary '{annotation}' cannot be silently dropped in Python FFI output"
+                )));
+            }
         }
     }
 
@@ -1709,6 +1714,11 @@ fn extract_batched_result(
             Operation::Classical { name, .. } => {
                 return Err(PyValueError::new_err(format!(
                     "unexpected classical operation '{name}' in compiled physical circuit"
+                )));
+            }
+            Operation::BoxBoundary { annotation, .. } => {
+                return Err(PyValueError::new_err(format!(
+                    "timing-region box boundary '{annotation}' cannot be silently dropped in Python FFI output"
                 )));
             }
         }

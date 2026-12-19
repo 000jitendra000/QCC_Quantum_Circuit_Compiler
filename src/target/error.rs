@@ -97,6 +97,15 @@ pub enum TargetError {
         context: String,
     },
 
+    /// A pairwise crosstalk rate was non-finite (NaN or infinite) or invalid.
+    #[error("invalid crosstalk value {value} for {context}: must be finite")]
+    InvalidCrosstalk {
+        /// Invalid crosstalk rate (e.g. Hz).
+        value: f64,
+        /// Context description.
+        context: String,
+    },
+
     /// Calibration data references an operation that is not declared on the target.
     #[error("calibration data references unknown operation '{operation}' on target '{target}'")]
     UnknownOperation {

@@ -461,6 +461,31 @@ impl BaselineRouter {
                     provenance.record_logical_operation(phys_id, op_id, "mapped logical barrier");
                 }
 
+                Operation::BoxBoundary { qubits, annotation } => {
+                    let mut phys_qubits = Vec::with_capacity(qubits.len());
+                    for q in &qubits {
+                        let p = circuit_layout.current().get_physical(*q).ok_or_else(|| {
+                            RoutingError::Layout(format!(
+                                "logical qubit {q} unmapped when routing box boundary '{}'",
+                                annotation.label
+                            ))
+                        })?;
+                        phys_qubits.push(QubitId(p.index()));
+                    }
+                    let phys_id = routed.add_operation_with_provenance(
+                        Operation::BoxBoundary {
+                            qubits: phys_qubits,
+                            annotation: annotation.clone(),
+                        },
+                        vec![op_id],
+                    )?;
+                    provenance.record_logical_operation(
+                        phys_id,
+                        op_id,
+                        format!("mapped logical box boundary '{}'", annotation.label),
+                    );
+                }
+
                 Operation::Classical {
                     name,
                     reads,
