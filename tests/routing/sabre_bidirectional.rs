@@ -716,6 +716,7 @@ fn make_test_metrics(
         seed: None,
         run_duration: None,
         weighted_cost,
+        estimated_fidelity: None,
     }
 }
 

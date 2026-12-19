@@ -430,6 +430,7 @@ fn test_hand_calculated_weighted_cost() {
         seed: None,
         run_duration: None,
         weighted_cost: 0.0,
+        estimated_fidelity: None,
     };
 
     let weights = RoutingCostWeights {
@@ -504,6 +505,7 @@ fn test_negative_weight_validation() {
         seed: None,
         run_duration: None,
         weighted_cost: 0.0,
+        estimated_fidelity: None,
     };
 
     let res = model.evaluate_checked(&dummy_metrics);

@@ -116,6 +116,11 @@
         { "$ref": "#/$defs/InternalVerificationMetadata" },
         { "type": "null" }
       ]
+    },
+    "estimated_fidelity": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "maximum": 1.0
     }
   },
   "$defs": {

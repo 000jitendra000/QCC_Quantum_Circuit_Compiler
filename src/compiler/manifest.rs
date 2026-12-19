@@ -555,6 +555,9 @@ pub struct CompilationManifest {
     pub scheduling: Option<SchedulingMetadataManifest>,
     /// Internal verifier status (`None` in frontend-only mode; never replaces external oracle).
     pub internal_verification: Option<InternalVerificationMetadataManifest>,
+    /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), omitted when absent/uncalibrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_fidelity: Option<f64>,
 }
 
 impl CompilationManifest {
@@ -668,6 +671,7 @@ impl CompilationManifest {
             legality,
             scheduling,
             internal_verification,
+            estimated_fidelity: result.estimated_fidelity.map(normalize_float),
         }
     }
 
@@ -742,6 +746,7 @@ impl CompilationManifest {
             legality: None,
             scheduling: None,
             internal_verification: None,
+            estimated_fidelity: None,
         }
     }
 

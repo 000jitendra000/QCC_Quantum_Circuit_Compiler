@@ -1278,6 +1278,7 @@ fn evaluate_metrics_from_events(
         seed,
         run_duration,
         weighted_cost,
+        estimated_fidelity: None,
     }
 }
 

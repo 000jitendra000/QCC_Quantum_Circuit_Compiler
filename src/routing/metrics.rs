@@ -85,6 +85,12 @@ pub struct RoutingMetrics {
 
     /// Composite weighted routing cost score under configured weights.
     pub weighted_cost: f64,
+
+    /// Optional analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010).
+    ///
+    /// Strictly `None` when calibration data or scheduling inputs are missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_fidelity: Option<f64>,
 }
 
 impl fmt::Display for RoutingMetrics {
@@ -338,6 +344,7 @@ impl RoutingMetrics {
             seed,
             run_duration,
             weighted_cost,
+            estimated_fidelity: None,
         }
     }
 }

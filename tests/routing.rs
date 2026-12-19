@@ -45,6 +45,9 @@ mod wp2b_diversification;
 #[path = "routing/fast_sabre.rs"]
 mod fast_sabre;
 
+#[path = "routing/fidelity_distance.rs"]
+mod fidelity_distance;
+
 #[path = "routing/parallel_determinism.rs"]
 mod parallel_determinism;
 

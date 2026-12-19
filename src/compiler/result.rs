@@ -194,6 +194,9 @@ pub struct PipelineMetricsSummary {
     /// Scheduled execution makespan in nanoseconds, if scheduled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub makespan_ns: Option<f64>,
+    /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), if calibrated and schedulable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_fidelity: Option<f64>,
     /// Whether the output circuit passed target legality validation.
     pub is_legal: bool,
     /// Whether the output circuit was semantically verified against the logical reference.
@@ -290,9 +293,17 @@ pub struct CompilationResult {
     pub report: CompilationReport,
     /// Detailed per-pass diagnostic reports conforming to Phase 71 schema.
     pub pass_diagnostics: Vec<PassDiagnosticReport>,
+    /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), if calibrated and schedulable.
+    pub estimated_fidelity: Option<f64>,
 }
 
 impl CompilationResult {
+    /// Returns the analytical circuit fidelity estimate ($F_{\text{est}}$), if available.
+    #[inline]
+    pub fn estimated_fidelity(&self) -> Option<f64> {
+        self.estimated_fidelity
+    }
+
     /// Returns a reference to the compiled physical circuit.
     #[inline]
     pub fn circuit(&self) -> &Circuit {

@@ -19,7 +19,7 @@ pub mod vf2_post;
 pub mod weighted;
 
 pub use degree::DegreePlacer;
-pub use distance::TopologyDistances;
+pub use distance::{FidelityDistanceError, LogInfidelityDistanceMatrix, TopologyDistances};
 pub use interaction_graph::InteractionGraph;
 pub use score::PlacementScore;
 pub use strategy::{PlacementError, PlacementResult, PlacementStrategy};

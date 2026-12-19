@@ -1175,6 +1175,17 @@ impl CompilerPipeline {
 
         let final_swaps = count_circuit_swaps(&final_phys_circuit);
 
+        let estimated_fidelity = target.calibration.as_ref().and_then(|_| {
+            crate::routing::fidelity::AnalyticalFidelityEstimator::estimate(
+                &final_phys_circuit,
+                target,
+                schedule.as_ref(),
+            )
+            .total
+        });
+        let mut routing_report = routing_report;
+        routing_report.metrics.estimated_fidelity = estimated_fidelity;
+
         let metrics_summary = PipelineMetricsSummary {
             initial_gate_count,
             optimized_gate_count,
@@ -1188,6 +1199,7 @@ impl CompilerPipeline {
             initial_depth,
             final_depth,
             makespan_ns: scheduling_report.as_ref().map(|s| s.makespan_ns),
+            estimated_fidelity,
             is_legal: legality_report.is_valid(),
             is_verified: matches!(
                 verification_report.status,
@@ -1263,6 +1275,7 @@ impl CompilerPipeline {
             optimization_report: opt_report,
             report,
             pass_diagnostics,
+            estimated_fidelity,
         })
     }
 
