@@ -13,6 +13,7 @@ pub mod one_qubit_fusion;
 pub mod pauli_network;
 pub mod phase_polynomial;
 pub mod rotation_merge;
+pub mod zx_simplify;
 
 pub use cancellation::{
     GateCategory, InverseCancellationConfig, InverseCancellationPass, InverseCancellationStats,
@@ -42,3 +43,4 @@ pub use rotation_merge::{
     RotationAxis, RotationMergeConfig, RotationMergePass, RotationMergeStats, SymbolicMergePolicy,
     DEFAULT_ROTATION_TOLERANCE,
 };
+pub use zx_simplify::{ZxSimplifyConfig, ZxSimplifyPass, ZxSimplifyStats};

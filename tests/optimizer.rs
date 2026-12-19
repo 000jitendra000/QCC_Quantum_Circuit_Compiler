@@ -32,3 +32,5 @@ mod phase_polynomial;
 mod pipeline;
 #[path = "optimizer/rotation_merge.rs"]
 mod rotation_merge;
+#[path = "optimizer/zx_simplify.rs"]
+mod zx_simplify;

@@ -10,6 +10,8 @@ pub mod cnot_pmh;
 pub mod gray_synth;
 pub mod pauli_gadget;
 pub mod phase_poly;
+pub mod zx_extract;
+pub mod zx_graph;
 
 use thiserror::Error;
 
@@ -30,6 +32,12 @@ pub use pauli_gadget::{
 pub use phase_poly::{
     extract_convex_phase_poly_slices, normalize_rz_angle_with_phase, PhasePolyExtractConfig,
     PhasePolySlice, PhasePolynomial, DEFAULT_PHASE_POLY_ANGLE_TOLERANCE, MAX_PHASE_POLY_QUBITS,
+};
+pub use zx_extract::extract_circuit_from_graph_like;
+pub use zx_graph::{
+    ZxEdgeType, ZxExtractConfig, ZxGraph, ZxRewriteStats, ZxSlice, ZxVertex, ZxVertexKind,
+    DEFAULT_ZX_MAX_EXTRACT_STEPS, DEFAULT_ZX_MAX_REWRITE_STEPS, DEFAULT_ZX_MAX_SLICE_QUBITS,
+    DEFAULT_ZX_MAX_VERTICES,
 };
 
 /// Structured errors returned by non-local IR extraction and synthesis routines.
@@ -88,6 +96,22 @@ pub enum NonLocalError {
     NonFiniteParameter {
         /// Invalid numeric value.
         value: f64,
+    },
+
+    /// Bounded ZX rewrite or extraction budget was exceeded (fail-closed abort).
+    #[error("non-local budget exceeded ({kind}): limit={limit}")]
+    BudgetExceeded {
+        /// Budget category (e.g. `"vertices"`, `"rewrite_steps"`, `"extract_steps"`).
+        kind: &'static str,
+        /// Configured cap.
+        limit: usize,
+    },
+
+    /// gFlow-preserving ZX frontier extraction could not make progress (fail-closed abort).
+    #[error("ZX circuit extraction stalled: {reason}")]
+    ExtractionStuck {
+        /// Diagnostic reason for the stall.
+        reason: String,
     },
 }
 

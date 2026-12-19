@@ -131,11 +131,12 @@ pub use optimizer::{
     OptimizerPipeline, OptimizerReport, PassExecutionReport, PauliNetworkConfig, PauliNetworkPass,
     PauliNetworkStats, PhasePolynomialConfig, PhasePolynomialPass, PhasePolynomialStats,
     PipelineTermination, ReorderStrategy, RotationAxis, RotationIdentityKind, RotationMergeConfig,
-    RotationMergePass, RotationMergeStats, SymbolicMergePolicy, DEFAULT_ANGLE_TOLERANCE,
-    DEFAULT_CANCELLATION_TOLERANCE, DEFAULT_FUSION_TOLERANCE, DEFAULT_MAX_ITERATIONS,
-    DEFAULT_MAX_OPTIMIZATION_ITERATIONS, DEFAULT_MAX_REWRITES, DEFAULT_OPTIMIZATION_TOLERANCE,
-    DEFAULT_PIPELINE_REORDER_MAX_REWRITES, DEFAULT_PIPELINE_REORDER_WINDOW,
-    DEFAULT_REORDER_TOLERANCE, DEFAULT_REORDER_WINDOW, DEFAULT_ROTATION_TOLERANCE,
+    RotationMergePass, RotationMergeStats, SymbolicMergePolicy, ZxSimplifyConfig, ZxSimplifyPass,
+    ZxSimplifyStats, DEFAULT_ANGLE_TOLERANCE, DEFAULT_CANCELLATION_TOLERANCE,
+    DEFAULT_FUSION_TOLERANCE, DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_OPTIMIZATION_ITERATIONS,
+    DEFAULT_MAX_REWRITES, DEFAULT_OPTIMIZATION_TOLERANCE, DEFAULT_PIPELINE_REORDER_MAX_REWRITES,
+    DEFAULT_PIPELINE_REORDER_WINDOW, DEFAULT_REORDER_TOLERANCE, DEFAULT_REORDER_WINDOW,
+    DEFAULT_ROTATION_TOLERANCE,
 };
 pub use quantum::{
     Angle, ClassicalBitOrder, Gate, GlobalPhase, Matrix2x2, Matrix4x4, OperandRole,
