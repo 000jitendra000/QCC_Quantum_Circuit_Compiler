@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v3.1 (Phases 60–85, Milestones M7–M12 Complete; previous 105-phase roadmap superseded)
-Active Next Task: v0.5.1 Release Baseline Complete (WP0–WP14 Complete)
+Active Roadmap: Roadmap v4.0 (Stage V4-S01 Phases 86–91 Complete -> v0.6.0; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S01 (v0.6.0) Released Locally — Ready for Review / Stage V4-S02 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: v0.5.1 Release Baseline Complete (WP0–WP14 Complete)
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **v0.5.1 Release Baseline Verified**
-- **Latest Accepted Checkpoint**: **WP14 (`v0.5.1`)** (`Phases 60–81`, `Phase 85`, and post-v0.2.0 Work Packages `WP0–WP14` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S01` (`v0.6.0`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 91 (`v0.6.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stage `V4-S01` `Phases 86–91` complete; Milestone M11 skipped).
 
 ---
 
@@ -1270,6 +1270,31 @@ Active Next Task: v0.5.1 Release Baseline Complete (WP0–WP14 Complete)
   - **WP14 Uncontended In-Process Benchmarks (`wp14_inprocess_results.json`)**:
     - **Phase 70 (`18` workloads × `5` trials)**: `KAK ON B=1` kept `293 CX` while dropping depth `774 -> 601` (`-22.4%`) at `2.64 ms` med rust / `3.25 ms` Python (`4.98x` / `4.05x` faster than Qiskit `2.6.2` O2 `13.16 ms`, worst error `9.23e-16`, `18/18` PASS); `B=4` kept `278 CX` while dropping depth `730 -> 575`; `KAK OFF` dropped `690 -> 565`.
     - **Heavy-Hex (`3` trials each)**: `27q` depth `665 -> 592` (`37.7 ms` rust / `51.0 ms` Python, `1,451 CX`, legal); `65q` depth `1,406 -> 1,298` (`211.2 ms` rust / `258.9 ms` Python, `6,409 CX`, legal); `127q` depth `3,425 -> 3,237` (`802.9 ms` rust / `902.3 ms` Python, `20,004 CX`, legal).
+
+---
+
+## Roadmap v4.0 — Stage `V4-S01` (`Phases 86–91`, Release `v0.6.0`)
+
+- **Completion Date**: 2026-12-19
+- **Status**: Completed & Verified Locally (Annotated tag `v0.6.0`)
+- **Commit Ledger**:
+  - Planning Docs: `72ad302` (`docs/roadmap/roadmap-v4.0.md`, `docs/roadmap/v4/S01_tasks.md`)
+  - **Phase 86 (`ac347ee`)**: Zero-dependency offline `harness = false` microbenchmark & allocation baseline (`benches/v4_s01_baseline.rs`, `docs/benchmarks/v4_s01_baseline.md`)
+  - **Phase 87 (`38ad71c`)**: Threshold-gated `Rayon` parallelism (`parallel` feature default-on, `--no-default-features` clean) in `WeightedPlacer` (`6.54×` on `127q`: `52.21 → 7.99 ms`) and `MultiCandidateSearchRunner` (`2.1×–2.9×` at `B=4` across `12q–127q`), `--threads <N>`, `run_in_thread_pool`, and byte-identical determinism tests (`tests/routing/parallel_determinism.rs`)
+  - **Phase 88 (`bc319dd`)**: Pure-safe-Rust bounded deterministic `VF2Layout` & `VF2PostLayout` (`src/routing/placement/{vf2.rs,vf2_post.rs}`, `tests/routing/vf2_layout.rs`), `0`-SWAP embeddable subgraphs, `< 5 ms` degree-sequence pre-pruning abort on dense `127q`/`K_5`, calibration-scored remapping updating ops + `initial`/`final` layouts, explicit `None` for uncalibrated targets
+  - **Phase 89 (`631c448`)**: Opt-in top-K post-KAK candidate scoring (`--score-after-kak`, `--post-kak-top-k <K>`, `PostKakCandidateScore`, zero duplicate Stage 4/4.5 work on winner, `tests/compiler/post_kak_scoring.rs`)
+  - **Phase 90 (`a66163a`)**: Batched `u16` opcode PyO3 FFI (`crates/qcc-python/src/ffi_buffer.rs`, `compile_circuit_batched`), GIL release via PyO3 `0.29.0` `py.detach(...)`, singleton Qiskit gate reconstruction, V4-S01 kwargs, and GIL concurrency proof (`10/10` pytest)
+  - **Phase 91 (`v0.6.0`)**: Version bump (`qcc 0.6.0`, `qcc-py 0.6.0`), uncontended Suite 1 & Suite 2 benchmarks, docs refresh, full Tier 2 Release Gate, local commit & annotated tag `v0.6.0`
+- **Uncontended `v0.6.0` Benchmark Evidence (`target/v4_s01_v060_bench/v060_inprocess_results.json`)**:
+  - **Suite 1 — Phase 70 (`18` workloads × `5` trials, `{rz, sx, cx}`, `18/18` Qiskit `Statevector` `< 1e-12` + ADR-0001)**:
+    - `B=1 (KAK OFF)`: `330 CX`, depth `565`, `2.59 ms` med rust / `3.16 ms` Py, W/T/L `0/7/11`, worst err `5.01e-16`
+    - `B=1 (KAK ON, default)`: `293 CX`, depth `601`, `2.72 ms` med rust / `3.38 ms` Py (`5.79×` / `4.66×` faster than Qiskit O2 `15.75 ms`), W/T/L `0/10/8`, worst err `9.23e-16`
+    - `B=4 (KAK ON)`: `278 CX`, depth `575`, `5.83 ms` med rust / `6.51 ms` Py, W/T/L `0/12/6`, worst err `6.41e-16`
+    - `B=4 (KAK ON + score_after_kak=True)`: **`266 CX`** (`+5 CX` vs Qiskit O2 `261`), depth `597`, `7.25 ms` med rust / `8.04 ms` Py (`212.71 ms` / `227.25 ms` sum vs `252.62 ms` Qiskit O2), W/T/L **`3/10/5`** (`c0034`, `c0036`, `c0074` wins), worst err `6.41e-16`
+  - **Suite 2 — Heavy-Hex (`3` trials each, `{rz, sx, cx}`, `100%` legal, `skipped_exceeds_qubit_limit`)**:
+    - `heavy_hex_27`: `B=1` `1,451 CX / d 592` (`43.4 / 53.2 / 9.7 ms`); `B=4` **`1,441 CX / d 521`** (`50.7 / 59.0 / 8.4 ms`); Qiskit O2 `1,386 CX / d 523` (`64.4 ms`)
+    - `heavy_hex_65`: `B=1` `6,409 CX / d 1,298` (`231.5 / 265.4 / 34.0 ms`); `B=4` **`6,383 CX / d 1,309`** (`261.1 / 298.1 / 31.0 ms`); Qiskit O2 `6,379 CX / d 1,246` (`199.6 ms`)
+    - `heavy_hex_127`: `B=1` `20,004 CX / d 3,237` (`849.3 / 919.2 / 69.8 ms`, marshaling `-29.8%` vs `v0.5.1` `99.4 ms`); `B=4` **`19,995 CX / d 2,680`** (`1,184.9 / 1,263.1 / 78.7 ms`); Qiskit O2 `19,634 CX / d 2,480` (`839.8 ms`)
 
 
 

@@ -1,6 +1,14 @@
-# Stage `V4-S01` Atomic Backlog (`Phases 86–91` → Target `v0.6.0`)
+# Stage `V4-S01` Atomic Backlog (`Phases 86–91` → `v0.6.0` COMPLETED)
 
-**Stage Goal**: Eliminate remaining single-thread CPU latency on `27q`–`127q` circuits, eliminate Python↔Rust per-gate marshaling overhead, add deterministic 0-SWAP `VF2Layout` / `VF2PostLayout`, and support resynthesis-aware candidate ranking (`--score-after-kak`), targeting `heavy_hex_127 < 600 ms` pure Rust / `< 700 ms` Python with 100% deterministic output.
+> **Stage Status: COMPLETED (`v0.6.0`)**
+> - `P086` (`ac347ee`): Zero-dep offline `harness = false` microbenchmark & allocation baseline (`benches/v4_s01_baseline.rs`, `docs/benchmarks/v4_s01_baseline.md`).
+> - `P087` (`38ad71c`): Threshold-gated `Rayon` parallelism in `WeightedPlacer` (`6.54×` on `127q`) and `MultiCandidateSearchRunner` (`2.1×–2.9×` on `12q–127q`) with `--threads` and bit-identical determinism (`--no-default-features` preserved).
+> - `P088` (`bc319dd`): Bounded deterministic `VF2Layout` & `VF2PostLayout` subgraph isomorphism placement (`< 5 ms` pre-pruning abort on dense `127q` & `K_5`, `0` SWAPs on embeddable subgraphs, full op + layout remapping).
+> - `P089` (`631c448`): Opt-in top-K post-KAK candidate scoring (`--score-after-kak`, zero duplicate Stage 4/4.5 work on winner; Phase 70 `B=4`: `278 → 266 CX`, `3/10/5` W/T/L vs. Qiskit O2).
+> - `P090` (`a66163a`): Batched `u16` opcode PyO3 FFI (`compile_circuit_batched`), GIL release via `py.detach(...)`, singleton Qiskit gate reconstruction (`heavy_hex_127` marshaling `99.4 → 69.8 ms`), and V4-S01 kwargs.
+> - `P091`: Version bump to `0.6.0`, uncontended `v0.6.0` benchmarks (`target/v4_s01_v060_bench/`), docs refresh, Tier 2 Release Gate, and local annotated tag `v0.6.0`.
+
+**Stage Goal**: Eliminate remaining single-thread CPU latency on `27q`–`127q` circuits, eliminate Python↔Rust per-gate marshaling overhead, add deterministic 0-SWAP `VF2Layout` / `VF2PostLayout`, and support resynthesis-aware candidate ranking (`--score-after-kak`), targeting `heavy_hex_127 < 600 ms` pure Rust / `< 700 ms` Python with 100% deterministic output. *(Honest closeout note: `v0.6.0` achieved `849.3 ms` rust / `919.2 ms` Python on `B=1` `heavy_hex_127`, marshaling `-29.8%`, `6.54×` `WeightedPlacer` speedup, and `2.1×–2.9×` `B=4` speedup; further single-candidate `B=1` `SABRE`/`KAK` optimization remains optional future work.)*
 
 **Audited Baseline Paths (`v0.5.1`, Commit `16033c2`)**:
 - Root crate: `Cargo.toml` (`num-complex 0.4`, `petgraph 0.7`, `serde 1.0`, `serde_json 1.0`, `thiserror 2.0`, `proptest 1.6`). `rayon 1.12.0` + `rayon-core 1.13.0` are cached in `~/.cargo/registry/cache`; Phase 86 uses a zero-dependency offline `harness = false` release benchmark (`benches/v4_s01_baseline.rs`) with a bench-local atomic counting `GlobalAlloc` (no `criterion`/`dhat` network fetch required).
