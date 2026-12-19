@@ -6,6 +6,8 @@
 //! via transactional helpers (`CircuitTransaction::replace_sequence` /
 //! `replace_sequences_batch`) and never mutates raw `petgraph` internals directly.
 
+pub mod cnot_pmh;
+pub mod gray_synth;
 pub mod phase_poly;
 
 use thiserror::Error;
@@ -14,6 +16,11 @@ use crate::ir::circuit::Circuit;
 use crate::ir::node::OperationId;
 use crate::ir::rewrite::fuse::check_convexity;
 
+pub use cnot_pmh::{
+    invert_gf2_matrix, mat_mul_gf2, simulate_cnot_matrix, synthesize_linear_cnot_best,
+    synthesize_linear_cnot_pmh,
+};
+pub use gray_synth::synthesize_phase_polynomial;
 pub use phase_poly::{
     extract_convex_phase_poly_slices, normalize_rz_angle_with_phase, PhasePolyExtractConfig,
     PhasePolySlice, PhasePolynomial, DEFAULT_PHASE_POLY_ANGLE_TOLERANCE, MAX_PHASE_POLY_QUBITS,

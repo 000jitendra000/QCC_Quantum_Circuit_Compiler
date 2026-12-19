@@ -24,6 +24,8 @@ mod kak_resynthesis;
 mod logical_swap_elision;
 #[path = "optimizer/phase_poly_extract.rs"]
 mod phase_poly_extract;
+#[path = "optimizer/phase_polynomial.rs"]
+mod phase_polynomial;
 #[path = "optimizer/pipeline.rs"]
 mod pipeline;
 #[path = "optimizer/rotation_merge.rs"]

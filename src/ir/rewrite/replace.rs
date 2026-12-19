@@ -137,8 +137,6 @@ pub(crate) fn stage_replace_sequence(
         }
     }
 
-    let insert_pos = first_target_pos.clamp(min_pos, max_pos);
-
     let mut new_ids = Vec::with_capacity(replacement_ops.len());
     let mut new_nodes = Vec::with_capacity(replacement_ops.len());
 
@@ -148,7 +146,32 @@ pub(crate) fn stage_replace_sequence(
         new_nodes.push(NodeData::with_provenance(new_id, 0, op, targets.to_vec()));
     }
 
-    nodes.splice(insert_pos..insert_pos, new_nodes);
+    if min_pos <= max_pos {
+        let insert_pos = first_target_pos.clamp(min_pos, max_pos);
+        nodes.splice(insert_pos..insert_pos, new_nodes);
+    } else {
+        // A convex target set can still have its external ancestors and descendants
+        // interleaved in an arbitrary topological order across parallel branches.
+        // Convexity guarantees no descendant reaches any ancestor, ancestors are
+        // downward-closed, and descendants are upward-closed, so placing
+        // [ancestors, new_nodes, unrelated, descendants] preserves every DAG edge.
+        let mut before = Vec::with_capacity(nodes.len() + new_nodes.len());
+        let mut middle = Vec::new();
+        let mut after = Vec::new();
+        for node in nodes {
+            if ancestors.contains(&node.id) {
+                before.push(node);
+            } else if descendants.contains(&node.id) {
+                after.push(node);
+            } else {
+                middle.push(node);
+            }
+        }
+        before.extend(new_nodes);
+        before.extend(middle);
+        before.extend(after);
+        nodes = before;
+    }
 
     candidate.rebuild_graph(nodes)?;
     Ok(new_ids)
