@@ -18,8 +18,8 @@ use crate::ir::parameter::ParameterExpr;
 use crate::ir::rewrite::CircuitTransaction;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_swap, matrix_sx, matrix_u3,
-    Matrix2x2, Matrix4x4,
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_rzz, matrix_swap, matrix_sx,
+    matrix_u3, Matrix2x2, Matrix4x4,
 };
 use crate::quantum::parameter::Angle;
 use crate::synthesis::kak::{
@@ -69,6 +69,10 @@ pub struct KakResynthesisStats {
     pub cz_before: usize,
     /// Total `cz` gates in the circuit after resynthesis.
     pub cz_after: usize,
+    /// Total `rzz` gates in the circuit before resynthesis.
+    pub rzz_before: usize,
+    /// Total `rzz` gates in the circuit after resynthesis.
+    pub rzz_after: usize,
     /// Total operations removed across replaced blocks.
     pub operations_removed: usize,
     /// Total operations inserted across replaced blocks.
@@ -94,6 +98,12 @@ impl KakResynthesisStats {
     #[inline]
     pub fn net_cz_reduction(&self) -> isize {
         self.cz_before as isize - self.cz_after as isize
+    }
+
+    /// Returns the net `rzz` reduction (`rzz_before - rzz_after`).
+    #[inline]
+    pub fn net_rzz_reduction(&self) -> isize {
+        self.rzz_before as isize - self.rzz_after as isize
     }
 }
 
@@ -132,6 +142,7 @@ impl KakResynthesisPass {
         let mut stats = KakResynthesisStats {
             cx_before: count_gate_by_name(circuit, "cx"),
             cz_before: count_gate_by_name(circuit, "cz"),
+            rzz_before: count_gate_by_name(circuit, "rzz"),
             ..Default::default()
         };
 
@@ -239,18 +250,31 @@ impl KakResynthesisPass {
                     continue;
                 }
 
-                // Query Target for preferred native 2Q entangler (CX first for byte-identical
-                // compatibility on CX-native targets; symmetric CZ otherwise) and 1Q basis.
+                // Query Target for preferred native 2Q entangler:
+                // 1. CX first (preserves byte-identical v0.6.0 behavior on CX-native targets)
+                // 2. CZ + bounded RZZ (IBM Heron fractional targets)
+                // 3. Symmetric CZ-only
                 let p0 = PhysicalQubitId(local_0.0 as u32);
                 let p1 = PhysicalQubitId(local_1.0 as u32);
-                let (native_basis, flip_cz_operands) =
+                let cz_01 = target.check_operand_legality("cz", &[p0, p1]).is_ok();
+                let cz_10 = target.check_operand_legality("cz", &[p1, p0]).is_ok();
+                let rzz_01 = target.check_operand_legality("rzz", &[p0, p1]).is_ok();
+                let rzz_10 = target.check_operand_legality("rzz", &[p1, p0]).is_ok();
+                let (native_basis, flip_sym_2q_operands) =
                     if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
                         (TwoQubitNativeBasis::Cx(KakCxDirection::C0T1), false)
                     } else if target.check_operand_legality("cx", &[p1, p0]).is_ok() {
                         (TwoQubitNativeBasis::Cx(KakCxDirection::C1T0), false)
-                    } else if target.check_operand_legality("cz", &[p0, p1]).is_ok() {
+                    } else if (cz_01 && rzz_01) || (cz_10 && rzz_10) {
+                        (
+                            TwoQubitNativeBasis::CzRzz {
+                                prefer_cz_at_half_pi: true,
+                            },
+                            !(cz_01 && rzz_01),
+                        )
+                    } else if cz_01 {
                         (TwoQubitNativeBasis::Cz, false)
-                    } else if target.check_operand_legality("cz", &[p1, p0]).is_ok() {
+                    } else if cz_10 {
                         (TwoQubitNativeBasis::Cz, true)
                     } else {
                         stats.blocks_skipped_illegal += 1;
@@ -305,24 +329,55 @@ impl KakResynthesisPass {
                     continue;
                 };
 
-                // Exploit CZ symmetry on directed CZ-only edges without inserting Hadamards.
-                if flip_cz_operands {
+                // Exploit CZ / RZZ symmetry on directed edges without inserting Hadamards.
+                if flip_sym_2q_operands {
                     for op in &mut kak_res.operations {
-                        if op.name() == "cz" && op.qubits().len() == 2 {
-                            *op = Operation::custom_gate("cz", vec![local_1, local_0], vec![]);
+                        if (op.name() == "cz" || op.name() == "rzz") && op.qubits().len() == 2 {
+                            *op = Operation::custom_gate(
+                                op.name(),
+                                vec![local_1, local_0],
+                                op.parameters().to_vec(),
+                            );
                         }
                     }
                 }
 
                 // Cost guard:
                 // - On CX-native targets, keep strict 2Q reduction for byte-identical v0.6.0 behavior.
-                // - On CZ-native targets, accept strictly fewer CZ gates, or equal CZ gates with
+                // - On CZ and CzRzz targets, accept strictly fewer 2Q gates, or equal 2Q gates with
                 //   strictly fewer (total gates, sx gates).
+                // - On CzRzz targets, also replace if an input `rzz` gate was out of domain.
                 let kak_2q_count = kak_res.two_qubit_gate_count();
                 let should_replace = match native_basis {
                     TwoQubitNativeBasis::Cx(_) => kak_2q_count < block_2q_count,
-                    TwoQubitNativeBasis::Cz => {
-                        if kak_2q_count < block_2q_count {
+                    TwoQubitNativeBasis::Cz | TwoQubitNativeBasis::CzRzz { .. } => {
+                        let has_illegal_rzz =
+                            matches!(native_basis, TwoQubitNativeBasis::CzRzz { .. })
+                                && block_2q_ids.iter().any(|id| {
+                                    current_graph
+                                        .get_node(*id)
+                                        .map(|n| {
+                                            if n.operation.name().eq_ignore_ascii_case("rzz") {
+                                                let phys: Vec<PhysicalQubitId> = n
+                                                    .operation
+                                                    .qubits()
+                                                    .iter()
+                                                    .map(|q| PhysicalQubitId(q.0 as u32))
+                                                    .collect();
+                                                check_operation_legality_with_exprs(
+                                                    target,
+                                                    n.operation.name(),
+                                                    &phys,
+                                                    n.operation.parameters(),
+                                                )
+                                                .is_err()
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false)
+                                });
+                        if has_illegal_rzz || kak_2q_count < block_2q_count {
                             true
                         } else if kak_2q_count == block_2q_count {
                             let block_sx_count = count_sx_in_block(current_graph, &block_ids);
@@ -395,6 +450,7 @@ impl KakResynthesisPass {
         if plan.batches.is_empty() {
             stats.cx_after = stats.cx_before;
             stats.cz_after = stats.cz_before;
+            stats.rzz_after = stats.rzz_before;
             return Ok(stats);
         }
 
@@ -427,6 +483,7 @@ impl KakResynthesisPass {
 
         stats.cx_after = count_gate_by_name(circuit, "cx");
         stats.cz_after = count_gate_by_name(circuit, "cz");
+        stats.rzz_after = count_gate_by_name(circuit, "rzz");
         Ok(stats)
     }
 }
@@ -572,7 +629,8 @@ fn is_eligible_block_node(
                     let q1 = qubits[1];
                     q0 != q1
                         && ((q0 == local_0 && q1 == local_1) || (q0 == local_1 && q1 == local_0))
-                        && eval_2q_matrix(gate_name, q0, q1, local_0, local_1).is_some()
+                        && eval_2q_matrix(gate_name, eval_params, q0, q1, local_0, local_1)
+                            .is_some()
                 }
                 _ => false,
             }
@@ -723,12 +781,13 @@ fn eval_1q_matrix(name: &str, params: &[f64]) -> Option<Matrix2x2> {
 
 fn eval_2q_matrix(
     name: &str,
+    params: &[f64],
     q_a: QubitId,
     q_b: QubitId,
     local_0: QubitId,
     local_1: QubitId,
 ) -> Option<Matrix4x4> {
-    if name.eq_ignore_ascii_case("cx") {
+    if name.eq_ignore_ascii_case("cx") && params.is_empty() {
         if q_a == local_0 && q_b == local_1 {
             Some(matrix_cx_c0_t1())
         } else if q_a == local_1 && q_b == local_0 {
@@ -736,9 +795,11 @@ fn eval_2q_matrix(
         } else {
             None
         }
-    } else if name.eq_ignore_ascii_case("cz") {
+    } else if name.eq_ignore_ascii_case("cz") && params.is_empty() {
         Some(matrix_cz())
-    } else if name.eq_ignore_ascii_case("swap") {
+    } else if name.eq_ignore_ascii_case("rzz") && params.len() == 1 && params[0].is_finite() {
+        Some(matrix_rzz(params[0]))
+    } else if name.eq_ignore_ascii_case("swap") && params.is_empty() {
         Some(matrix_swap())
     } else {
         None
@@ -784,7 +845,7 @@ fn accumulate_block_matrix(
                     return None;
                 }
             }
-            2 => eval_2q_matrix(gate_name, qubits[0], qubits[1], local_0, local_1)?,
+            2 => eval_2q_matrix(gate_name, &params, qubits[0], qubits[1], local_0, local_1)?,
             _ => return None,
         };
         acc = op_mat.matmul(&acc);

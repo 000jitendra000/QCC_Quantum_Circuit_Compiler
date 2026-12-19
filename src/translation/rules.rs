@@ -709,6 +709,122 @@ impl TranslationRule for SymbolicPhaseRule {
 // Rule Registry
 // ----------------------------------------------------------------------------
 
+/// Decomposes `RZZ(θ)(a, b)` into `CX(a, b); RZ(θ)(b); CX(a, b)` on targets without native `rzz`.
+///
+/// Exact match with OpenQASM 3 / Qiskit $R_{ZZ}(\theta) = \exp(-i\frac{\theta}{2} Z \otimes Z)$
+/// and zero extra global phase. Works for both constant and symbolic angles.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RzzToCxRule;
+
+impl TranslationRule for RzzToCxRule {
+    fn name(&self) -> &'static str {
+        "rzz_to_cx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "rzz"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("rzz")
+            && op.qubits().len() == 2
+            && op.parameters().len() == 1
+            && !target.is_operation_supported("rzz")
+            && (target.is_operation_supported("cx") || target.is_operation_supported("cz"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let a = op.qubits()[0];
+        let b = op.qubits()[1];
+        let theta = op.parameters()[0].clone();
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("cx", vec![a, b], vec![]),
+                Operation::custom_gate("rz", vec![b], vec![theta]),
+                Operation::custom_gate("cx", vec![a, b], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Folds out-of-domain constant `RZZ(θ)` gates into legal `(0, π/2]` `rzz` (or `cz` / 1Q Paulis)
+/// on targets declaring a bounded `rzz` domain (ADR-0009).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RzzFoldRule;
+
+impl TranslationRule for RzzFoldRule {
+    fn name(&self) -> &'static str {
+        "rzz_domain_fold"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "rzz"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        if !op.name().eq_ignore_ascii_case("rzz")
+            || op.qubits().len() != 2
+            || op.parameters().len() != 1
+            || !target.is_operation_supported("rzz")
+        {
+            return false;
+        }
+        let Some(theta) = op.parameters()[0].as_constant() else {
+            return false;
+        };
+        if !theta.is_finite() {
+            return false;
+        }
+        // Only fold if the parameter fails target domain validation.
+        target.check_parameter_legality("rzz", &[theta]).is_err()
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let q0 = op.qubits()[0];
+        let q1 = op.qubits()[1];
+        let theta = op.parameters()[0].as_constant().ok_or_else(|| {
+            TranslationError::NoViableTranslation {
+                op_name: op.name().to_string(),
+                operands: vec![PhysicalQubitId(q0.0 as u32), PhysicalQubitId(q1.0 as u32)],
+                candidates_tried: 1,
+                reason: "rzz_domain_fold requires a constant finite angle".to_string(),
+            }
+        })?;
+        let prefer_cz = target.is_operation_supported("cz");
+        let (operations, global_phase_delta) =
+            crate::synthesis::fractional::expand_rzz_to_legal_ops(
+                theta,
+                q0,
+                q1,
+                crate::synthesis::fractional::DEFAULT_RZZ_ZERO_TOLERANCE,
+                prefer_cz,
+            );
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations,
+            global_phase_delta,
+        })
+    }
+}
+
 /// Registry of verified basis translation and decomposition rules.
 pub struct TranslationRuleRegistry {
     rules: Vec<Box<dyn TranslationRule>>,
@@ -733,6 +849,8 @@ impl TranslationRuleRegistry {
         reg.register(Box::new(SwapToCxReversedRule));
         reg.register(Box::new(CxToCzRule));
         reg.register(Box::new(CzToCxRule));
+        reg.register(Box::new(RzzFoldRule));
+        reg.register(Box::new(RzzToCxRule));
         reg.register(Box::new(ToffoliToCxRule));
         reg.register(Box::new(HadamardToRzSxRule));
         reg.register(Box::new(SingleQubitSynthesisRule));

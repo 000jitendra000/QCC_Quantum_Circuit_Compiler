@@ -642,3 +642,150 @@ fn test_kak_cz_heavy_hex_133_smoke_200_cx() {
         res.legality_report.is_valid()
     );
 }
+
+#[test]
+fn test_kak_rzz_heron_line_5_qaoa_vs_cz_only() {
+    // 4 logical qubits on a 5q linear chain (q[4] = ADR-0001 clean ancilla),
+    // 3 QAOA MaxCut / Ising Trotter layers using adjacent cx; rz(gamma); cx + rx(2*beta).
+    let mut b = qcc::builder::CircuitBuilder::new("qaoa_ising_4q_on_5q");
+    let q = b.add_quantum_register("q", 4).unwrap();
+    for i in 0..4 {
+        b.h(q[i]).unwrap();
+    }
+    let gammas = [0.31, 0.73, 1.19];
+    let betas = [0.42, 0.27, 0.58];
+    for (&gamma, &beta) in gammas.iter().zip(betas.iter()) {
+        for i in 0..3 {
+            b.cx(q[i], q[i + 1]).unwrap();
+            b.rz(q[i + 1], gamma).unwrap();
+            b.cx(q[i], q[i + 1]).unwrap();
+        }
+        for i in 0..4 {
+            b.rx(q[i], 2.0 * beta).unwrap();
+        }
+    }
+    let circuit = b.finish().unwrap();
+
+    let cz_target = make_standard_rz_sx_cz_target("cz_line_5", 5, false, false);
+    let frac_target = qcc::target::heron_line_5_fractional();
+
+    let cz_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &cz_target)
+        .expect("CZ-only QAOA compile");
+    let frac_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &frac_target)
+        .expect("Heron fractional QAOA compile");
+
+    assert!(cz_res.legality_report.is_valid());
+    assert!(frac_res.legality_report.is_valid());
+    assert_eq!(count_gate(&frac_res.physical_circuit, "cx"), 0);
+
+    let dom = ParameterDomain::heron_rzz();
+    for node in frac_res.physical_circuit.graph.nodes() {
+        if node.operation.name() == "rzz" {
+            let theta = node.operation.parameters()[0]
+                .as_constant()
+                .expect("constant rzz");
+            assert!(
+                dom.contains(theta),
+                "emitted rzz({theta}) violates heron_rzz()"
+            );
+        }
+    }
+
+    let cz_2q = count_gate(&cz_res.physical_circuit, "cz");
+    let frac_cz = count_gate(&frac_res.physical_circuit, "cz");
+    let frac_rzz = count_gate(&frac_res.physical_circuit, "rzz");
+    let frac_2q = frac_cz + frac_rzz;
+
+    println!(
+        "heron_line_5 QAOA: CZ-only 2Q={cz_2q} vs Heron fractional 2Q={frac_2q} (cz={frac_cz}, rzz={frac_rzz})"
+    );
+    assert!(
+        frac_2q * 2 <= cz_2q + 2,
+        "expected ~50% 2Q reduction (CZ-only={cz_2q}, fractional={frac_2q})"
+    );
+
+    let verdict = LayoutEquivalenceChecker::new()
+        .check_layout_equivalence(&circuit, &frac_res.physical_circuit, &frac_res.layout)
+        .expect("layout equivalence");
+    assert!(verdict.is_equivalent);
+    assert!(
+        verdict.max_amplitude_difference < 1e-12,
+        "max diff = {:e}",
+        verdict.max_amplitude_difference
+    );
+    println!(
+        "heron_line_5_fractional LayoutEquivalenceChecker max_diff = {:e}",
+        verdict.max_amplitude_difference
+    );
+}
+
+#[test]
+fn test_kak_rzz_heavy_hex_133_fractional_smoke() {
+    let g133 = qcc::target::heavy_hex_133_coupling();
+    let mut b = qcc::builder::CircuitBuilder::new("ising_133q_2layer");
+    let q = b.add_quantum_register("q", 133).unwrap();
+    for i in 0..133 {
+        b.h(q[i]).unwrap();
+    }
+    let edges: Vec<(usize, usize)> = g133
+        .edges
+        .iter()
+        .filter(|&&(u, v)| u < v)
+        .map(|&(u, v)| (u.index(), v.index()))
+        .collect();
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        let gamma = 0.15 + ((idx % 13) as f64) * 0.08;
+        b.cx(q[u], q[v]).unwrap();
+        b.rz(q[v], gamma).unwrap();
+        b.cx(q[u], q[v]).unwrap();
+    }
+    for i in 0..133 {
+        b.rx(q[i], 0.45).unwrap();
+    }
+    let circuit = b.finish().unwrap();
+
+    let t_cz = qcc::target::heavy_hex_133();
+    let t_frac = qcc::target::heavy_hex_133_fractional();
+
+    let start_cz = std::time::Instant::now();
+    let res_cz = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &t_cz)
+        .expect("heavy_hex_133 CZ-only compile");
+    let ms_cz = start_cz.elapsed().as_secs_f64() * 1000.0;
+
+    let start_frac = std::time::Instant::now();
+    let res_frac = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &t_frac)
+        .expect("heavy_hex_133_fractional compile");
+    let ms_frac = start_frac.elapsed().as_secs_f64() * 1000.0;
+
+    assert!(res_cz.legality_report.is_valid());
+    assert!(res_frac.legality_report.is_valid());
+    assert_eq!(count_gate(&res_frac.physical_circuit, "cx"), 0);
+
+    let dom = ParameterDomain::heron_rzz();
+    for node in res_frac.physical_circuit.graph.nodes() {
+        if node.operation.name() == "rzz" {
+            let theta = node.operation.parameters()[0]
+                .as_constant()
+                .expect("constant rzz");
+            assert!(
+                dom.contains(theta),
+                "heavy_hex_133_fractional emitted illegal rzz({theta})"
+            );
+        }
+    }
+
+    let cz_only_2q = count_gate(&res_cz.physical_circuit, "cz");
+    let frac_cz = count_gate(&res_frac.physical_circuit, "cz");
+    let frac_rzz = count_gate(&res_frac.physical_circuit, "rzz");
+    println!(
+        "heavy_hex_133 Ising (150 ZZ edges): CZ-only={ms_cz:.2} ms (cz={cz_only_2q}, total={}), Fractional={ms_frac:.2} ms (cz={frac_cz}, rzz={frac_rzz}, total_2q={}, total={})",
+        res_cz.physical_circuit.num_operations(),
+        frac_cz + frac_rzz,
+        res_frac.physical_circuit.num_operations()
+    );
+    assert!(frac_cz + frac_rzz < cz_only_2q);
+}

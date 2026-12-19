@@ -3,9 +3,15 @@
 //! Provides mathematically verified decomposition templates (SWAP, CX/CZ, Toffoli)
 //! and synthesis primitives for quantum circuit compilation.
 
+pub mod fractional;
 pub mod kak;
 pub mod single_qubit;
 pub mod templates;
+
+pub use fractional::{
+    expand_rzz_to_legal_ops, fold_rzz_angle, FoldedRzz, FoldedRzzEntangler,
+    DEFAULT_RZZ_ZERO_TOLERANCE,
+};
 
 pub use kak::{
     canonical_interaction_matrix, extract_common_global_phase, reconstruct_operations_matrix,

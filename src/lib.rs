@@ -180,13 +180,14 @@ pub use simulator::{
     SplitMix64, StateVector, TerminalSampler,
 };
 pub use synthesis::{
-    canonical_interaction_matrix, extract_common_global_phase, normalize_angle_with_spinor_shift,
-    reconstruct_operations_matrix, CxToCzTemplate, CzToCxTemplate, DecompositionTemplate,
+    canonical_interaction_matrix, expand_rzz_to_legal_ops, extract_common_global_phase,
+    fold_rzz_angle, normalize_angle_with_spinor_shift, reconstruct_operations_matrix,
+    CxToCzTemplate, CzToCxTemplate, DecompositionTemplate, FoldedRzz, FoldedRzzEntangler,
     KakCxDirection, KakDecomposition, KakError, KakSynthesisResult, KakSynthesizer, Matrix8x8,
     Precondition, SingleQubitSynthesis, SingleQubitSynthesizer, SwapToCxTemplate, SynthesisError,
     SynthesizedOneQubitSequence, TemplateError, TemplateId, TemplateRegistry, ToffoliToCxTemplate,
     TwoQubitNativeBasis, WeylCoordinates, DEFAULT_KAK_UNITARY_TOLERANCE,
-    DEFAULT_KAK_VERIFICATION_TOLERANCE, DEFAULT_KAK_WEYL_TOLERANCE,
+    DEFAULT_KAK_VERIFICATION_TOLERANCE, DEFAULT_KAK_WEYL_TOLERANCE, DEFAULT_RZZ_ZERO_TOLERANCE,
 };
 pub use target::{
     analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,

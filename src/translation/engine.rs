@@ -7,7 +7,8 @@ use crate::ir::circuit::Circuit;
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_swap, Matrix2x2, Matrix4x4,
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_rzz, matrix_swap, Matrix2x2,
+    Matrix4x4,
 };
 use crate::synthesis::templates::matrix::Matrix8x8;
 use crate::target::cost::CostModel;
@@ -519,6 +520,11 @@ impl BasisTranslationEngine {
             matrix_cx_c0_t1()
         } else if name == "cz" {
             matrix_cz()
+        } else if name == "rzz" {
+            let Some(theta) = original.parameters().first().and_then(|p| p.as_constant()) else {
+                return Ok(());
+            };
+            matrix_rzz(theta)
         } else {
             return Ok(());
         };
@@ -551,6 +557,12 @@ impl BasisTranslationEngine {
                         matrix_cx_c0_t1()
                     } else if sub_name == "cz" {
                         matrix_cz()
+                    } else if sub_name == "rzz" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_rzz(theta)
                     } else if sub_name == "swap" {
                         matrix_swap()
                     } else {
@@ -561,6 +573,12 @@ impl BasisTranslationEngine {
                         matrix_cx_c1_t0()
                     } else if sub_name == "cz" {
                         matrix_cz()
+                    } else if sub_name == "rzz" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_rzz(theta)
                     } else if sub_name == "swap" {
                         matrix_swap()
                     } else {

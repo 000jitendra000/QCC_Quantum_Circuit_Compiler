@@ -29,9 +29,11 @@ use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
     kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_h, matrix_rx, matrix_ry,
-    matrix_rz, matrix_sx, matrix_u3, matrix_x, Matrix2x2, Matrix4x4,
+    matrix_rz, matrix_rzz, matrix_s, matrix_sdg, matrix_sx, matrix_u3, matrix_x, Matrix2x2,
+    Matrix4x4,
 };
 use crate::quantum::parameter::{Angle, GlobalPhase};
+use crate::synthesis::fractional::{fold_rzz_angle, FoldedRzzEntangler};
 use crate::synthesis::single_qubit::{
     SingleQubitSynthesis, SingleQubitSynthesizer, SynthesisError,
 };
@@ -60,14 +62,17 @@ pub enum KakCxDirection {
 }
 
 /// Hardware-native two-qubit entangler family targeted by [`KakSynthesizer`].
-///
-/// Designed so Phase 94 can add fractional `RZZ(θ)` variants without breaking callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TwoQubitNativeBasis {
     /// Fixed `CX` entangler with explicit physical control/target orientation.
     Cx(KakCxDirection),
     /// Symmetric fixed `CZ` entangler (`CZ(q0, q1) = CZ(q1, q0)`).
     Cz,
+    /// IBM Heron fractional basis: symmetric `CZ` plus bounded `RZZ(θ)` for `θ ∈ (0, π/2]`.
+    CzRzz {
+        /// When `true`, emit native `CZ` instead of `RZZ(π/2)` at the upper boundary.
+        prefer_cz_at_half_pi: bool,
+    },
 }
 
 /// Canonical Weyl chamber interaction coordinates $(c_x, c_y, c_z)$ for
@@ -100,6 +105,22 @@ impl WeylCoordinates {
         } else {
             3
         }
+    }
+
+    /// Returns the minimal theoretical fractional `(CZ + RZZ)` entangler count (`0..=3`)
+    /// for these Weyl coordinates.
+    pub fn minimal_fractional_count(&self, tolerance: f64) -> usize {
+        let mut count = 0usize;
+        if self.cx.abs() > tolerance {
+            count += 1;
+        }
+        if self.cy.abs() > tolerance {
+            count += 1;
+        }
+        if self.cz.abs() > tolerance {
+            count += 1;
+        }
+        count
     }
 }
 
@@ -189,6 +210,8 @@ pub struct KakSynthesisResult {
     pub cx_count: usize,
     /// Number of physical `cz` gates in `operations` (`0`, `1`, `2`, or `3`).
     pub cz_count: usize,
+    /// Number of physical fractional `rzz` gates in `operations` (`0`, `1`, `2`, or `3`).
+    pub rzz_count: usize,
     /// Canonical Weyl coordinates of the synthesized unitary.
     pub weyl_coords: WeylCoordinates,
     /// Verified max-element reconstruction error $\|U_{\text{target}} - e^{i\Delta\phi} U_{\text{ops}}\|_{\max}$.
@@ -196,10 +219,10 @@ pub struct KakSynthesisResult {
 }
 
 impl KakSynthesisResult {
-    /// Returns the total number of native two-qubit entangling gates emitted (`cx` + `cz`).
+    /// Returns the total number of native two-qubit entangling gates emitted (`cx + cz + rzz`).
     #[inline]
     pub fn two_qubit_gate_count(&self) -> usize {
-        self.cx_count + self.cz_count
+        self.cx_count + self.cz_count + self.rzz_count
     }
 
     /// Reconstructs the full $4 \times 4$ unitary matrix of `operations` (with `global_phase`)
@@ -415,8 +438,28 @@ impl KakSynthesizer {
         self.synthesize_with_basis(matrix, q0, q1, TwoQubitNativeBasis::Cz)
     }
 
+    /// Decomposes and synthesizes a $4 \times 4$ unitary matrix into optimal 0, 1, 2, or 3
+    /// fractional Heron entanglers (`CZ` + bounded `RZZ(θ)` for `0 < θ <= π/2`) with all
+    /// basis-change gates absorbed into flanking local single-qubit factors.
+    pub fn synthesize_cz_rzz(
+        &self,
+        matrix: &Matrix4x4,
+        q0: QubitId,
+        q1: QubitId,
+        prefer_cz_at_half_pi: bool,
+    ) -> Result<KakSynthesisResult, KakError> {
+        self.synthesize_with_basis(
+            matrix,
+            q0,
+            q1,
+            TwoQubitNativeBasis::CzRzz {
+                prefer_cz_at_half_pi,
+            },
+        )
+    }
+
     /// Decomposes and synthesizes a $4 \times 4$ unitary matrix into optimal 0, 1, 2, or 3 native
-    /// two-qubit entangling gates (`CX` with fixed direction, or symmetric `CZ`).
+    /// two-qubit entangling gates (`CX` with fixed direction, symmetric `CZ`, or Heron `CZ + RZZ`).
     ///
     /// Qubit `q0` is the LSB qubit and `q1` is the MSB qubit of `matrix` (`|q1 q0>`).
     pub fn synthesize_with_basis(
@@ -434,7 +477,14 @@ impl KakSynthesizer {
         let synth_target = build_local_synthesis_target(self.one_qubit_basis);
         let one_q_synth = SingleQubitSynthesizer::new().with_tolerance(self.unitary_tolerance);
 
-        let initial_tier = decomp.weyl.minimal_cx_count(self.weyl_tolerance);
+        let initial_tier = match basis {
+            TwoQubitNativeBasis::Cx(_) | TwoQubitNativeBasis::Cz => {
+                decomp.weyl.minimal_cx_count(self.weyl_tolerance)
+            }
+            TwoQubitNativeBasis::CzRzz { .. } => {
+                decomp.weyl.minimal_fractional_count(self.weyl_tolerance)
+            }
+        };
 
         // Try the minimal predicted entangler tier first; if boundary rounding exceeds
         // verification_tolerance, fall back up through higher tiers (up to 3) before failing closed.
@@ -465,6 +515,17 @@ impl KakSynthesizer {
                     &synth_target,
                     &one_q_synth,
                 )?,
+                TwoQubitNativeBasis::CzRzz {
+                    prefer_cz_at_half_pi,
+                } => self.build_cz_rzz_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    prefer_cz_at_half_pi,
+                    &synth_target,
+                    &one_q_synth,
+                )?,
             };
 
             let rec = reconstruct_operations_matrix(&ops, q0, q1);
@@ -476,11 +537,13 @@ impl KakSynthesizer {
             if max_diff <= self.verification_tolerance {
                 let cx_count = ops.iter().filter(|op| op.name() == "cx").count();
                 let cz_count = ops.iter().filter(|op| op.name() == "cz").count();
+                let rzz_count = ops.iter().filter(|op| op.name() == "rzz").count();
                 return Ok(KakSynthesisResult {
                     operations: ops,
                     global_phase: phase,
                     cx_count,
                     cz_count,
+                    rzz_count,
                     weyl_coords: decomp.weyl,
                     max_reconstruction_error: max_diff,
                 });
@@ -730,6 +793,97 @@ impl KakSynthesizer {
         Ok(ops)
     }
 
+    /// Synthesizes a decomposed $U(4)$ directly into `0`, `1`, `2`, or `3` fractional Heron
+    /// entanglers (`CZ` + bounded `RZZ(θ)` for `0 < θ <= π/2`) exploiting pairwise commutativity
+    /// of $X\otimes X$, $Y\otimes Y$, and $Z\otimes Z$ (ADR-0009).
+    #[allow(clippy::too_many_arguments)]
+    fn build_cz_rzz_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        prefer_cz_at_half_pi: bool,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        let mut ops = Vec::new();
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                let lowered = self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?;
+                ops.extend(lowered);
+                Ok(())
+            };
+
+        if tier == 0 {
+            push_1q(&mut ops, &decomp.after_q0.matmul(&decomp.before_q0), q0)?;
+            push_1q(&mut ops, &decomp.after_q1.matmul(&decomp.before_q1), q1)?;
+            return Ok(ops);
+        }
+
+        let h = matrix_h();
+        let s = matrix_s();
+        let sdg = matrix_sdg();
+        let sh = s.matmul(&h); // (S H) Z (H S†) = Y
+        let h_sdg = h.matmul(&sdg);
+        let id2 = Matrix2x2::identity();
+
+        // Build commuting Pauli-pair exponentials in order [X⊗X, Y⊗Y, Z⊗Z]:
+        // exp(+i c_k P_k ⊗ P_k) = (u_post ⊗ u_post) · RZZ(-2 c_k) · (u_pre ⊗ u_pre)
+        let mut pending_q0 = decomp.before_q0;
+        let mut pending_q1 = decomp.before_q1;
+
+        let factors: [(f64, Matrix2x2, Matrix2x2); 3] = [
+            (decomp.weyl.cx, h, h),
+            (decomp.weyl.cy, h_sdg, sh),
+            (decomp.weyl.cz, id2, id2),
+        ];
+
+        for (idx, (coord, u_pre, u_post)) in factors.into_iter().enumerate() {
+            if idx >= tier {
+                break;
+            }
+            if coord.abs() <= self.weyl_tolerance {
+                continue;
+            }
+            let folded = fold_rzz_angle(-2.0 * coord, self.weyl_tolerance, prefer_cz_at_half_pi);
+            let pre0 = folded.pre_q0.matmul(&u_pre).matmul(&pending_q0);
+            let pre1 = folded.pre_q1.matmul(&u_pre).matmul(&pending_q1);
+            let post0 = u_post.matmul(&folded.post_q0);
+            let post1 = u_post.matmul(&folded.post_q1);
+
+            match folded.entangler {
+                FoldedRzzEntangler::Identity => {
+                    // Fold local Paulis directly into pending state without emitting a 2Q gate.
+                    pending_q0 = post0.matmul(&pre0);
+                    pending_q1 = post1.matmul(&pre1);
+                }
+                FoldedRzzEntangler::Cz => {
+                    push_1q(&mut ops, &pre0, q0)?;
+                    push_1q(&mut ops, &pre1, q1)?;
+                    ops.push(Operation::custom_gate("cz", vec![q0, q1], vec![]));
+                    pending_q0 = post0;
+                    pending_q1 = post1;
+                }
+                FoldedRzzEntangler::Rzz(theta) => {
+                    push_1q(&mut ops, &pre0, q0)?;
+                    push_1q(&mut ops, &pre1, q1)?;
+                    ops.push(Operation::custom_gate(
+                        "rzz",
+                        vec![q0, q1],
+                        vec![ParameterExpr::constant(theta)],
+                    ));
+                    pending_q0 = post0;
+                    pending_q1 = post1;
+                }
+            }
+        }
+
+        push_1q(&mut ops, &decomp.after_q0.matmul(&pending_q0), q0)?;
+        push_1q(&mut ops, &decomp.after_q1.matmul(&pending_q1), q1)?;
+        Ok(ops)
+    }
+
     fn lower_1q_matrix(
         &self,
         matrix: &Matrix2x2,
@@ -869,6 +1023,15 @@ pub fn reconstruct_operations_matrix(
                     matrix_cz()
                 } else {
                     panic!("unexpected CZ operands {:?} for ({}, {})", qs, q0, q1);
+                }
+            }
+            "rzz" => {
+                let qs = op.qubits();
+                if (qs == [q0, q1]) || (qs == [q1, q0]) {
+                    let theta = op.parameters()[0].as_constant().unwrap_or(0.0);
+                    matrix_rzz(theta)
+                } else {
+                    panic!("unexpected RZZ operands {:?} for ({}, {})", qs, q0, q1);
                 }
             }
             "rz" | "rx" | "ry" | "sx" | "x" | "h" | "u3" | "u" => {

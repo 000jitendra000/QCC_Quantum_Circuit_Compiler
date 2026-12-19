@@ -20,3 +20,6 @@ mod kak;
 
 #[path = "synthesis/kak_cz.rs"]
 mod kak_cz;
+
+#[path = "synthesis/kak_rzz.rs"]
+mod kak_rzz;
