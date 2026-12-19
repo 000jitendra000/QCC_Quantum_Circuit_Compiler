@@ -347,7 +347,8 @@ impl CompilerPass for IdentityEliminationPass {
                                                 stats.operations_preserved += 1;
                                             }
                                         }
-                                        ParameterDomain::UnconstrainedReal => {
+                                        ParameterDomain::UnconstrainedReal
+                                        | ParameterDomain::Interval { .. } => {
                                             stats.operations_preserved += 1;
                                         }
                                     },

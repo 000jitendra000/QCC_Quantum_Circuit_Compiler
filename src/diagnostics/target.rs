@@ -238,5 +238,20 @@ pub fn create_target_diagnostic(
             .with_code(code.as_str())
             .with_note(format!("expected parameter in domain {domain}"))
         }
+
+        LegalityError::UnresolvedBoundedParameter {
+            operation,
+            index,
+            domain,
+        } => {
+            let code = TargetDiagnosticCode::ParameterDomainViolation;
+            Diagnostic::error(format!(
+                "{node_prefix}unresolved symbolic parameter at index {index} for operation '{operation}' cannot satisfy bounded domain {domain}"
+            ))
+            .with_code(code.as_str())
+            .with_note(format!(
+                "bind a concrete finite parameter value in domain {domain} before target validation"
+            ))
+        }
     }
 }

@@ -4,6 +4,7 @@
 //! separating target-independent mathematical operators from hardware-native instruction sets.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +90,7 @@ impl fmt::Display for GateId {
 }
 
 /// Domain constraints on continuous quantum gate parameters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ParameterDomain {
     /// Spinor angle with $4\pi$ periodicity: $R(\theta + 4\pi) = R(\theta)$ and $R(\theta + 2\pi) = -R(\theta)$.
     Angle4Pi,
@@ -97,14 +98,163 @@ pub enum ParameterDomain {
     Angle2Pi,
     /// Unconstrained real scalar domain $(-\infty, +\infty)$.
     UnconstrainedReal,
+    /// Bounded real interval with explicit endpoint inclusivity and floating-point tolerance.
+    ///
+    /// - Inclusive lower bound accepts `value >= min - tolerance`; exclusive requires `value > min`.
+    /// - Inclusive upper bound accepts `value <= max + tolerance`; exclusive requires `value < max`.
+    /// - Non-finite values (`NaN`, `±inf`) are always rejected.
+    Interval {
+        /// Finite lower bound of the interval.
+        min: f64,
+        /// Finite upper bound of the interval (`max >= min`).
+        max: f64,
+        /// Whether `min` is included (`[min, ...`).
+        min_inclusive: bool,
+        /// Whether `max` is included (`..., max]`).
+        max_inclusive: bool,
+        /// Non-negative floating-point rounding tolerance applied only to inclusive endpoints.
+        tolerance: f64,
+    },
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl ParameterDomain {
+    /// Standard IBM Heron fractional `rzz` domain: $(0, \pi/2]$ with tolerance `1e-12`.
+    #[inline]
+    pub const fn heron_rzz() -> Self {
+        Self::Interval {
+            min: 0.0,
+            max: std::f64::consts::FRAC_PI_2,
+            min_inclusive: false,
+            max_inclusive: true,
+            tolerance: 1e-12,
+        }
+    }
+
+    /// Returns `true` if this domain imposes finite interval bounds on parameter values.
+    #[inline]
+    pub const fn is_bounded(&self) -> bool {
+        matches!(self, Self::Interval { .. })
+    }
+
+    /// Returns `true` if `value` is finite and lies within this parameter domain.
+    pub fn contains(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match *self {
+            Self::Angle4Pi | Self::Angle2Pi | Self::UnconstrainedReal => true,
+            Self::Interval {
+                min,
+                max,
+                min_inclusive,
+                max_inclusive,
+                tolerance,
+            } => {
+                if !min.is_finite()
+                    || !max.is_finite()
+                    || !tolerance.is_finite()
+                    || tolerance < 0.0
+                    || min > max
+                {
+                    return false;
+                }
+                let lower_ok = if min_inclusive {
+                    value >= min - tolerance
+                } else {
+                    value > min
+                };
+                let upper_ok = if max_inclusive {
+                    value <= max + tolerance
+                } else {
+                    value < max
+                };
+                lower_ok && upper_ok
+            }
+        }
+    }
+}
+
+impl PartialEq for ParameterDomain {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Angle4Pi, Self::Angle4Pi)
+            | (Self::Angle2Pi, Self::Angle2Pi)
+            | (Self::UnconstrainedReal, Self::UnconstrainedReal) => true,
+            (
+                Self::Interval {
+                    min: a_min,
+                    max: a_max,
+                    min_inclusive: a_li,
+                    max_inclusive: a_ui,
+                    tolerance: a_tol,
+                },
+                Self::Interval {
+                    min: b_min,
+                    max: b_max,
+                    min_inclusive: b_li,
+                    max_inclusive: b_ui,
+                    tolerance: b_tol,
+                },
+            ) => {
+                canonical_f64_bits(a_min) == canonical_f64_bits(b_min)
+                    && canonical_f64_bits(a_max) == canonical_f64_bits(b_max)
+                    && a_li == b_li
+                    && a_ui == b_ui
+                    && canonical_f64_bits(a_tol) == canonical_f64_bits(b_tol)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ParameterDomain {}
+
+impl Hash for ParameterDomain {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        if let Self::Interval {
+            min,
+            max,
+            min_inclusive,
+            max_inclusive,
+            tolerance,
+        } = *self
+        {
+            canonical_f64_bits(min).hash(state);
+            canonical_f64_bits(max).hash(state);
+            min_inclusive.hash(state);
+            max_inclusive.hash(state);
+            canonical_f64_bits(tolerance).hash(state);
+        }
+    }
 }
 
 impl fmt::Display for ParameterDomain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match *self {
             Self::Angle4Pi => write!(f, "Angle4Pi"),
             Self::Angle2Pi => write!(f, "Angle2Pi"),
             Self::UnconstrainedReal => write!(f, "UnconstrainedReal"),
+            Self::Interval {
+                min,
+                max,
+                min_inclusive,
+                max_inclusive,
+                tolerance: _,
+            } => {
+                let lb = if min_inclusive { '[' } else { '(' };
+                let ub = if max_inclusive { ']' } else { ')' };
+                write!(f, "{lb}{min}, {max}{ub}")
+            }
         }
     }
 }

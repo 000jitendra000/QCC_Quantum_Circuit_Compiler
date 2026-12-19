@@ -107,6 +107,26 @@ pub fn dispatch_gate(
         "cz" => {
             state.apply_cz(qubits[0], qubits[1])?;
         }
+        "rzz" => {
+            if qubits.len() != 2 {
+                return Err(ExecutionError::Simulator(
+                    crate::simulator::error::SimulatorError::DimensionMismatch {
+                        num_qubits: state.num_qubits(),
+                        expected: 2,
+                        actual: qubits.len(),
+                    },
+                ));
+            }
+            if parameters.len() != 1 {
+                return Err(ExecutionError::UnsupportedGate {
+                    gate: gate_name.to_string(),
+                    reason: format!("gate 'rzz' expects 1 parameter, got {}", parameters.len()),
+                });
+            }
+            let theta = eval_parameter(&parameters[0], env)?;
+            let mat = crate::quantum::gate_matrix::matrix_rzz(theta);
+            state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
+        }
         "swap" => {
             state.apply_swap(qubits[0], qubits[1])?;
         }

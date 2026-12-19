@@ -13,8 +13,8 @@ pub use angle::{
 pub use gate::Gate;
 pub use gate_matrix::{
     kron_2x2, matrix_cx, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_h, matrix_rx,
-    matrix_ry, matrix_rz, matrix_s, matrix_sdg, matrix_swap, matrix_t, matrix_tdg, matrix_x,
-    matrix_y, matrix_z, Matrix2x2, Matrix4x4,
+    matrix_ry, matrix_rz, matrix_rzz, matrix_s, matrix_sdg, matrix_swap, matrix_t, matrix_tdg,
+    matrix_x, matrix_y, matrix_z, Matrix2x2, Matrix4x4,
 };
 pub use parameter::{Angle, GlobalPhase};
 pub use semantics::{

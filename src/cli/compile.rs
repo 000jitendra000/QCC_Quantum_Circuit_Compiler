@@ -153,7 +153,7 @@ pub fn print_compile_help() {
         "      --threads <N>            Worker threads for parallel routing/placement ('1' = sequential, default: auto)"
     );
     println!(
-        "      --target <TARGET>        Compile for target topology: 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127'"
+        "      --target <TARGET>        Compile for target topology: 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127', 'heavy_hex_133', 'heavy_hex_133_fractional', 'heavy_hex_156', 'heavy_hex_156_fractional'"
     );
     println!(
         "      --stats                  Print compilation statistics (gate count, depth, SWAPs)"
@@ -1295,6 +1295,14 @@ fn resolve_cli_target(target_spec: &str, circuit_min_qubits: usize) -> Result<Ta
         "heavy_hex_27" | "heavy-hex-27" => Ok(crate::target::heavy_hex_27()),
         "heavy_hex_65" | "heavy-hex-65" => Ok(crate::target::heavy_hex_65()),
         "heavy_hex_127" | "heavy-hex-127" => Ok(crate::target::heavy_hex_127()),
+        "heavy_hex_133" | "heavy-hex-133" => Ok(crate::target::heavy_hex_133()),
+        "heavy_hex_133_fractional" | "heavy-hex-133-fractional" => {
+            Ok(crate::target::heavy_hex_133_fractional())
+        }
+        "heavy_hex_156" | "heavy-hex-156" => Ok(crate::target::heavy_hex_156()),
+        "heavy_hex_156_fractional" | "heavy-hex-156-fractional" => {
+            Ok(crate::target::heavy_hex_156_fractional())
+        }
         spec if spec.starts_with("grid:") => {
             let dims = &spec["grid:".len()..];
             let Some((r_str, c_str)) = dims.split_once('x') else {
@@ -1326,7 +1334,7 @@ fn resolve_cli_target(target_spec: &str, circuit_min_qubits: usize) -> Result<Ta
                 .map_err(|e| format!("error: failed to build grid target '{target_spec}': {e}"))
         }
         other => Err(format!(
-            "error: unsupported target topology '{other}'; supported: 'linear', 'ring', 'linear-generic', 'ring-generic', 'grid:<rows>x<cols>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127'"
+            "error: unsupported target topology '{other}'; supported: 'linear', 'ring', 'linear-generic', 'ring-generic', 'grid:<rows>x<cols>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127', 'heavy_hex_133', 'heavy_hex_133_fractional', 'heavy_hex_156', 'heavy_hex_156_fractional'"
         )),
     }
 }

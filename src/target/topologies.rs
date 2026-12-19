@@ -2,7 +2,7 @@
 //!
 //! Provides deterministic, graph-verified coupling graphs and uncalibrated hardware
 //! [`Target`] presets for 2D nearest-neighbor grids and IBM Quantum-style Heavy-Hex
-//! lattices (27, 65, and 127 physical qubits).
+//! lattices (27, 65, 127, 133, and 156 physical qubits).
 //!
 //! # Invariants
 //! - **Native Basis**: All preset [`Target`] builders expose `{rz, sx, cx}` (plus `measure`
@@ -145,6 +145,83 @@ pub fn heavy_hex_127() -> Target {
     build_uncalibrated_basis_target("heavy_hex_127", &heavy_hex_127_coupling())
 }
 
+/// Constructs the 133-qubit Heron r1-class Heavy-Hex [`CouplingGraph`].
+///
+/// Topological properties:
+/// - **Qubits**: 133 (`0..=132`)
+/// - **Undirected edges**: 150 (7 rails of 15 + 6 bridge layers of 4 + 4 bottom stub qubits)
+/// - **Connected**: single component
+/// - **Maximum degree**: 3
+/// - **Bipartite**: 2-colorable (all cycles have length 12)
+pub fn heavy_hex_133_coupling() -> CouplingGraph {
+    build_heron_heavy_hex(7, 15, &[0, 4, 8, 12], &[2, 6, 10, 14], Some(&[0, 4, 8, 12]))
+}
+
+/// Constructs the 156-qubit Heron r2-class Heavy-Hex [`CouplingGraph`].
+///
+/// Topological properties:
+/// - **Qubits**: 156 (`0..=155`)
+/// - **Undirected edges**: 176 (8 rails of 16 + 7 bridge layers of 4)
+/// - **Connected**: single component
+/// - **Maximum degree**: 3
+/// - **Bipartite**: 2-colorable (all cycles have length 12)
+pub fn heavy_hex_156_coupling() -> CouplingGraph {
+    build_heron_heavy_hex(8, 16, &[3, 7, 11, 15], &[1, 5, 9, 13], None)
+}
+
+/// Constructs the 133-qubit Heron r1-class Heavy-Hex [`Target`] (`"heavy_hex_133"`).
+///
+/// Native basis is `{rz, sx, cz}` (plus `measure` and `reset`) with undirected `cz`
+/// and explicit `None` for unknown calibration and timing fields.
+pub fn heavy_hex_133() -> Target {
+    build_uncalibrated_cz_target("heavy_hex_133", &heavy_hex_133_coupling())
+}
+
+/// Constructs the 133-qubit Heron r1-class fractional Heavy-Hex [`Target`]
+/// (`"heavy_hex_133_fractional"`).
+///
+/// Native basis is `{rz, sx, x, rx, cz, rzz}` (plus `measure` and `reset`) with undirected
+/// symmetric `cz`/`rzz`, bounded `rzz` domain $(0, \pi/2]$ (ADR-0009), and explicit `None`
+/// for unknown calibration and timing fields.
+pub fn heavy_hex_133_fractional() -> Target {
+    build_uncalibrated_heron_fractional_target(
+        "heavy_hex_133_fractional",
+        &heavy_hex_133_coupling(),
+    )
+}
+
+/// Constructs the 156-qubit Heron r2-class Heavy-Hex [`Target`] (`"heavy_hex_156"`).
+///
+/// Native basis is `{rz, sx, cz}` (plus `measure` and `reset`) with undirected `cz`
+/// and explicit `None` for unknown calibration and timing fields.
+pub fn heavy_hex_156() -> Target {
+    build_uncalibrated_cz_target("heavy_hex_156", &heavy_hex_156_coupling())
+}
+
+/// Constructs the 156-qubit Heron r2-class fractional Heavy-Hex [`Target`]
+/// (`"heavy_hex_156_fractional"`).
+///
+/// Native basis is `{rz, sx, x, rx, cz, rzz}` (plus `measure` and `reset`) with undirected
+/// symmetric `cz`/`rzz`, bounded `rzz` domain $(0, \pi/2]$ (ADR-0009), and explicit `None`
+/// for unknown calibration and timing fields.
+pub fn heavy_hex_156_fractional() -> Target {
+    build_uncalibrated_heron_fractional_target(
+        "heavy_hex_156_fractional",
+        &heavy_hex_156_coupling(),
+    )
+}
+
+/// Constructs a compact 5-qubit linear Heron fractional fixture (`"heron_line_5_fractional"`)
+/// for fast unit and oracle testing.
+///
+/// Native basis is `{rz, sx, x, rx, cz, rzz}` (plus `measure` and `reset`) with undirected
+/// symmetric `cz`/`rzz`, bounded `rzz` domain $(0, \pi/2]$ (ADR-0009), and explicit `None`
+/// for unknown calibration and timing fields.
+pub fn heron_line_5_fractional() -> Target {
+    let coupling = CouplingGraph::linear_chain(5, Directionality::Undirected);
+    build_uncalibrated_heron_fractional_target("heron_line_5_fractional", &coupling)
+}
+
 /// Shared uncalibrated `{rz, sx, cx}` hardware target constructor for topological presets.
 ///
 /// Leaves all operation durations, timing models, and calibration errors explicitly unset (`None`).
@@ -189,6 +266,183 @@ fn build_uncalibrated_basis_target(name: impl Into<String>, coupling: &CouplingG
     }
 
     builder.build().expect("preset topology target must build")
+}
+
+/// Shared uncalibrated `{rz, sx, cz}` hardware target constructor for Heron fixed-entangler presets.
+fn build_uncalibrated_cz_target(name: impl Into<String>, coupling: &CouplingGraph) -> Target {
+    let num_qubits = coupling.num_qubits;
+    let mut builder = TargetBuilder::new(name, num_qubits);
+
+    let sx_desc = TargetOperationBuilder::new("sx", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let rz_desc = TargetOperationBuilder::new("rz", 1)
+        .add_parameter_domain(ParameterDomain::Angle4Pi)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let meas_desc = TargetOperationBuilder::new("measure", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let reset_desc = TargetOperationBuilder::new("reset", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+
+    builder = builder
+        .add_operation(sx_desc)
+        .add_operation(rz_desc)
+        .add_operation(meas_desc)
+        .add_operation(reset_desc);
+
+    let undirected_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = coupling
+        .edges
+        .iter()
+        .filter(|&&(u, v)| u < v)
+        .copied()
+        .collect();
+
+    if !undirected_edges.is_empty() {
+        let cz_desc = TargetOperationBuilder::new("cz", 2)
+            .connectivity(OperationConnectivity::undirected_two_qubit(
+                undirected_edges,
+            ))
+            .build();
+        builder = builder.add_operation(cz_desc);
+    }
+
+    builder
+        .build()
+        .expect("preset CZ topology target must build")
+}
+
+/// Shared uncalibrated `{rz, sx, x, rx, cz, rzz}` hardware target constructor for Heron
+/// fractional-gate presets (ADR-0009).
+///
+/// Leaves all operation durations, timing models, and calibration errors explicitly unset (`None`).
+fn build_uncalibrated_heron_fractional_target(
+    name: impl Into<String>,
+    coupling: &CouplingGraph,
+) -> Target {
+    let num_qubits = coupling.num_qubits;
+    let mut builder = TargetBuilder::new(name, num_qubits);
+
+    let sx_desc = TargetOperationBuilder::new("sx", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let x_desc = TargetOperationBuilder::new("x", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let rz_desc = TargetOperationBuilder::new("rz", 1)
+        .add_parameter_domain(ParameterDomain::Angle4Pi)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let rx_desc = TargetOperationBuilder::new("rx", 1)
+        .add_parameter_domain(ParameterDomain::Angle4Pi)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let meas_desc = TargetOperationBuilder::new("measure", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+    let reset_desc = TargetOperationBuilder::new("reset", 1)
+        .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+        .build();
+
+    builder = builder
+        .add_operation(sx_desc)
+        .add_operation(x_desc)
+        .add_operation(rz_desc)
+        .add_operation(rx_desc)
+        .add_operation(meas_desc)
+        .add_operation(reset_desc);
+
+    let undirected_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = coupling
+        .edges
+        .iter()
+        .filter(|&&(u, v)| u < v)
+        .copied()
+        .collect();
+
+    if !undirected_edges.is_empty() {
+        let cz_desc = TargetOperationBuilder::new("cz", 2)
+            .connectivity(OperationConnectivity::undirected_two_qubit(
+                undirected_edges.clone(),
+            ))
+            .build();
+        let rzz_desc = TargetOperationBuilder::new("rzz", 2)
+            .add_parameter_domain(ParameterDomain::heron_rzz())
+            .connectivity(OperationConnectivity::undirected_two_qubit(
+                undirected_edges,
+            ))
+            .build();
+        builder = builder.add_operation(cz_desc).add_operation(rzz_desc);
+    }
+
+    builder
+        .build()
+        .expect("preset fractional Heron topology target must build")
+}
+
+/// Constructs an IBM Heron-style uniform-rail heavy-hex lattice with `num_rails` rails of
+/// `rail_len` qubits each, alternating bridge attachment columns, and optional bottom stub qubits.
+fn build_heron_heavy_hex(
+    num_rails: usize,
+    rail_len: usize,
+    even_bridges: &[usize],
+    odd_bridges: &[usize],
+    trailing_stubs: Option<&[usize]>,
+) -> CouplingGraph {
+    let mut rails: Vec<Vec<PhysicalQubitId>> = Vec::with_capacity(num_rails);
+    let mut raw_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = Vec::new();
+    let mut next_id = 0u32;
+
+    for r in 0..num_rails {
+        let mut row = Vec::with_capacity(rail_len);
+        for c in 0..rail_len {
+            let q = PhysicalQubitId::new(next_id);
+            next_id += 1;
+            if c > 0 {
+                raw_edges.push((row[c - 1], q));
+            }
+            row.push(q);
+        }
+        rails.push(row);
+
+        // Allocate internal bridge qubits right after rail r (connecting rail r to rail r + 1)
+        if r + 1 < num_rails {
+            let cols = if r % 2 == 0 {
+                even_bridges
+            } else {
+                odd_bridges
+            };
+            let next_rail_base = next_id + cols.len() as u32;
+            for &col in cols {
+                debug_assert!(col < rail_len);
+                let bridge = PhysicalQubitId::new(next_id);
+                next_id += 1;
+                let top = rails[r][col];
+                let bottom = PhysicalQubitId::new(next_rail_base + col as u32);
+                raw_edges.push((top, bridge));
+                raw_edges.push((bridge, bottom));
+            }
+        }
+    }
+
+    if let Some(stub_cols) = trailing_stubs {
+        let last_rail = &rails[num_rails - 1];
+        for &col in stub_cols {
+            debug_assert!(col < rail_len);
+            let stub = PhysicalQubitId::new(next_id);
+            next_id += 1;
+            raw_edges.push((last_rail[col], stub));
+        }
+    }
+
+    let mut graph = CouplingGraph::new(next_id as usize, Directionality::Undirected);
+    for (u, v) in raw_edges {
+        graph
+            .add_edge(u, v)
+            .expect("heron heavy-hex edge within bounds");
+    }
+    graph
 }
 
 /// Constructs an IBM rectangular staggered heavy-hex brickwall lattice with `num_rails`

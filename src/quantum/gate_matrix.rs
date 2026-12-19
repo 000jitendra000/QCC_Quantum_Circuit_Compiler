@@ -669,6 +669,25 @@ pub fn matrix_cz() -> Matrix4x4 {
     ])
 }
 
+/// Two-qubit $R_{ZZ}(\theta) = \exp(-i \frac{\theta}{2} Z \otimes Z)$ gate matrix:
+/// $$\operatorname{diag}\!\left(e^{-i\theta/2},\; e^{+i\theta/2},\; e^{+i\theta/2},\; e^{-i\theta/2}\right)$$
+///
+/// Matches OpenQASM 3 `stdgates.inc` and Qiskit `RZZGate(theta)` (ADR-0009).
+/// Symmetric under operand interchange: $R_{ZZ}(\theta)(q_0, q_1) = R_{ZZ}(\theta)(q_1, q_0)$.
+pub fn matrix_rzz(theta: f64) -> Matrix4x4 {
+    let half = 0.5 * theta;
+    let (sin_h, cos_h) = half.sin_cos();
+    let e_neg = Complex64::new(cos_h, -sin_h);
+    let e_pos = Complex64::new(cos_h, sin_h);
+    let zero = Complex64::new(0.0, 0.0);
+    Matrix4x4([
+        [e_neg, zero, zero, zero],
+        [zero, e_pos, zero, zero],
+        [zero, zero, e_pos, zero],
+        [zero, zero, zero, e_neg],
+    ])
+}
+
 /// SWAP gate matrix: exchanges states of two qubits:
 /// - $|00\rangle \to |00\rangle$
 /// - $|01\rangle \to |10\rangle$

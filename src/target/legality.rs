@@ -362,7 +362,25 @@ impl TargetLegalityValidator {
                     | ParameterDomain::UnconstrainedReal => {
                         // All finite real numbers are mathematically valid in continuous angular/unconstrained domains
                     }
+                    ParameterDomain::Interval { .. } => {
+                        if !domain.contains(val) {
+                            let err = LegalityError::ParameterDomainViolation {
+                                index: i,
+                                domain,
+                                value: val,
+                            };
+                            return Err(self.make_violation(id, seq, op_name, operands, err));
+                        }
+                    }
                 }
+            } else if domain.is_bounded() {
+                // Fail closed: unresolved symbolic parameters cannot be verified against bounded hardware domains.
+                let err = LegalityError::UnresolvedBoundedParameter {
+                    operation: op_name.to_string(),
+                    index: i,
+                    domain,
+                };
+                return Err(self.make_violation(id, seq, op_name, operands, err));
             }
         }
 

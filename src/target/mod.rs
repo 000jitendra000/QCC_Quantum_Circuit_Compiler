@@ -61,5 +61,7 @@ pub use timing::{
 };
 pub use topologies::{
     analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,
-    heavy_hex_27, heavy_hex_27_coupling, heavy_hex_65, heavy_hex_65_coupling, TopologyGraphSummary,
+    heavy_hex_133, heavy_hex_133_coupling, heavy_hex_133_fractional, heavy_hex_156,
+    heavy_hex_156_coupling, heavy_hex_156_fractional, heavy_hex_27, heavy_hex_27_coupling,
+    heavy_hex_65, heavy_hex_65_coupling, heron_line_5_fractional, TopologyGraphSummary,
 };

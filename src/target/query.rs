@@ -91,6 +91,17 @@ pub enum LegalityError {
         /// Rejected parameter value.
         value: f64,
     },
+
+    /// An unresolved symbolic parameter cannot satisfy a bounded hardware domain check.
+    #[error("unresolved symbolic parameter at index {index} for operation '{operation}' with bounded domain {domain}")]
+    UnresolvedBoundedParameter {
+        /// Target operation name.
+        operation: String,
+        /// Parameter index.
+        index: usize,
+        /// Bounded parameter domain that requires a concrete value.
+        domain: ParameterDomain,
+    },
 }
 
 /// Helper function to classify a scalar metric with provenance.
@@ -276,6 +287,15 @@ impl TargetQuery for Target {
                 | ParameterDomain::Angle2Pi
                 | ParameterDomain::UnconstrainedReal => {
                     // All finite floating-point values are mathematically valid in these periodic/unconstrained domains.
+                }
+                ParameterDomain::Interval { .. } => {
+                    if !domain.contains(param) {
+                        return Err(LegalityError::ParameterDomainViolation {
+                            index: i,
+                            domain,
+                            value: param,
+                        });
+                    }
                 }
             }
         }

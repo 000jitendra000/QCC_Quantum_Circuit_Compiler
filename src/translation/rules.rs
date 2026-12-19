@@ -63,6 +63,30 @@ pub fn check_operation_legality_with_exprs(
                 actual: parameters.len(),
             });
         }
+        for (i, (param_expr, &domain)) in parameters.iter().zip(&desc.parameter_domains).enumerate()
+        {
+            if let Some(val) = param_expr.as_constant() {
+                if !val.is_finite() {
+                    return Err(LegalityError::NonFiniteParameter {
+                        index: i,
+                        value: val,
+                    });
+                }
+                if !domain.contains(val) {
+                    return Err(LegalityError::ParameterDomainViolation {
+                        index: i,
+                        domain,
+                        value: val,
+                    });
+                }
+            } else if domain.is_bounded() {
+                return Err(LegalityError::UnresolvedBoundedParameter {
+                    operation: op_name.to_string(),
+                    index: i,
+                    domain,
+                });
+            }
+        }
     }
     Ok(())
 }

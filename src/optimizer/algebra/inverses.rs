@@ -176,7 +176,7 @@ pub fn are_inverses_with_config(
                 ParameterDomain::Angle2Pi => {
                     are_phase_angles_inverse_with_config(&p1[0], &p2[0], tolerance, symbol_env)
                 }
-                ParameterDomain::UnconstrainedReal => {
+                ParameterDomain::UnconstrainedReal | ParameterDomain::Interval { .. } => {
                     match (p1[0].eval(symbol_env), p2[0].eval(symbol_env)) {
                         (Ok(v1), Ok(v2)) => (v1 + v2).abs() <= tolerance,
                         _ => false,
