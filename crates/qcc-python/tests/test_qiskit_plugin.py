@@ -335,11 +335,11 @@ def test_qiskit_routing_plugin_discovery_and_transpile():
 def test_fail_closed_unsupported_dynamic_symbolic_and_capacity():
     cm4 = CouplingMap.from_line(4, bidirectional=True)
 
-    # 1. Unsupported gate (`rzz`)
-    qc_rzz = QuantumCircuit(2)
-    qc_rzz.rzz(0.5, 0, 1)
+    # 1. Unsupported gate (`ecr` — note `rzz` is now supported natively as of Phase 96 / V4-S02)
+    qc_ecr = QuantumCircuit(2)
+    qc_ecr.ecr(0, 1)
     with pytest.raises(TranspilerError, match="Unsupported gate"):
-        compile_with_qcc(qc_rzz, coupling_map=cm4)
+        compile_with_qcc(qc_ecr, coupling_map=cm4)
 
     # 2. Dynamic `if_test` control flow
     qc_dyn = QuantumCircuit(2, 1)
@@ -365,7 +365,7 @@ def test_fail_closed_unsupported_dynamic_symbolic_and_capacity():
 
     # 5. Direct FFI unsupported gate -> ValueError
     with pytest.raises(ValueError, match="unsupported"):
-        compile_circuit(2, [("rzz", [0, 1], [0.5])], [(0, 1)], 2)
+        compile_circuit(2, [("ecr", [0, 1], [])], [(0, 1)], 2)
 
 
 # ============================================================================
@@ -619,4 +619,150 @@ def test_gil_released_during_rust_compilation():
     assert res.is_legal is True
     assert ticks > 5, (
         f"Expected Python heartbeat thread to progress during Rust compile (GIL released), got ticks={ticks} (rust_ms={res.rust_compile_ms:.2f})"
+    )
+
+
+# ============================================================================
+# 7. Phase 96 (V4-S02.P096): Heron CZ + Fractional RZZ(theta) + RX(theta)
+# ============================================================================
+
+
+def _assert_heron_fractional_basis_and_domain(qc: QuantumCircuit) -> dict[str, int]:
+    allowed = {"rz", "sx", "x", "rx", "cz", "rzz"}
+    counts: dict[str, int] = {}
+    for inst in qc.data:
+        name = inst.operation.name
+        assert name in allowed, f"Unexpected non-Heron gate '{name}' in {qc.count_ops()}"
+        counts[name] = counts.get(name, 0) + 1
+        if name == "rzz":
+            theta = float(inst.operation.params[0])
+            assert 0.0 < theta <= (math.pi / 2.0) + 1e-12, (
+                f"Emitted RZZGate({theta}) violates Heron domain (0, pi/2]"
+            )
+    assert counts.get("cx", 0) == 0
+    return counts
+
+
+def test_heron_fractional_qaoa_ising_cp_and_domain_folding():
+    # 1. 4-qubit QAOA MaxCut on 5-qubit heron_line_5_fractional (ancilla q[4] checked via ADR-0001)
+    qaoa = QuantumCircuit(4)
+    for i in range(4):
+        qaoa.h(i)
+    for gamma, beta in [(0.31, 0.42), (0.73, 0.27), (1.19, 0.58)]:
+        for i in range(3):
+            qaoa.cx(i, i + 1)
+            qaoa.rz(gamma, i + 1)
+            qaoa.cx(i, i + 1)
+        for i in range(4):
+            qaoa.rx(2.0 * beta, i)
+
+    qcc_frac = QccTranspilePass(target_preset="heron_line_5_fractional")
+    t_frac = PassManager([qcc_frac]).run(qaoa)
+    frac_res = qcc_frac.last_result
+    assert frac_res is not None
+    assert frac_res.is_legal is True
+    assert frac_res.num_physical_qubits == 5
+    frac_counts = _assert_heron_fractional_basis_and_domain(t_frac)
+    frac_err = _assert_unitary_statevector_equiv(qaoa, t_frac, tol=1e-12)
+
+    cm5 = CouplingMap.from_line(5, bidirectional=True)
+    qcc_cz = QccTranspilePass(coupling_map=cm5, basis_mode="cz")
+    t_cz = PassManager([qcc_cz]).run(qaoa)
+    cz_res = qcc_cz.last_result
+    assert cz_res is not None
+    assert cz_res.is_legal is True
+    assert cz_res.cx_count == 0
+    _assert_unitary_statevector_equiv(qaoa, t_cz, tol=1e-12)
+
+    frac_2q = frac_res.cz_count + frac_res.rzz_count
+    assert frac_2q * 2 <= cz_res.cz_count + 2, (
+        f"Expected ~50% 2Q reduction vs CZ-only: frac={frac_2q}, cz_only={cz_res.cz_count}"
+    )
+    print(
+        f"\n[P096] heron_line_5 QAOA: CZ-only 2Q={cz_res.cz_count} vs Fractional 2Q={frac_2q} "
+        f"(cz={frac_res.cz_count}, rzz={frac_res.rzz_count}, rx={frac_counts.get('rx', 0)}), max_err={frac_err:.3e}"
+    )
+
+    # 2. Direct RZZ inputs (negative, obtuse > pi/2, pi/2 boundary, tiny noise) + custom fractional Target
+    ising = QuantumCircuit(4)
+    ising.h([0, 1, 2, 3])
+    ising.rzz(-0.4, 0, 1)
+    ising.rzz(2.3, 1, 2)
+    ising.rzz(math.pi / 2.0, 2, 3)
+    ising.rzz(1e-15, 0, 1)
+    ising.rx(0.55, [0, 1, 2, 3])
+
+    t_ising = compile_with_qcc(ising, coupling_map=cm5, basis_mode="heron_fractional")
+    _assert_heron_fractional_basis_and_domain(t_ising)
+    ising_err = _assert_unitary_statevector_equiv(ising, t_ising, tol=1e-12)
+    assert ising_err < 1e-12
+
+    # 3. Controlled-phase circuit via custom fractional basis_mode
+    cp_qc = QuantumCircuit(3)
+    cp_qc.h([0, 1, 2])
+    cp_qc.cp(0.67, 0, 1)
+    cp_qc.crz(-0.83, 1, 2)
+    t_cp = compile_with_qcc(
+        cp_qc,
+        coupling_map=CouplingMap.from_line(4, bidirectional=True),
+        basis_mode="heron_fractional",
+    )
+    _assert_heron_fractional_basis_and_domain(t_cp)
+    cp_err = _assert_unitary_statevector_equiv(cp_qc, t_cp, tol=1e-12)
+    assert cp_err < 1e-12
+
+
+def test_heavy_hex_133_fractional_in_process_smoke():
+    # Match exact heavy_hex_133 undirected edges from QCC's Heron preset (7 rails of 15 + 6x4 bridges + 4 stubs = 150 edges)
+    rails = []
+    edges: list[tuple[int, int]] = []
+    next_id = 0
+    for r in range(7):
+        row = []
+        for c in range(15):
+            q = next_id
+            next_id += 1
+            if c > 0:
+                edges.append((row[-1], q))
+            row.append(q)
+        rails.append(row)
+        if r < 6:
+            cols = [0, 4, 8, 12] if r % 2 == 0 else [2, 6, 10, 14]
+            next_base = next_id + len(cols)
+            for col in cols:
+                b = next_id
+                next_id += 1
+                edges.append((rails[r][col], b))
+                edges.append((b, next_base + col))
+    for col in [0, 4, 8, 12]:
+        s = next_id
+        next_id += 1
+        edges.append((rails[6][col], s))
+    assert next_id == 133 and len(edges) == 150
+
+    ising_133 = QuantumCircuit(133)
+    ising_133.h(range(133))
+    for idx, (u, v) in enumerate(edges):
+        gamma = 0.15 + (idx % 13) * 0.08
+        ising_133.rzz(gamma, u, v)
+    for i in range(133):
+        ising_133.rx(0.45, i)
+
+    qcc_pass = QccTranspilePass(target_preset="heavy_hex_133_fractional")
+    t0 = time.perf_counter()
+    t_133 = PassManager([qcc_pass]).run(ising_133)
+    py_total_ms = (time.perf_counter() - t0) * 1000.0
+    res = qcc_pass.last_result
+    assert res is not None
+    assert res.is_legal is True
+    assert res.num_physical_qubits == 133
+    assert res.cx_count == 0
+    assert res.cz_count == 0
+    assert res.rzz_count == 150
+    counts = _assert_heron_fractional_basis_and_domain(t_133)
+    print(
+        f"\n[P096] heavy_hex_133_fractional (150 ZZ edges): "
+        f"rust_ms={res.rust_compile_ms:.2f}, py_total_ms={py_total_ms:.2f}, "
+        f"rzz={res.rzz_count}, cz={res.cz_count}, cx={res.cx_count}, "
+        f"rx={counts.get('rx', 0)}, gates={res.gate_count}, depth={res.depth}"
     )

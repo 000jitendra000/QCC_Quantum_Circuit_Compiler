@@ -28,8 +28,9 @@ use qcc::routing::search::{
     MultiCandidateRoutingConfig, ObjectiveMetric, RoutingObjective, SeedStrategy,
 };
 use qcc::target::{
-    grid_target, heavy_hex_127, heavy_hex_27, heavy_hex_65, OperationConnectivity, PhysicalQubitId,
-    Target, TargetBuilder, TargetOperationBuilder,
+    grid_target, heavy_hex_127, heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156,
+    heavy_hex_156_fractional, heavy_hex_27, heavy_hex_65, heron_line_5_fractional,
+    OperationConnectivity, PhysicalQubitId, Target, TargetBuilder, TargetOperationBuilder,
 };
 use qcc::{
     emit_openqasm, lower_qasm_str, Circuit, CircuitBuilder, CompilationResult, CompilerConfig,
@@ -70,6 +71,12 @@ pub struct CompiledCircuitResult {
     /// Physical `cx` gate count in the final physical circuit.
     #[pyo3(get)]
     pub cx_count: usize,
+    /// Physical `cz` gate count in the final physical circuit.
+    #[pyo3(get)]
+    pub cz_count: usize,
+    /// Physical fractional `rzz` gate count in the final physical circuit.
+    #[pyo3(get)]
+    pub rzz_count: usize,
     /// Number of physical routing SWAPs inserted by SABRE before decomposition.
     #[pyo3(get)]
     pub router_swaps_inserted: usize,
@@ -92,13 +99,21 @@ pub struct CompiledCircuitResult {
 
 #[pymethods]
 impl CompiledCircuitResult {
+    /// Total native two-qubit entangling gates (`cx + cz + rzz`).
+    #[getter]
+    fn two_qubit_gate_count(&self) -> usize {
+        self.cx_count + self.cz_count + self.rzz_count
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "CompiledCircuitResult(logical={}, physical={}, gates={}, cx={}, swaps={}, depth={}, legal={}, ver='{}', time_ms={:.3})",
+            "CompiledCircuitResult(logical={}, physical={}, gates={}, cx={}, cz={}, rzz={}, swaps={}, depth={}, legal={}, ver='{}', time_ms={:.3})",
             self.num_logical_qubits,
             self.num_physical_qubits,
             self.gate_count,
             self.cx_count,
+            self.cz_count,
+            self.rzz_count,
             self.router_swaps_inserted,
             self.depth,
             self.is_legal,
@@ -142,17 +157,32 @@ fn parse_routing_objective(objective: &str) -> PyResult<RoutingObjective> {
     }
 }
 
-fn build_uncalibrated_edge_target(
+fn build_uncalibrated_edge_target_with_basis(
     name: &str,
     num_physical_qubits: usize,
     coupling_edges: &[(usize, usize)],
     directed_coupling: bool,
+    basis_mode: Option<&str>,
 ) -> PyResult<Target> {
     if num_physical_qubits == 0 {
         return Err(PyValueError::new_err(
             "num_physical_qubits must be at least 1",
         ));
     }
+
+    let mode = basis_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "cx".to_string());
+    if !matches!(
+        mode.as_str(),
+        "cx" | "cz" | "heron_fractional" | "cz_rzz" | "fractional"
+    ) {
+        return Err(PyValueError::new_err(format!(
+            "unsupported basis_mode '{mode}'; expected 'cx', 'cz', or 'heron_fractional'"
+        )));
+    }
+    let is_heron_frac = matches!(mode.as_str(), "heron_fractional" | "cz_rzz" | "fractional");
+    let is_cz = mode == "cz";
 
     let mut validated_edges = Vec::with_capacity(coupling_edges.len());
     for &(u, v) in coupling_edges {
@@ -201,16 +231,47 @@ fn build_uncalibrated_edge_target(
         .add_operation(meas_desc)
         .add_operation(reset_desc);
 
+    if is_heron_frac {
+        let x_desc = TargetOperationBuilder::new("x", 1)
+            .connectivity(OperationConnectivity::all_single_qubits(
+                num_physical_qubits,
+            ))
+            .build();
+        let rx_desc = TargetOperationBuilder::new("rx", 1)
+            .add_parameter_domain(ParameterDomain::Angle4Pi)
+            .connectivity(OperationConnectivity::all_single_qubits(
+                num_physical_qubits,
+            ))
+            .build();
+        builder = builder.add_operation(x_desc).add_operation(rx_desc);
+    }
+
     if !validated_edges.is_empty() {
         let conn = if directed_coupling {
             OperationConnectivity::directed_two_qubit(validated_edges)
         } else {
             OperationConnectivity::undirected_two_qubit(validated_edges)
         };
-        let cx_desc = TargetOperationBuilder::new("cx", 2)
-            .connectivity(conn)
-            .build();
-        builder = builder.add_operation(cx_desc);
+        if is_heron_frac {
+            let cz_desc = TargetOperationBuilder::new("cz", 2)
+                .connectivity(conn.clone())
+                .build();
+            let rzz_desc = TargetOperationBuilder::new("rzz", 2)
+                .add_parameter_domain(ParameterDomain::heron_rzz())
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(cz_desc).add_operation(rzz_desc);
+        } else if is_cz {
+            let cz_desc = TargetOperationBuilder::new("cz", 2)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(cz_desc);
+        } else {
+            let cx_desc = TargetOperationBuilder::new("cx", 2)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(cx_desc);
+        }
     }
 
     builder
@@ -231,7 +292,7 @@ fn build_standard_linear_or_ring_target(
     if is_ring && n > 2 {
         edges.push((n - 1, 0));
     }
-    build_uncalibrated_edge_target(name, n, &edges, false)
+    build_uncalibrated_edge_target_with_basis(name, n, &edges, false, None)
 }
 
 fn resolve_target_preset(
@@ -240,10 +301,17 @@ fn resolve_target_preset(
     coupling_edges: Option<&[(usize, usize)]>,
     num_physical_qubits: Option<usize>,
     directed_coupling: bool,
+    basis_mode: Option<&str>,
 ) -> PyResult<Target> {
     if let Some(edges) = coupling_edges {
         let n_phys = num_physical_qubits.unwrap_or_else(|| circuit_qubits.max(1));
-        return build_uncalibrated_edge_target("custom_target", n_phys, edges, directed_coupling);
+        return build_uncalibrated_edge_target_with_basis(
+            "custom_target",
+            n_phys,
+            edges,
+            directed_coupling,
+            basis_mode,
+        );
     }
 
     let normalized = target_spec.trim().to_ascii_lowercase();
@@ -261,6 +329,11 @@ fn resolve_target_preset(
         "heavy_hex_27" | "heavy-hex-27" => Ok(heavy_hex_27()),
         "heavy_hex_65" | "heavy-hex-65" => Ok(heavy_hex_65()),
         "heavy_hex_127" | "heavy-hex-127" => Ok(heavy_hex_127()),
+        "heavy_hex_133" | "heavy-hex-133" => Ok(heavy_hex_133()),
+        "heavy_hex_133_fractional" | "heavy-hex-133-fractional" => Ok(heavy_hex_133_fractional()),
+        "heavy_hex_156" | "heavy-hex-156" => Ok(heavy_hex_156()),
+        "heavy_hex_156_fractional" | "heavy-hex-156-fractional" => Ok(heavy_hex_156_fractional()),
+        "heron_line_5_fractional" | "heron-line-5-fractional" => Ok(heron_line_5_fractional()),
         spec if spec.starts_with("grid:") => {
             let dims = &spec["grid:".len()..];
             let Some((r_str, c_str)) = dims.split_once('x') else {
@@ -278,7 +351,7 @@ fn resolve_target_preset(
                 .map_err(|e| PyValueError::new_err(format!("invalid grid target: {e}")))
         }
         other => Err(PyValueError::new_err(format!(
-            "unsupported target preset '{other}'; expected 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', or 'heavy_hex_127'"
+            "unsupported target preset '{other}'; expected 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127', 'heavy_hex_133', 'heavy_hex_133_fractional', 'heavy_hex_156', 'heavy_hex_156_fractional', or 'heron_line_5_fractional'"
         ))),
     }
 }
@@ -550,6 +623,16 @@ fn append_structured_op(
             let qs = resolve_q_handles(q_handles, qubits, &name)?;
             builder.swap(qs[0], qs[1]).map_err(map_err)?;
         }
+        "rzz" => {
+            expect_arity(&name, qubits, 2, params, 1)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'rzz'"));
+            }
+            builder
+                .custom_gate("rzz", &qs, vec![ParameterExpr::constant(params[0])])
+                .map_err(map_err)?;
+        }
         "cp" => {
             // Exact decomposition: P(t/2)_c ; CX(c,t) ; P(-t/2)_t ; CX(c,t) ; P(t/2)_t
             expect_arity(&name, qubits, 2, params, 1)?;
@@ -752,6 +835,16 @@ fn extract_compiled_result(
         .get("cx")
         .copied()
         .unwrap_or(0);
+    let cz_count = circuit_metrics
+        .gate_histogram
+        .get("cz")
+        .copied()
+        .unwrap_or(0);
+    let rzz_count = circuit_metrics
+        .gate_histogram
+        .get("rzz")
+        .copied()
+        .unwrap_or(0);
     let ver_status = verification_status_label(&res.report.verification.status).to_string();
     let is_equivalent = matches!(
         res.report.verification.status,
@@ -768,6 +861,8 @@ fn extract_compiled_result(
         global_phase,
         gate_count: circuit_metrics.gate_count,
         cx_count,
+        cz_count,
+        rzz_count,
         router_swaps_inserted: res.report.metrics.router_swaps_inserted,
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
@@ -799,6 +894,8 @@ fn extract_compiled_result(
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
+    basis_mode = None,
+    target_preset = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
@@ -821,6 +918,8 @@ fn compile_circuit(
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
+    basis_mode: Option<&str>,
+    target_preset: Option<&str>,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -836,12 +935,24 @@ fn compile_circuit(
         )));
     }
 
-    let target = build_uncalibrated_edge_target(
-        "ffi_target",
-        num_physical_qubits,
-        &coupling_edges,
-        directed_coupling,
-    )?;
+    let target = if let Some(preset) = target_preset {
+        resolve_target_preset(
+            preset,
+            num_qubits,
+            None,
+            Some(num_physical_qubits),
+            directed_coupling,
+            basis_mode,
+        )?
+    } else {
+        build_uncalibrated_edge_target_with_basis(
+            "ffi_target",
+            num_physical_qubits,
+            &coupling_edges,
+            directed_coupling,
+            basis_mode,
+        )?
+    };
     let cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -969,6 +1080,8 @@ fn compile_circuit(
     let mut phase_applied = false;
     let mut gate_count = 0usize;
     let mut cx_count = 0usize;
+    let mut cz_count = 0usize;
+    let mut rzz_count = 0usize;
     let mut router_swaps_inserted = 0usize;
     let mut depth = 0usize;
     let mut all_legal = true;
@@ -1041,6 +1154,8 @@ fn compile_circuit(
             physical_measures.extend(ext.physical_measures);
             gate_count += ext.gate_count;
             cx_count += ext.cx_count;
+            cz_count += ext.cz_count;
+            rzz_count += ext.rzz_count;
             router_swaps_inserted += ext.router_swaps_inserted;
             depth += ext.depth;
             all_legal &= ext.is_legal;
@@ -1089,6 +1204,8 @@ fn compile_circuit(
         global_phase: total_phase,
         gate_count,
         cx_count,
+        cz_count,
+        rzz_count,
         router_swaps_inserted,
         depth,
         is_legal: all_legal,
@@ -1162,6 +1279,7 @@ fn compile_qasm(
         coupling_edges.as_deref(),
         num_physical_qubits,
         directed_coupling,
+        None,
     )?;
 
     let is_circuit_non_unitary = circuit.graph.nodes().any(|n| {
@@ -1454,9 +1572,19 @@ fn append_batched_op(
             builder.barrier(&qs).map_err(map_err)?;
         }
         OP_RZZ => {
-            return Err(PyValueError::new_err(
-                "unsupported QCC gate 'rzz' (native fractional RZZ support is deferred to Stage V4-S02)",
-            ));
+            expect_arity("rzz", &qs_usize, 2, op.params, 1)?;
+            let q0 = get_q(qs_usize[0], "rzz")?;
+            let q1 = get_q(qs_usize[1], "rzz")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'rzz'"));
+            }
+            builder
+                .custom_gate(
+                    "rzz",
+                    &[q0, q1],
+                    vec![ParameterExpr::constant(op.params[0])],
+                )
+                .map_err(map_err)?;
         }
         other => {
             let label = op
@@ -1615,6 +1743,16 @@ fn extract_batched_result(
         .get("cx")
         .copied()
         .unwrap_or(0);
+    let cz_count = circuit_metrics
+        .gate_histogram
+        .get("cz")
+        .copied()
+        .unwrap_or(0);
+    let rzz_count = circuit_metrics
+        .gate_histogram
+        .get("rzz")
+        .copied()
+        .unwrap_or(0);
     let ver_status = verification_status_label(&res.report.verification.status).to_string();
     let is_equivalent = matches!(
         res.report.verification.status,
@@ -1638,6 +1776,8 @@ fn extract_batched_result(
         global_phase,
         gate_count: circuit_metrics.gate_count,
         cx_count,
+        cz_count,
+        rzz_count,
         router_swaps_inserted: res.report.metrics.router_swaps_inserted,
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
@@ -1675,6 +1815,8 @@ fn extract_batched_result(
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
+    basis_mode = None,
+    target_preset = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit_batched(
@@ -1703,6 +1845,8 @@ fn compile_circuit_batched(
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
+    basis_mode: Option<&str>,
+    target_preset: Option<&str>,
 ) -> PyResult<BatchedCompileResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -1728,12 +1872,24 @@ fn compile_circuit_batched(
         &custom_names,
     )?;
 
-    let target = build_uncalibrated_edge_target(
-        "ffi_target",
-        num_physical_qubits,
-        &coupling_edges,
-        directed_coupling,
-    )?;
+    let target = if let Some(preset) = target_preset {
+        resolve_target_preset(
+            preset,
+            num_qubits,
+            None,
+            Some(num_physical_qubits),
+            directed_coupling,
+            basis_mode,
+        )?
+    } else {
+        build_uncalibrated_edge_target_with_basis(
+            "ffi_target",
+            num_physical_qubits,
+            &coupling_edges,
+            directed_coupling,
+            basis_mode,
+        )?
+    };
     let cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -1858,6 +2014,8 @@ fn compile_circuit_batched(
     let mut phase_applied = false;
     let mut gate_count = 0usize;
     let mut cx_count = 0usize;
+    let mut cz_count = 0usize;
+    let mut rzz_count = 0usize;
     let mut router_swaps_inserted = 0usize;
     let mut depth = 0usize;
     let mut all_legal = true;
@@ -1946,6 +2104,8 @@ fn compile_circuit_batched(
             physical_measures.extend(ext.physical_measures);
             gate_count += ext.gate_count;
             cx_count += ext.cx_count;
+            cz_count += ext.cz_count;
+            rzz_count += ext.rzz_count;
             router_swaps_inserted += ext.router_swaps_inserted;
             depth += ext.depth;
             all_legal &= ext.is_legal;
@@ -2006,6 +2166,8 @@ fn compile_circuit_batched(
         global_phase: total_phase,
         gate_count,
         cx_count,
+        cz_count,
+        rzz_count,
         router_swaps_inserted,
         depth,
         is_legal: all_legal,

@@ -27,7 +27,7 @@ pub const OP_U1: u16 = 16;
 pub const OP_CX: u16 = 17;
 pub const OP_CZ: u16 = 18;
 pub const OP_SWAP: u16 = 19;
-/// Reserved opcode for `rzz` (native fractional lowering deferred to Stage `V4-S02`).
+/// Compact opcode for Heron fractional `rzz(theta)` (`ADR-0009`).
 pub const OP_RZZ: u16 = 20;
 pub const OP_CP: u16 = 21;
 pub const OP_CRZ: u16 = 22;
@@ -201,6 +201,12 @@ pub struct BatchedCompileResult {
     /// Physical `cx` gate count in the final physical circuit.
     #[pyo3(get)]
     pub cx_count: usize,
+    /// Physical `cz` gate count in the final physical circuit.
+    #[pyo3(get)]
+    pub cz_count: usize,
+    /// Physical fractional `rzz` gate count in the final physical circuit.
+    #[pyo3(get)]
+    pub rzz_count: usize,
     /// Number of physical routing SWAPs inserted by SABRE before decomposition.
     #[pyo3(get)]
     pub router_swaps_inserted: usize,
@@ -229,14 +235,22 @@ impl BatchedCompileResult {
         self.rust_compile_ms
     }
 
+    /// Total native two-qubit entangling gates (`cx + cz + rzz`).
+    #[getter]
+    fn two_qubit_gate_count(&self) -> usize {
+        self.cx_count + self.cz_count + self.rzz_count
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "BatchedCompileResult(logical={}, physical={}, ops={}, gates={}, cx={}, swaps={}, depth={}, legal={}, ver='{}', rust_ms={:.3})",
+            "BatchedCompileResult(logical={}, physical={}, ops={}, gates={}, cx={}, cz={}, rzz={}, swaps={}, depth={}, legal={}, ver='{}', rust_ms={:.3})",
             self.num_logical_qubits,
             self.num_physical_qubits,
             self.op_codes.len(),
             self.gate_count,
             self.cx_count,
+            self.cz_count,
+            self.rzz_count,
             self.router_swaps_inserted,
             self.depth,
             self.is_legal,

@@ -17,6 +17,7 @@ from qiskit.circuit.library import (
     RXGate,
     RYGate,
     RZGate,
+    RZZGate,
     SdgGate,
     SGate,
     SwapGate,
@@ -50,6 +51,7 @@ from ._qcc_py import (
     OP_RX,
     OP_RY,
     OP_RZ,
+    OP_RZZ,
     OP_S,
     OP_SDG,
     OP_SWAP,
@@ -69,7 +71,6 @@ from ._qcc_py import (
 )
 
 # O(1) gate name -> compact u16 opcode table (matches crates/qcc-python/src/ffi_buffer.rs).
-# Note: 'rzz' is intentionally omitted here until Stage V4-S02 enables native fractional RZZ.
 _GATE_NAME_TO_OPCODE: dict[str, int] = {
     "rz": OP_RZ,
     "sx": OP_SX,
@@ -91,6 +92,7 @@ _GATE_NAME_TO_OPCODE: dict[str, int] = {
     "cx": OP_CX,
     "cz": OP_CZ,
     "swap": OP_SWAP,
+    "rzz": OP_RZZ,
     "cp": OP_CP,
     "crz": OP_CRZ,
     "ccx": OP_CCX,
@@ -156,6 +158,20 @@ _CUSTOM_NAME_TO_SINGLETON: dict[str, Any] = {
     "ccx": _SINGLETON_CCX,
     "toffoli": _SINGLETON_CCX,
 }
+
+
+def _infer_basis_mode(target: Target | None, basis_mode: str | None) -> str | None:
+    """Infer QCC target basis_mode from a Qiskit Target when not explicitly provided."""
+    if basis_mode is not None:
+        return str(basis_mode)
+    if target is None:
+        return None
+    op_names = {n.lower() for n in target.operation_names}
+    if "cx" not in op_names and "cz" in op_names:
+        if "rzz" in op_names:
+            return "heron_fractional"
+        return "cz"
+    return None
 
 
 def _extract_coupling(
@@ -435,6 +451,7 @@ def _batched_result_to_dag(compiled: BatchedCompileResult, orig_dag: DAGCircuit)
     rz_cls = RZGate
     rx_cls = RXGate
     ry_cls = RYGate
+    rzz_cls = RZZGate
     u_cls = UGate
     p_cls = PhaseGate
     singleton_map = _OPCODE_TO_SINGLETON
@@ -459,6 +476,12 @@ def _batched_result_to_dag(compiled: BatchedCompileResult, orig_dag: DAGCircuit)
             apply_op(Barrier(len(b_qubits)), b_qubits, empty_cargs)
         elif code == OP_RX:
             apply_op(rx_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_RZZ:
+            apply_op(
+                rzz_cls(params[param_offs[i]]),
+                (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]),
+                empty_cargs,
+            )
         elif code == OP_RY:
             apply_op(ry_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
         elif code == OP_U or code == OP_U3:
@@ -523,6 +546,8 @@ class QccTranspilePass(TransformationPass):
         vf2_post_layout: bool = False,
         score_after_kak: bool = False,
         post_kak_top_k: int = 4,
+        basis_mode: str | None = None,
+        target_preset: str | None = None,
     ) -> None:
         super().__init__()
         self.coupling_map = coupling_map
@@ -539,6 +564,8 @@ class QccTranspilePass(TransformationPass):
         self.vf2_post_layout = bool(vf2_post_layout)
         self.score_after_kak = bool(score_after_kak)
         self.post_kak_top_k = int(post_kak_top_k)
+        self.basis_mode = basis_mode
+        self.target_preset = target_preset
         self.last_result: BatchedCompileResult | CompiledCircuitResult | None = None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
@@ -558,6 +585,7 @@ class QccTranspilePass(TransformationPass):
         edges, num_physical, directed = _extract_coupling(
             self.coupling_map, self.target, num_qubits
         )
+        effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode)
 
         try:
             compiled = compile_circuit_batched(
@@ -585,6 +613,8 @@ class QccTranspilePass(TransformationPass):
                 vf2_post_layout=self.vf2_post_layout,
                 score_after_kak=self.score_after_kak,
                 post_kak_top_k=self.post_kak_top_k,
+                basis_mode=effective_basis_mode,
+                target_preset=self.target_preset,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
@@ -652,6 +682,8 @@ def compile_with_qcc(
     vf2_post_layout: bool = False,
     score_after_kak: bool = False,
     post_kak_top_k: int = 4,
+    basis_mode: str | None = None,
+    target_preset: str | None = None,
 ) -> QuantumCircuit:
     """Compile a Qiskit QuantumCircuit in-memory using QCC via batched PyO3 FFI."""
     qcc_pass = QccTranspilePass(
@@ -668,6 +700,8 @@ def compile_with_qcc(
         vf2_post_layout=vf2_post_layout,
         score_after_kak=score_after_kak,
         post_kak_top_k=post_kak_top_k,
+        basis_mode=basis_mode,
+        target_preset=target_preset,
     )
     pm = PassManager([qcc_pass])
     return pm.run(circuit)

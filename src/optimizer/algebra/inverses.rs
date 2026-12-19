@@ -55,6 +55,18 @@ pub fn invert_operation(op: &Operation) -> Result<Operation, AlgebraError> {
             if gate_name == "sxdg" {
                 return Ok(Operation::custom_gate("sx", qubits.clone(), vec![]));
             }
+            if gate_name == "rzz" && qubits.len() == 2 && parameters.len() == 1 {
+                let inv_param = match &parameters[0] {
+                    ParameterExpr::Constant(val) => ParameterExpr::Constant(-val),
+                    ParameterExpr::Neg(inner) => (**inner).clone(),
+                    other => ParameterExpr::Neg(Box::new(other.clone())),
+                };
+                return Ok(Operation::custom_gate(
+                    "rzz",
+                    qubits.clone(),
+                    vec![inv_param],
+                ));
+            }
 
             let sig = GateCatalog::lookup(gate_name).ok_or_else(|| {
                 AlgebraError::NoInverseRegistered {
