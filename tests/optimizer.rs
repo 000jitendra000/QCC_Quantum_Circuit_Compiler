@@ -22,6 +22,8 @@ mod identity;
 mod kak_resynthesis;
 #[path = "optimizer/logical_swap_elision.rs"]
 mod logical_swap_elision;
+#[path = "optimizer/pauli_network.rs"]
+mod pauli_network;
 #[path = "optimizer/phase_poly_extract.rs"]
 mod phase_poly_extract;
 #[path = "optimizer/phase_polynomial.rs"]

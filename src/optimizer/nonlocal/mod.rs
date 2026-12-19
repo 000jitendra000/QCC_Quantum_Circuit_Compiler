@@ -8,6 +8,7 @@
 
 pub mod cnot_pmh;
 pub mod gray_synth;
+pub mod pauli_gadget;
 pub mod phase_poly;
 
 use thiserror::Error;
@@ -21,6 +22,11 @@ pub use cnot_pmh::{
     synthesize_linear_cnot_pmh,
 };
 pub use gray_synth::synthesize_phase_polynomial;
+pub use pauli_gadget::{
+    extract_convex_pauli_slices, extract_pauli_network, CliffordOp, PauliExtractConfig,
+    PauliGadget, PauliNetwork, PauliNetworkSlice, PauliSimplifyStats, PauliString,
+    DEFAULT_MAX_SLICE_GADGETS, DEFAULT_PAULI_ANGLE_TOLERANCE, MAX_PAULI_NETWORK_QUBITS,
+};
 pub use phase_poly::{
     extract_convex_phase_poly_slices, normalize_rz_angle_with_phase, PhasePolyExtractConfig,
     PhasePolySlice, PhasePolynomial, DEFAULT_PHASE_POLY_ANGLE_TOLERANCE, MAX_PHASE_POLY_QUBITS,

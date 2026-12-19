@@ -10,6 +10,7 @@ pub mod identity;
 pub mod kak_resynthesis;
 pub mod logical_swap_elision;
 pub mod one_qubit_fusion;
+pub mod pauli_network;
 pub mod phase_polynomial;
 pub mod rotation_merge;
 
@@ -35,6 +36,7 @@ pub use logical_swap_elision::{elide_logical_swaps, ElidedSwapPermutation};
 pub use one_qubit_fusion::{
     OneQubitFusionConfig, OneQubitFusionPass, OneQubitFusionStats, DEFAULT_FUSION_TOLERANCE,
 };
+pub use pauli_network::{PauliNetworkConfig, PauliNetworkPass, PauliNetworkStats};
 pub use phase_polynomial::{PhasePolynomialConfig, PhasePolynomialPass, PhasePolynomialStats};
 pub use rotation_merge::{
     RotationAxis, RotationMergeConfig, RotationMergePass, RotationMergeStats, SymbolicMergePolicy,
