@@ -612,3 +612,59 @@ proptest! {
         prop_assert_eq!(emit1, emit2);
     }
 }
+
+#[test]
+fn test_emit_heron_fractional_rzz_preamble_and_rx_roundtrip() {
+    use qcc::compiler::{CompilerConfig, CompilerPipeline};
+    use qcc::frontend::{OpenQasmFrontend, SourceBuffer};
+    use qcc::target::heron_line_5_fractional;
+
+    // 1. Standalone rx(theta) round-trips cleanly through QCC frontend with exact equivalence
+    let mut b_rx = CircuitBuilder::new("rx_roundtrip");
+    let q_rx = b_rx.add_quantum_register("q", 2).unwrap();
+    b_rx.rx(q_rx[0], Angle::from_radians(0.73)).unwrap();
+    b_rx.rz(q_rx[1], Angle::from_radians(-1.12)).unwrap();
+    b_rx.cz(q_rx[0], q_rx[1]).unwrap();
+    let orig_rx = b_rx.finish().unwrap();
+    let qasm_rx = emit_openqasm(&orig_rx).unwrap();
+    assert!(qasm_rx.contains("include \"stdgates.inc\";\n"));
+    assert!(!qasm_rx.contains("gate rzz("));
+    let parsed_rx = OpenQasmFrontend::new()
+        .lower(&SourceBuffer::new("rx_roundtrip.qasm", &qasm_rx), None)
+        .output
+        .expect("rx QASM3 must parse back cleanly");
+    let eq = qcc::verification::check_equivalence(&orig_rx, &parsed_rx).unwrap();
+    assert!(eq.is_equivalent);
+    assert!(eq.max_amplitude_difference < 1e-12);
+
+    // 2. Compiled Heron fractional circuit emits `gate rzz(...)` preamble + lowercase ops
+    let mut b = CircuitBuilder::new("heron_qasm_emit");
+    let q = b.add_quantum_register("q", 4).unwrap();
+    for i in 0..4 {
+        b.h(q[i]).unwrap();
+    }
+    for i in 0..3 {
+        b.cx(q[i], q[i + 1]).unwrap();
+        b.rz(q[i + 1], Angle::from_radians(0.41)).unwrap();
+        b.cx(q[i], q[i + 1]).unwrap();
+    }
+    for i in 0..4 {
+        b.rx(q[i], Angle::from_radians(0.62)).unwrap();
+    }
+    let circuit = b.finish().unwrap();
+    let target = heron_line_5_fractional();
+    let res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &target)
+        .expect("heron fractional compile");
+
+    let qasm = emit_openqasm(&res.physical_circuit).expect("emit Heron fractional QASM3");
+    assert!(qasm.contains("OPENQASM 3.0;\n"));
+    assert!(qasm.contains("include \"stdgates.inc\";\n"));
+    assert!(
+        qasm.contains("gate rzz(theta) a, b {\n  cx a, b;\n  rz(theta) b;\n  cx a, b;\n}\n"),
+        "missing standard rzz preamble in emitted QASM3:\n{qasm}"
+    );
+    assert!(qasm.contains("rzz("));
+    assert!(qasm.contains("rx("));
+    assert!(!qasm.contains("cx q["));
+}

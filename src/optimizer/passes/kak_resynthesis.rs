@@ -313,11 +313,14 @@ impl KakResynthesisPass {
                     continue;
                 };
 
+                let has_native_x = target.check_operand_legality("x", &[p0]).is_ok()
+                    && target.check_operand_legality("x", &[p1]).is_ok();
                 let synth = KakSynthesizer::new()
                     .with_unitary_tolerance(self.config.unitary_tolerance)
                     .with_weyl_tolerance(self.config.weyl_tolerance)
                     .with_verification_tolerance(self.config.verification_tolerance)
-                    .with_one_qubit_basis(common_basis);
+                    .with_one_qubit_basis(common_basis)
+                    .with_native_x(has_native_x);
 
                 let Ok(mut kak_res) =
                     synth.synthesize_with_basis(&block_unitary, local_0, local_1, native_basis)

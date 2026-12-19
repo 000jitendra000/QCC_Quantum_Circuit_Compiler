@@ -365,8 +365,9 @@ impl SingleQubitSynthesis for SingleQubitSynthesizer {
             "u"
         };
 
+        let has_x = target.check_operand_legality("x", &[qubit]).is_ok();
         let (operations, global_phase) =
-            synthesize_basis_operations(matrix, q_id, basis, u3_name, self.tolerance)?;
+            synthesize_basis_operations(matrix, q_id, basis, u3_name, has_x, self.tolerance)?;
         let result = SynthesizedOneQubitSequence::new(operations, qubit, global_phase, basis);
 
         // Requirement 6: Verify legality of every emitted target operation
@@ -385,6 +386,7 @@ pub(crate) fn synthesize_basis_operations(
     q_id: QubitId,
     basis: SingleQubitBasis,
     u3_name: &str,
+    has_x: bool,
     tolerance: f64,
 ) -> Result<(Vec<Operation>, GlobalPhase), SynthesisError> {
     match basis {
@@ -439,6 +441,7 @@ pub(crate) fn synthesize_basis_operations(
             Ok((operations, GlobalPhase::from_radians(alpha_norm)))
         }
         SingleQubitBasis::RzSx => synthesize_rz_sx_operations(matrix, q_id, tolerance),
+        SingleQubitBasis::RzSxRx => synthesize_rz_sx_rx_operations(matrix, q_id, has_x, tolerance),
         SingleQubitBasis::U3 => {
             let euler = decompose_euler(matrix, EulerBasis::Zyz, tolerance)?;
             let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
@@ -492,6 +495,99 @@ fn synthesize_rz_sx_operations(
     Ok(build_general_rz_sx(
         q_id, phi_raw, theta_val, lambda_raw, alpha_raw,
     ))
+}
+
+/// Synthesizes an arbitrary $U \in U(2)$ into minimal `{rz, sx, x, rx}` operations
+/// (`<= 3` total gates and `<= 1` physical non-`rz` pulse) with `rx` angles canonically
+/// inside `(0, π)` so outputs satisfy both `Angle4Pi` and bounded `[0, π]` domains.
+fn synthesize_rz_sx_rx_operations(
+    matrix: &Matrix2x2,
+    q_id: QubitId,
+    has_x: bool,
+    tolerance: f64,
+) -> Result<(Vec<Operation>, GlobalPhase), SynthesisError> {
+    let euler = decompose_euler(matrix, EulerBasis::Zxz, tolerance)?;
+    let (phi_raw, theta_val, lambda_raw) = euler.angles_rad();
+    let alpha_raw = euler.global_phase.angle().radians();
+
+    let snap_tol = tolerance.clamp(0.0, 1.0e-12);
+    let (compact_ops, compact_phase) = build_compact_rz_sx_rx(
+        q_id, phi_raw, theta_val, lambda_raw, alpha_raw, has_x, snap_tol,
+    );
+
+    let rec = reconstruct_1q_matrix(&compact_ops, compact_phase);
+    if rec.max_difference(matrix) <= tolerance {
+        return Ok((compact_ops, compact_phase));
+    }
+
+    // Safe fallback to compact RZ-SX lowering if Euler-ZXZ reconstruction drifts.
+    synthesize_rz_sx_operations(matrix, q_id, tolerance)
+}
+
+fn build_compact_rz_sx_rx(
+    q_id: QubitId,
+    phi_raw: f64,
+    theta_val: f64,
+    lambda_raw: f64,
+    alpha_raw: f64,
+    has_x: bool,
+    snap_tol: f64,
+) -> (Vec<Operation>, GlobalPhase) {
+    // Case 0: theta ~ 0 -> 0 physical pulses, 0..=1 rz.
+    if theta_val <= snap_tol {
+        let mut ops = Vec::with_capacity(1);
+        let mut phase = alpha_raw;
+        push_rz_elided(&mut ops, q_id, phi_raw + lambda_raw, snap_tol, &mut phase);
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 1: |theta - pi/2| <= tol -> 1 sx pulse (Rx(pi/2) = e^{-i*pi/4} SX), 0..=2 rz.
+    if (theta_val - FRAC_PI_2).abs() <= snap_tol {
+        let mut ops = Vec::with_capacity(3);
+        let mut phase = alpha_raw - FRAC_PI_4;
+        push_rz_elided(&mut ops, q_id, lambda_raw, snap_tol, &mut phase);
+        ops.push(Operation::custom_gate("sx", vec![q_id], vec![]));
+        push_rz_elided(&mut ops, q_id, phi_raw, snap_tol, &mut phase);
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 2: theta ~ pi -> 1 x (or rx(pi)) pulse, 0..=1 rz.
+    // Exact: Rz(phi) * Rx(pi) * Rz(lambda) = Rx(pi) * Rz(lambda - phi), and Rx(pi) = -i * X.
+    if (PI - theta_val).abs() <= snap_tol {
+        let mut ops = Vec::with_capacity(2);
+        let mut phase = alpha_raw;
+        push_rz_elided(&mut ops, q_id, lambda_raw - phi_raw, snap_tol, &mut phase);
+        if has_x {
+            phase -= FRAC_PI_2;
+            ops.push(Operation::custom_gate("x", vec![q_id], vec![]));
+        } else {
+            ops.push(Operation::custom_gate(
+                "rx",
+                vec![q_id],
+                vec![ParameterExpr::constant(PI)],
+            ));
+        }
+        let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+        return (ops, GlobalPhase::from_radians(phase_norm));
+    }
+
+    // Case 3: General theta strictly in (0, pi) -> 1 rx(theta) pulse, 0..=2 rz.
+    // Automatically satisfies both Angle4Pi and restricted [0, pi] rx domains.
+    let mut ops = Vec::with_capacity(3);
+    let mut phase = alpha_raw;
+    push_rz_elided(&mut ops, q_id, lambda_raw, snap_tol, &mut phase);
+    ops.push(Operation::custom_gate(
+        "rx",
+        vec![q_id],
+        vec![ParameterExpr::constant(
+            theta_val.clamp(f64::MIN_POSITIVE, PI),
+        )],
+    ));
+    push_rz_elided(&mut ops, q_id, phi_raw, snap_tol, &mut phase);
+    let (phase_norm, _) = normalize_angle_with_spinor_shift(phase);
+    (ops, GlobalPhase::from_radians(phase_norm))
 }
 
 fn push_rz_elided(

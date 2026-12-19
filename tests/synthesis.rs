@@ -23,3 +23,6 @@ mod kak_cz;
 
 #[path = "synthesis/kak_rzz.rs"]
 mod kak_rzz;
+
+#[path = "synthesis/single_qubit_rx.rs"]
+mod single_qubit_rx;

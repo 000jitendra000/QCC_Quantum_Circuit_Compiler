@@ -432,11 +432,20 @@ impl CompilerPass for OneQubitFusionPass {
                         continue;
                     };
 
+                    let has_x = self
+                        .target
+                        .as_ref()
+                        .map(|t| {
+                            t.check_operand_legality("x", &[PhysicalQubitId(qubit.0 as u32)])
+                                .is_ok()
+                        })
+                        .unwrap_or(true);
                     let (ops, phase) = match synthesize_basis_operations(
                         &composite,
                         qubit,
                         active_basis,
                         u3_name,
+                        has_x,
                         self.config.tolerance,
                     ) {
                         Ok(res) => res,
@@ -459,6 +468,17 @@ impl CompilerPass for OneQubitFusionPass {
                             .filter(|op| op.name().eq_ignore_ascii_case("sx"))
                             .count();
                         new_len < orig_len || (new_len == orig_len && new_sx < orig_sx)
+                    } else if active_basis == SingleQubitBasis::RzSxRx {
+                        let orig_pulses = window_ops
+                            .iter()
+                            .filter(|op| !op.name().eq_ignore_ascii_case("rz"))
+                            .count();
+                        let new_pulses = ops
+                            .iter()
+                            .filter(|op| !op.name().eq_ignore_ascii_case("rz"))
+                            .count();
+                        new_pulses < orig_pulses
+                            || (new_pulses == orig_pulses && new_len < orig_len)
                     } else {
                         new_len < orig_len
                     };
@@ -626,10 +646,14 @@ fn is_irreducible_single_native_gate(
     else {
         return false;
     };
-    if gate_name.eq_ignore_ascii_case("sx") && parameters.is_empty() {
+    if (gate_name.eq_ignore_ascii_case("sx") || gate_name.eq_ignore_ascii_case("x"))
+        && parameters.is_empty()
+    {
         return true;
     }
-    if gate_name.eq_ignore_ascii_case("rz") && parameters.len() == 1 {
+    if (gate_name.eq_ignore_ascii_case("rz") || gate_name.eq_ignore_ascii_case("rx"))
+        && parameters.len() == 1
+    {
         if let Ok(rad) = parameters[0].eval(env) {
             let rem = rad.rem_euclid(2.0 * PI);
             return rem > tolerance && (2.0 * PI - rem) > tolerance;

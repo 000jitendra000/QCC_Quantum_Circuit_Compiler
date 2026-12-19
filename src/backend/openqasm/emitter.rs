@@ -119,13 +119,16 @@ impl OpenQasmEmitter {
         // 4. Deterministic topological traversal order
         let order = circuit.graph.deterministic_topological_order()?;
 
-        // 5. Scan for standard gate usage
+        // 5. Scan for standard gate usage and optional `rzz` preamble definition
         let mut has_gates = false;
+        let mut has_rzz = false;
         for &op_id in &order {
             if let Some(node) = circuit.graph.get_node(op_id) {
-                if matches!(node.operation, Operation::Gate { .. }) {
+                if let Operation::Gate { gate_name, .. } = &node.operation {
                     has_gates = true;
-                    break;
+                    if gate_name.eq_ignore_ascii_case("rzz") {
+                        has_rzz = true;
+                    }
                 }
             }
         }
@@ -141,6 +144,15 @@ impl OpenQasmEmitter {
         out.push_str("OPENQASM 3.0;\n");
         if emit_stdgates {
             out.push_str("include \"stdgates.inc\";\n");
+        }
+        if has_rzz {
+            // Pinned Qiskit stdgates.inc defines `rx` but omits `rzz`; emit the exact
+            // OpenQASM 3 gate definition matching exp(-i * theta/2 * Z ⊗ Z) (ADR-0009).
+            out.push_str("\ngate rzz(theta) a, b {\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("  rz(theta) b;\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("}\n");
         }
         out.push('\n');
 
@@ -287,7 +299,7 @@ impl OpenQasmEmitter {
             "u2" => (1, 2),
             "u" | "u3" => (1, 3),
             "cx" | "cz" | "swap" | "cy" | "ch" => (2, 0),
-            "cp" | "crx" | "cry" | "crz" => (2, 1),
+            "cp" | "crx" | "cry" | "crz" | "rzz" => (2, 1),
             "ccx" | "cswap" => (3, 0),
             _ => {
                 if allow_custom {

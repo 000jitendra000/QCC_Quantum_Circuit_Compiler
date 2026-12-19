@@ -239,6 +239,7 @@ pub struct KakSynthesizer {
     weyl_tolerance: f64,
     verification_tolerance: f64,
     one_qubit_basis: SingleQubitBasis,
+    has_native_x: bool,
 }
 
 impl Default for KakSynthesizer {
@@ -255,6 +256,7 @@ impl KakSynthesizer {
             weyl_tolerance: DEFAULT_KAK_WEYL_TOLERANCE,
             verification_tolerance: DEFAULT_KAK_VERIFICATION_TOLERANCE,
             one_qubit_basis: SingleQubitBasis::RzSx,
+            has_native_x: true,
         }
     }
 
@@ -279,6 +281,13 @@ impl KakSynthesizer {
     /// Sets the single-qubit synthesis basis used for local $U(2)$ factors.
     pub fn with_one_qubit_basis(mut self, basis: SingleQubitBasis) -> Self {
         self.one_qubit_basis = basis;
+        self
+    }
+
+    /// Controls whether `SingleQubitBasis::RzSxRx` may emit native `x` gates for $\theta \approx \pi$
+    /// (when `false`, emits `rx(pi)` instead).
+    pub fn with_native_x(mut self, has_native_x: bool) -> Self {
+        self.has_native_x = has_native_x;
         self
     }
 
@@ -474,7 +483,7 @@ impl KakSynthesizer {
         }
 
         let decomp = self.decompose_u4(matrix)?;
-        let synth_target = build_local_synthesis_target(self.one_qubit_basis);
+        let synth_target = build_local_synthesis_target(self.one_qubit_basis, self.has_native_x);
         let one_q_synth = SingleQubitSynthesizer::new().with_tolerance(self.unitary_tolerance);
 
         let initial_tier = match basis {
@@ -950,7 +959,7 @@ impl KakSynthesizer {
 }
 
 /// Builds a canonical 1-qubit [`Target`] enabling `SingleQubitSynthesizer` lowering for `basis`.
-fn build_local_synthesis_target(basis: SingleQubitBasis) -> Target {
+fn build_local_synthesis_target(basis: SingleQubitBasis, has_native_x: bool) -> Target {
     let mut builder = TargetBuilder::new("kak_local_1q_target", 1);
     let conn = OperationConnectivity::all_single_qubits(1);
     builder = builder.add_operation(
@@ -966,6 +975,27 @@ fn build_local_synthesis_target(basis: SingleQubitBasis) -> Target {
                     .connectivity(conn)
                     .build(),
             );
+        }
+        SingleQubitBasis::RzSxRx => {
+            builder = builder
+                .add_operation(
+                    TargetOperationBuilder::new("sx", 1)
+                        .connectivity(conn.clone())
+                        .build(),
+                )
+                .add_operation(
+                    TargetOperationBuilder::new("rx", 1)
+                        .add_parameter_domain(ParameterDomain::Angle4Pi)
+                        .connectivity(conn.clone())
+                        .build(),
+                );
+            if has_native_x {
+                builder = builder.add_operation(
+                    TargetOperationBuilder::new("x", 1)
+                        .connectivity(conn)
+                        .build(),
+                );
+            }
         }
         SingleQubitBasis::Zyz => {
             builder = builder.add_operation(

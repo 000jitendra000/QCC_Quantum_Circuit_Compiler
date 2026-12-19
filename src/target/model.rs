@@ -277,6 +277,7 @@ impl Target {
     /// Returns all [`SingleQubitBasis`] families supported by this target on physical `qubit`.
     pub fn supported_single_qubit_bases(&self, qubit: PhysicalQubitId) -> Vec<SingleQubitBasis> {
         let all = [
+            SingleQubitBasis::RzSxRx,
             SingleQubitBasis::RzSx,
             SingleQubitBasis::Zxz,
             SingleQubitBasis::Zyz,

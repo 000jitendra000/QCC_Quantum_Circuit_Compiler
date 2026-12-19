@@ -23,6 +23,11 @@ pub enum SingleQubitBasis {
     /// $R_z(\phi + \pi) \cdot SX \cdot R_z(\theta + \pi) \cdot SX \cdot R_z(\lambda)$.
     /// Requires target operations: `rz` (1 parameter) and `sx` (0 parameters).
     RzSx,
+    /// IBM Heron fractional single-qubit basis combining `rz`, `sx`, and native `rx(θ)`:
+    /// lowers arbitrary $U(2)$ in `<= 3` gates and `<= 1` physical non-`rz` pulse
+    /// with `rx` angles canonically in `(0, π)`.
+    /// Requires target operations: `rz` (1 parameter), `sx` (0 parameters), and `rx` (1 parameter).
+    RzSxRx,
     /// OpenQASM 3 / IBM U3 single-qubit basis: $U_3(\theta, \phi, \lambda)$.
     /// Requires target operation: `u3` or `u` (3 parameters).
     U3,
@@ -34,6 +39,7 @@ impl fmt::Display for SingleQubitBasis {
             Self::Zyz => write!(f, "Z-Y-Z"),
             Self::Zxz => write!(f, "Z-X-Z"),
             Self::RzSx => write!(f, "RZ-SX"),
+            Self::RzSxRx => write!(f, "RZ-SX-RX"),
             Self::U3 => write!(f, "U3"),
         }
     }
@@ -46,6 +52,7 @@ impl SingleQubitBasis {
             Self::Zyz => &[("rz", 1), ("ry", 1)],
             Self::Zxz => &[("rz", 1), ("rx", 1)],
             Self::RzSx => &[("rz", 1), ("sx", 0)],
+            Self::RzSxRx => &[("rz", 1), ("sx", 0), ("rx", 1)],
             Self::U3 => &[("u3", 3)], // Also accepts "u" via fallback check
         }
     }
@@ -68,6 +75,11 @@ impl SingleQubitBasis {
             Self::RzSx => {
                 target_supports_1q_gate(target, "rz", qubit, 1)
                     && target_supports_1q_gate(target, "sx", qubit, 0)
+            }
+            Self::RzSxRx => {
+                target_supports_1q_gate(target, "rz", qubit, 1)
+                    && target_supports_1q_gate(target, "sx", qubit, 0)
+                    && target_supports_1q_gate(target, "rx", qubit, 1)
             }
             Self::U3 => {
                 target_supports_1q_gate(target, "u3", qubit, 3)

@@ -694,16 +694,28 @@ fn test_kak_rzz_heron_line_5_qaoa_vs_cz_only() {
     }
 
     let cz_2q = count_gate(&cz_res.physical_circuit, "cz");
+    let cz_depth =
+        qcc::optimizer::report::CircuitMetrics::compute(&cz_res.physical_circuit).circuit_depth;
     let frac_cz = count_gate(&frac_res.physical_circuit, "cz");
     let frac_rzz = count_gate(&frac_res.physical_circuit, "rzz");
+    let frac_rx = count_gate(&frac_res.physical_circuit, "rx");
+    let frac_1q = count_1q(&frac_res.physical_circuit);
+    let frac_total = frac_res.physical_circuit.num_operations();
+    let frac_depth =
+        qcc::optimizer::report::CircuitMetrics::compute(&frac_res.physical_circuit).circuit_depth;
     let frac_2q = frac_cz + frac_rzz;
 
     println!(
-        "heron_line_5 QAOA: CZ-only 2Q={cz_2q} vs Heron fractional 2Q={frac_2q} (cz={frac_cz}, rzz={frac_rzz})"
+        "heron_line_5 QAOA: CZ-only(2Q={cz_2q}, total={}, depth={cz_depth}) vs Heron fractional(2Q={frac_2q}, cz={frac_cz}, rzz={frac_rzz}, 1Q={frac_1q}, rx={frac_rx}, total={frac_total}, depth={frac_depth})",
+        cz_res.physical_circuit.num_operations()
     );
     assert!(
         frac_2q * 2 <= cz_2q + 2,
         "expected ~50% 2Q reduction (CZ-only={cz_2q}, fractional={frac_2q})"
+    );
+    assert!(
+        frac_rx > 0,
+        "expected RzSxRx mixer rx(2*beta) gates to be preserved natively"
     );
 
     let verdict = LayoutEquivalenceChecker::new()
@@ -779,13 +791,23 @@ fn test_kak_rzz_heavy_hex_133_fractional_smoke() {
     }
 
     let cz_only_2q = count_gate(&res_cz.physical_circuit, "cz");
+    let cz_depth =
+        qcc::optimizer::report::CircuitMetrics::compute(&res_cz.physical_circuit).circuit_depth;
     let frac_cz = count_gate(&res_frac.physical_circuit, "cz");
     let frac_rzz = count_gate(&res_frac.physical_circuit, "rzz");
+    let frac_1q = count_1q(&res_frac.physical_circuit);
+    let frac_rx = count_gate(&res_frac.physical_circuit, "rx");
+    let frac_depth =
+        qcc::optimizer::report::CircuitMetrics::compute(&res_frac.physical_circuit).circuit_depth;
     println!(
-        "heavy_hex_133 Ising (150 ZZ edges): CZ-only={ms_cz:.2} ms (cz={cz_only_2q}, total={}), Fractional={ms_frac:.2} ms (cz={frac_cz}, rzz={frac_rzz}, total_2q={}, total={})",
+        "heavy_hex_133 Ising (150 ZZ edges): CZ-only={ms_cz:.2} ms (cz={cz_only_2q}, total={}, depth={cz_depth}), Fractional={ms_frac:.2} ms (cz={frac_cz}, rzz={frac_rzz}, total_2q={}, 1Q={frac_1q}, rx={frac_rx}, total={}, depth={frac_depth})",
         res_cz.physical_circuit.num_operations(),
         frac_cz + frac_rzz,
         res_frac.physical_circuit.num_operations()
     );
     assert!(frac_cz + frac_rzz < cz_only_2q);
+    assert!(
+        frac_rx > 0,
+        "expected native rx pulses on heavy_hex_133_fractional"
+    );
 }
