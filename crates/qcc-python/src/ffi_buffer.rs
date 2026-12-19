@@ -219,6 +219,12 @@ pub struct BatchedCompileResult {
     /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), or `None` if uncalibrated/incomplete.
     #[pyo3(get)]
     pub estimated_fidelity: Option<f64>,
+    /// Number of physical microwave DD pulse gates (`x` or `sx`) inserted in Stage 6.5.
+    #[pyo3(get)]
+    pub dd_pulses_inserted: usize,
+    /// Total idle duration (ns) covered by inserted DD sequences, or `None` when DD was skipped/disabled.
+    #[pyo3(get)]
+    pub dd_suppressed_idle_ns: Option<f64>,
     /// Truthful Stage 7 internal verification status label.
     #[pyo3(get)]
     pub verification_status: String,

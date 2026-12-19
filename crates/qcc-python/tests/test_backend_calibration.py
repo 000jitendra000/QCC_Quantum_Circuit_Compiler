@@ -492,3 +492,69 @@ def test_global_qargs_none_and_zz_crosstalk_canonicalization() -> None:
     assert extracted["zz_crosstalk_hz"] == {(1, 3): 42_000.0}
     sx_qubits = sorted(t["qubits"][0] for t in extracted["tuples"] if t["op"] == "sx")
     assert sx_qubits == [0, 1, 2, 3]
+
+
+def test_python_dd_xy4_on_timed_target_matches_statevector() -> None:
+    target = Target(
+        num_qubits=4,
+        qubit_properties=[
+            QubitProperties(t1=150e-6, t2=100e-6, frequency=5.0e9 + 1e7 * q)
+            for q in range(4)
+        ],
+    )
+    target.add_instruction(
+        SXGate(),
+        {(q,): InstructionProperties(duration=40e-9, error=2e-4) for q in range(4)},
+    )
+    target.add_instruction(
+        RZGate(0),
+        {(q,): InstructionProperties(duration=0.0, error=0.0) for q in range(4)},
+    )
+    cx_map: dict[tuple[int, int], InstructionProperties] = {}
+    for i in range(3):
+        cx_map[(i, i + 1)] = InstructionProperties(duration=300e-9, error=0.005)
+        cx_map[(i + 1, i)] = InstructionProperties(duration=300e-9, error=0.005)
+    target.add_instruction(CXGate(), cx_map)
+
+    qc = QuantumCircuit(4)
+    qc.h(0)
+    qc.cx(0, 1)
+    qc.cx(1, 2)
+    qc.rz(0.37, 2)
+    qc.sx(2)
+    qc.cx(2, 3)
+    qc.rz(0.51, 3)
+    qc.sx(3)
+    qc.cx(2, 3)
+    qc.cx(1, 2)
+    qc.rz(0.29, 0)
+    qc.cx(0, 1)
+
+    p_dd = QccTranspilePass(target=target, opt_level=2, dd_sequence="xy4")
+    phys_dd = PassManager([p_dd]).run(qc)
+    res = p_dd.last_result
+    assert res is not None
+    assert res.dd_pulses_inserted > 0
+    assert res.dd_suppressed_idle_ns is not None and res.dd_suppressed_idle_ns > 0.0
+    max_err = _assert_unitary_statevector_equiv(qc, phys_dd, tol=1e-12)
+    print(
+        f"\n[P102 Py DD-XY4] pulses={res.dd_pulses_inserted}, "
+        f"suppressed_idle_ns={res.dd_suppressed_idle_ns:.1f}, sv_err={max_err:.2e}"
+    )
+
+    # Untimed target must skip DD cleanly without fabricating durations or failing.
+    untimed = Target(num_qubits=4)
+    untimed.add_instruction(SXGate(), {(q,): None for q in range(4)})
+    untimed.add_instruction(RZGate(0), {(q,): None for q in range(4)})
+    untimed.add_instruction(
+        CXGate(), {(i, i + 1): None for i in range(3)} | {(i + 1, i): None for i in range(3)}
+    )
+    p_untimed = QccTranspilePass(target=untimed, opt_level=2, dd_sequence="xy4")
+    PassManager([p_untimed]).run(qc)
+    assert p_untimed.last_result is not None
+    assert p_untimed.last_result.dd_pulses_inserted == 0
+    assert p_untimed.last_result.dd_suppressed_idle_ns is None
+
+    # Invalid dd_sequence fails closed.
+    with pytest.raises(TranspilerError, match="dd_sequence"):
+        compile_with_qcc(qc, target=target, dd_sequence="invalid_dd")

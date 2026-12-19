@@ -5,6 +5,7 @@
 
 pub mod alap;
 pub mod asap;
+pub mod dynamical_decoupling;
 pub mod output;
 pub mod resource_calendar;
 pub mod resource_constraints;
@@ -21,6 +22,10 @@ use crate::target::resources::ResourceConflict;
 
 pub use alap::{AlapMakespanPolicy, AlapScheduler};
 pub use asap::{AsapScheduler, ScheduleConfig};
+pub use dynamical_decoupling::{
+    DdSequence, DynamicalDecouplingConfig, DynamicalDecouplingPass, DynamicalDecouplingReport,
+    DynamicalDecouplingResult,
+};
 pub use output::{
     OperationTiming, ScheduleOutput, ScheduleSummary, ScheduledOperationOutput, TimingKind,
 };

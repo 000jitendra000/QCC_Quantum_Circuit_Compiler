@@ -13,6 +13,7 @@ use crate::routing::sabre::SabreRouterConfig;
 use crate::routing::search::MultiCandidateRoutingConfig;
 use crate::scheduler::alap::AlapMakespanPolicy;
 use crate::scheduler::asap::ScheduleConfig;
+use crate::scheduler::dynamical_decoupling::DynamicalDecouplingConfig;
 use crate::verification::VerificationTolerances;
 
 /// Selection of routing algorithm and its configuration.
@@ -143,6 +144,8 @@ pub struct CompilerConfig {
     /// - `Some(n)` (`n >= 2`): executes parallel stages inside a scoped pool of `n` threads.
     /// - `Some(0)`: invalid (rejected during pipeline validation).
     pub threads: Option<usize>,
+    /// Optional scheduled idle-window dynamical decoupling configuration (default: `None`, disabled).
+    pub dd_config: Option<DynamicalDecouplingConfig>,
     /// Configuration for per-pass diagnostic instrumentation.
     pub diagnostics: PassDiagnosticConfig,
 }
@@ -167,6 +170,7 @@ impl Default for CompilerConfig {
             score_after_kak: false,
             post_kak_top_k: 4,
             threads: None,
+            dd_config: None,
             diagnostics: PassDiagnosticConfig::default(),
         }
     }
@@ -325,6 +329,12 @@ impl CompilerConfig {
     /// Passing `Some(1)` forces sequential execution; `None` selects automatic sizing.
     pub fn with_threads(mut self, threads: Option<usize>) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Configures optional scheduled idle-window dynamical decoupling (default: `None`, disabled).
+    pub fn with_dynamical_decoupling(mut self, dd_config: DynamicalDecouplingConfig) -> Self {
+        self.dd_config = Some(dd_config);
         self
     }
 

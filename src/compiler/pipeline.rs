@@ -40,6 +40,9 @@ use crate::routing::sabre::SabreBidirectionalRouter;
 use crate::routing::search::MultiCandidateSearchRunner;
 use crate::scheduler::alap::AlapScheduler;
 use crate::scheduler::asap::AsapScheduler;
+use crate::scheduler::dynamical_decoupling::{
+    DdSequence, DynamicalDecouplingPass, DynamicalDecouplingReport,
+};
 use crate::scheduler::resource_constraints::{
     ResourceConstrainedScheduler, ResourceConstraintManager,
 };
@@ -1030,6 +1033,7 @@ impl CompilerPipeline {
                     total_scheduled_operations: sched.operations.len(),
                     critical_path_operations: out.summary.critical_path_operations.len(),
                     peak_concurrency: out.summary.peak_concurrency,
+                    dd_report: None,
                 };
 
                 (Some(sched), Some(out), Some(tl), Some(rep))
@@ -1054,6 +1058,7 @@ impl CompilerPipeline {
                     total_scheduled_operations: sched.operations.len(),
                     critical_path_operations: out.summary.critical_path_operations.len(),
                     peak_concurrency: out.summary.peak_concurrency,
+                    dd_report: None,
                 };
 
                 (Some(sched), Some(out), Some(tl), Some(rep))
@@ -1077,10 +1082,81 @@ impl CompilerPipeline {
                     total_scheduled_operations: res.schedule.operations.len(),
                     critical_path_operations: out.summary.critical_path_operations.len(),
                     peak_concurrency: out.summary.peak_concurrency,
+                    dd_report: None,
                 };
 
                 (Some(res.schedule), Some(out), Some(tl), Some(rep))
             }
+        };
+
+        // --------------------------------------------------------------------
+        // 6.5 Scheduled Idle-Window Dynamical Decoupling (V4-S03.P102)
+        // --------------------------------------------------------------------
+        let mut schedule = schedule;
+        let mut schedule_output = schedule_output;
+        let mut timeline = timeline;
+        let mut scheduling_report = scheduling_report;
+        let mut legality_report = legality_report;
+        let mut final_gate_count = final_gate_count;
+        let mut final_depth = final_depth;
+        let dd_report: Option<DynamicalDecouplingReport> = if let Some(dd_cfg) =
+            &self.config.dd_config
+        {
+            if dd_cfg.sequence == DdSequence::None {
+                Some(DynamicalDecouplingReport::skipped(
+                    DdSequence::None,
+                    "dynamical decoupling disabled (sequence=none)",
+                ))
+            } else if let Some(current_sched) = schedule.as_ref() {
+                let dd_res = DynamicalDecouplingPass::new(dd_cfg.clone()).run(
+                    &final_phys_circuit,
+                    current_sched,
+                    target,
+                )?;
+                if dd_res.report.dd_pulses_inserted > 0 {
+                    final_phys_circuit = dd_res.circuit;
+                    final_gate_count = final_phys_circuit.num_operations();
+                    final_depth = CircuitMetrics::compute(&final_phys_circuit).circuit_depth;
+
+                    // Re-verify target legality strictly after splicing DD pulses.
+                    legality_report = legality_validator.validate_circuit(&final_phys_circuit)?;
+                    if self.config.validate_target_legality && !legality_report.is_valid() {
+                        let details = legality_report.summary();
+                        return Err(CompilerError::TargetLegality(
+                            TargetLegalityError::ValidationFailed {
+                                circuit: final_phys_circuit.name.clone(),
+                                target: target.name.clone(),
+                                violation_count: legality_report.violations.len(),
+                                details,
+                                violations: legality_report.violations,
+                            },
+                        ));
+                    }
+
+                    let out = dd_res.schedule.to_output(Some(target));
+                    let tl = dd_res.schedule.generate_timeline();
+                    if let Some(ref mut srep) = scheduling_report {
+                        srep.makespan_ns = dd_res.schedule.makespan;
+                        srep.total_scheduled_operations = dd_res.schedule.operations.len();
+                        srep.critical_path_operations = out.summary.critical_path_operations.len();
+                        srep.peak_concurrency = out.summary.peak_concurrency;
+                    }
+                    schedule = Some(dd_res.schedule);
+                    schedule_output = Some(out);
+                    timeline = Some(tl);
+                }
+                if let Some(ref mut srep) = scheduling_report {
+                    srep.dd_report = Some(dd_res.report.clone());
+                }
+                Some(dd_res.report)
+            } else {
+                Some(DynamicalDecouplingReport::skipped(
+                    dd_cfg.sequence,
+                    "post-routing scheduling is disabled; cannot identify idle windows",
+                ))
+            }
+        } else {
+            None
         };
 
         // --------------------------------------------------------------------
@@ -1279,6 +1355,7 @@ impl CompilerPipeline {
             report,
             pass_diagnostics,
             estimated_fidelity,
+            dd_report,
         })
     }
 

@@ -97,6 +97,8 @@ pub struct CompileOptions {
     pub routing_objective: Option<String>,
     /// Optional worker thread count for parallel routing and placement (`None` = auto, `Some(1)` = sequential).
     pub threads: Option<usize>,
+    /// Optional dynamical decoupling sequence (`"none"`, `"xx"`, `"xy4"`).
+    pub dd_sequence: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -129,6 +131,7 @@ impl Default for CompileOptions {
             routing_candidates: 1,
             routing_objective: None,
             threads: None,
+            dd_sequence: None,
         }
     }
 }
@@ -215,6 +218,9 @@ pub fn print_compile_help() {
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
         "      --routing-objective <OBJ> Routing objective: 'min-swaps' (default), 'min-depth', 'min-cx', 'min-gates', 'max-fidelity'"
+    );
+    println!(
+        "      --dd-sequence <SEQ>      Dynamical decoupling sequence: 'none' (default), 'xx', 'xy4'"
     );
     println!("  -h, --help                   Print help information and exit");
 }
@@ -850,6 +856,25 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                     }
                 }
             }
+            "--dd-sequence" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        "error: missing argument for '--dd-sequence'".to_string(),
+                        CliExitCode::CliError,
+                    ));
+                }
+                let seq_str = args[i].to_lowercase();
+                if crate::scheduler::DdSequence::parse_str(&seq_str).is_none() {
+                    return Err((
+                        format!(
+                            "error: unrecognized DD sequence '{seq_str}'; expected 'none', 'xx', or 'xy4'"
+                        ),
+                        CliExitCode::CliError,
+                    ));
+                }
+                opts.dd_sequence = Some(seq_str);
+            }
             "--threads" => {
                 i += 1;
                 if i >= args.len() {
@@ -987,6 +1012,22 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.score_after_kak = opts.score_after_kak;
             compiler_config.post_kak_top_k = opts.post_kak_top_k;
             compiler_config.threads = opts.threads;
+            if let Some(seq_str) = &opts.dd_sequence {
+                if let Some(seq) = crate::scheduler::DdSequence::parse_str(seq_str) {
+                    if seq != crate::scheduler::DdSequence::None {
+                        compiler_config.dd_config =
+                            Some(crate::scheduler::DynamicalDecouplingConfig::new(seq));
+                        if matches!(
+                            compiler_config.scheduler,
+                            crate::compiler::config::SchedulerChoice::Disabled
+                        ) && target.timing.is_some()
+                            && target.resources.is_some()
+                        {
+                            compiler_config = compiler_config.with_asap_scheduling();
+                        }
+                    }
+                }
+            }
             if opts.routing_candidates > 1 {
                 let mut builder = MultiCandidateRoutingConfig::builder()
                     .candidate_count(opts.routing_candidates)

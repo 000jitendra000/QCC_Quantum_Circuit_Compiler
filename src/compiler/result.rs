@@ -13,6 +13,7 @@ use crate::optimizer::report::OptimizerReport;
 use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
 use crate::routing::metrics::RoutingMetrics;
+use crate::scheduler::dynamical_decoupling::DynamicalDecouplingReport;
 use crate::scheduler::output::ScheduleOutput;
 use crate::scheduler::schedule::Schedule;
 use crate::scheduler::timeline::TimelineData;
@@ -126,6 +127,9 @@ pub struct SchedulingStageReport {
     pub critical_path_operations: usize,
     /// Peak concurrent hardware operations.
     pub peak_concurrency: usize,
+    /// Optional dynamical decoupling telemetry when DD was requested in Stage 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dd_report: Option<DynamicalDecouplingReport>,
 }
 
 /// Status classification of layout-aware semantic verification.
@@ -295,9 +299,17 @@ pub struct CompilationResult {
     pub pass_diagnostics: Vec<PassDiagnosticReport>,
     /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), if calibrated and schedulable.
     pub estimated_fidelity: Option<f64>,
+    /// Optional dynamical decoupling report emitted when `dd_config` was supplied.
+    pub dd_report: Option<DynamicalDecouplingReport>,
 }
 
 impl CompilationResult {
+    /// Returns the dynamical decoupling report, if DD was configured for Stage 6.
+    #[inline]
+    pub fn dd_report(&self) -> Option<&DynamicalDecouplingReport> {
+        self.dd_report.as_ref()
+    }
+
     /// Returns the analytical circuit fidelity estimate ($F_{\text{est}}$), if available.
     #[inline]
     pub fn estimated_fidelity(&self) -> Option<f64> {

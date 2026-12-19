@@ -31,6 +31,7 @@ use qcc::routing::search::{
     MultiCandidateRoutingConfig, ObjectiveMetric, RoutingObjective, SeedStrategy,
 };
 use qcc::scheduler::asap::AsapScheduler;
+use qcc::scheduler::dynamical_decoupling::{DdSequence, DynamicalDecouplingConfig};
 use qcc::target::{
     grid_target, heavy_hex_127, heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156,
     heavy_hex_156_fractional, heavy_hex_27, heavy_hex_65, heron_line_5_fractional,
@@ -94,6 +95,12 @@ pub struct CompiledCircuitResult {
     /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), or `None` if uncalibrated/incomplete.
     #[pyo3(get)]
     pub estimated_fidelity: Option<f64>,
+    /// Number of physical microwave DD pulse gates (`x` or `sx`) inserted in Stage 6.5.
+    #[pyo3(get)]
+    pub dd_pulses_inserted: usize,
+    /// Total idle duration (ns) covered by inserted DD sequences, or `None` when DD was skipped/disabled.
+    #[pyo3(get)]
+    pub dd_suppressed_idle_ns: Option<f64>,
     /// Truthful Stage 7 internal verification status label.
     #[pyo3(get)]
     pub verification_status: String,
@@ -163,6 +170,46 @@ fn parse_routing_objective(objective: &str) -> PyResult<RoutingObjective> {
         other => Err(PyValueError::new_err(format!(
             "unsupported routing_objective '{other}'; expected 'min-swaps', 'min-depth', 'min-cx', 'min-gates', or 'max-fidelity'"
         ))),
+    }
+}
+
+fn parse_dd_sequence(seq: Option<&str>) -> PyResult<DdSequence> {
+    match seq {
+        None => Ok(DdSequence::None),
+        Some(s) => DdSequence::parse_str(s).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "unsupported dd_sequence '{s}'; expected 'none', 'xx', or 'xy4'"
+            ))
+        }),
+    }
+}
+
+fn configure_dd_on_target_and_cfg(
+    cfg: &mut CompilerConfig,
+    target: &mut Target,
+    dd_seq: DdSequence,
+) {
+    if dd_seq == DdSequence::None {
+        return;
+    }
+    cfg.dd_config = Some(DynamicalDecouplingConfig::new(dd_seq));
+    if target.timing.is_some() {
+        if target.resources.is_none() {
+            // Single-occupancy scheduling view for DD timing; qubit occupancy is strictly enforced.
+            let mut rm = ResourceModel::new();
+            for op_id in target.operations.keys() {
+                rm.set_default_requirements(op_id.clone(), vec![]);
+            }
+            target.resources = Some(rm);
+        }
+        *cfg = cfg.clone().with_asap_scheduling();
+    }
+}
+
+fn extract_dd_metrics(res: &CompilationResult) -> (usize, Option<f64>) {
+    match res.dd_report() {
+        Some(rep) if rep.applied => (rep.dd_pulses_inserted, Some(rep.suppressed_idle_ns)),
+        _ => (0, None),
     }
 }
 
@@ -900,6 +947,7 @@ fn extract_compiled_result(
         VerificationStatus::VerifiedEquivalent
     );
     let estimated_fidelity = compute_estimated_fidelity(res);
+    let (dd_pulses_inserted, dd_suppressed_idle_ns) = extract_dd_metrics(res);
 
     Ok(CompiledCircuitResult {
         physical_ops,
@@ -917,6 +965,8 @@ fn extract_compiled_result(
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
         estimated_fidelity,
+        dd_pulses_inserted,
+        dd_suppressed_idle_ns,
         verification_status: ver_status,
         is_equivalent,
         compile_time_ms,
@@ -948,6 +998,7 @@ fn extract_compiled_result(
     basis_mode = None,
     target_preset = None,
     calibration = None,
+    dd_sequence = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
@@ -973,6 +1024,7 @@ fn compile_circuit(
     basis_mode: Option<&str>,
     target_preset: Option<&str>,
     calibration: Option<&Bound<'_, PyAny>>,
+    dd_sequence: Option<&str>,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -987,6 +1039,7 @@ fn compile_circuit(
             "global_phase must be finite, got {global_phase}"
         )));
     }
+    let dd_seq = parse_dd_sequence(dd_sequence)?;
 
     let mut target = if let Some(preset) = target_preset {
         resolve_target_preset(
@@ -1007,7 +1060,7 @@ fn compile_circuit(
         )?
     };
     attach_optional_calibration(&mut target, calibration)?;
-    let cfg = build_compiler_config(
+    let mut cfg = build_compiler_config(
         opt_level,
         elide_swaps,
         kak_resynthesis,
@@ -1020,6 +1073,7 @@ fn compile_circuit(
         score_after_kak,
         post_kak_top_k,
     )?;
+    configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 
     let has_non_unitary_any = ops.iter().any(|(name, _, _)| {
         matches!(
@@ -1144,6 +1198,8 @@ fn compile_circuit(
     } else {
         None
     };
+    let mut total_dd_pulses = 0usize;
+    let mut total_dd_suppressed_ns: Option<f64> = None;
     let mut all_segments_equiv =
         verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
 
@@ -1222,6 +1278,10 @@ fn compile_circuit(
                 (Some(acc), Some(f)) => Some((acc * f).clamp(0.0, 1.0)),
                 _ => None,
             };
+            total_dd_pulses += ext.dd_pulses_inserted;
+            if let Some(ns) = ext.dd_suppressed_idle_ns {
+                total_dd_suppressed_ns = Some(total_dd_suppressed_ns.unwrap_or(0.0) + ns);
+            }
             all_segments_equiv &= ext.is_equivalent;
             if !phase_applied {
                 total_phase = ext.global_phase;
@@ -1273,6 +1333,8 @@ fn compile_circuit(
         depth,
         is_legal: all_legal,
         estimated_fidelity: seg_fidelity,
+        dd_pulses_inserted: total_dd_pulses,
+        dd_suppressed_idle_ns: total_dd_suppressed_ns,
         verification_status,
         is_equivalent,
         compile_time_ms,
@@ -1301,6 +1363,7 @@ fn compile_circuit(
     score_after_kak = false,
     post_kak_top_k = 4,
     calibration = None,
+    dd_sequence = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_qasm(
@@ -1322,7 +1385,9 @@ fn compile_qasm(
     score_after_kak: bool,
     post_kak_top_k: usize,
     calibration: Option<&Bound<'_, PyAny>>,
+    dd_sequence: Option<&str>,
 ) -> PyResult<(String, CompiledCircuitResult)> {
+    let dd_seq = parse_dd_sequence(dd_sequence)?;
     let lower_res = lower_qasm_str(qasm_source, Some("py_qasm"), None);
     if !lower_res.is_ok() {
         let msgs: Vec<String> = lower_res
@@ -1368,6 +1433,7 @@ fn compile_qasm(
         score_after_kak,
         post_kak_top_k,
     )?;
+    configure_dd_on_target_and_cfg(&mut cfg, &mut target_obj, dd_seq);
     apply_non_unitary_routing_policy(&mut cfg, is_circuit_non_unitary);
 
     let (result, emitted_qasm, compile_time_ms) = py
@@ -1831,6 +1897,7 @@ fn extract_batched_result(
         VerificationStatus::VerifiedEquivalent
     );
     let estimated_fidelity = compute_estimated_fidelity(res);
+    let (dd_pulses_inserted, dd_suppressed_idle_ns) = extract_dd_metrics(res);
 
     Ok(BatchedCompileResult {
         op_codes,
@@ -1855,6 +1922,8 @@ fn extract_batched_result(
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
         estimated_fidelity,
+        dd_pulses_inserted,
+        dd_suppressed_idle_ns,
         verification_status: ver_status,
         is_equivalent,
         rust_compile_ms,
@@ -1892,6 +1961,7 @@ fn extract_batched_result(
     basis_mode = None,
     target_preset = None,
     calibration = None,
+    dd_sequence = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit_batched(
@@ -1923,6 +1993,7 @@ fn compile_circuit_batched(
     basis_mode: Option<&str>,
     target_preset: Option<&str>,
     calibration: Option<&Bound<'_, PyAny>>,
+    dd_sequence: Option<&str>,
 ) -> PyResult<BatchedCompileResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -1937,6 +2008,7 @@ fn compile_circuit_batched(
             "global_phase must be finite, got {global_phase}"
         )));
     }
+    let dd_seq = parse_dd_sequence(dd_sequence)?;
 
     let decoded = decode_batched_ops(
         &op_codes,
@@ -1967,7 +2039,7 @@ fn compile_circuit_batched(
         )?
     };
     attach_optional_calibration(&mut target, calibration)?;
-    let cfg = build_compiler_config(
+    let mut cfg = build_compiler_config(
         opt_level,
         elide_swaps,
         kak_resynthesis,
@@ -1980,6 +2052,7 @@ fn compile_circuit_batched(
         score_after_kak,
         post_kak_top_k,
     )?;
+    configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 
     let has_non_unitary_any = decoded
         .iter()
@@ -2101,6 +2174,8 @@ fn compile_circuit_batched(
     } else {
         None
     };
+    let mut total_dd_pulses = 0usize;
+    let mut total_dd_suppressed_ns: Option<f64> = None;
     let mut all_segments_equiv =
         verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
 
@@ -2195,6 +2270,10 @@ fn compile_circuit_batched(
                 (Some(acc), Some(f)) => Some((acc * f).clamp(0.0, 1.0)),
                 _ => None,
             };
+            total_dd_pulses += ext.dd_pulses_inserted;
+            if let Some(ns) = ext.dd_suppressed_idle_ns {
+                total_dd_suppressed_ns = Some(total_dd_suppressed_ns.unwrap_or(0.0) + ns);
+            }
             all_segments_equiv &= ext.is_equivalent;
             if !phase_applied {
                 total_phase = ext.global_phase;
@@ -2258,6 +2337,8 @@ fn compile_circuit_batched(
         depth,
         is_legal: all_legal,
         estimated_fidelity: seg_fidelity,
+        dd_pulses_inserted: total_dd_pulses,
+        dd_suppressed_idle_ns: total_dd_suppressed_ns,
         verification_status,
         is_equivalent,
         rust_compile_ms,
