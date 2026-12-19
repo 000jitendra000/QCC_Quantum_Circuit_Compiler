@@ -319,6 +319,10 @@ fn check_gate_resource_feasible(
     let Some(rm) = target.resources.as_ref() else {
         return true;
     };
+    if gate.resources.is_empty() && rm.mutual_exclusions.is_empty() {
+        // Window [op_a.end_time, op_b.start_time] already guarantees qubit single-occupancy.
+        return true;
+    }
     let dummy = ScheduledOperation::new(
         OperationId(0),
         0,
@@ -772,6 +776,7 @@ impl DynamicalDecouplingPass {
         if let Some(req_ms) = schedule.requested_makespan() {
             new_schedule = new_schedule.with_requested_makespan(req_ms);
         }
+        let mut bulk_ops = Vec::with_capacity(new_sched_ops.len());
         for (new_id, mut sop) in new_sched_ops {
             let mut preds: Vec<OperationId> = new_circuit
                 .graph
@@ -782,8 +787,9 @@ impl DynamicalDecouplingPass {
             preds.sort();
             preds.dedup();
             sop.predecessors = preds;
-            new_schedule.add_operation(sop);
+            bulk_ops.push(sop);
         }
+        new_schedule.extend_operations(bulk_ops);
 
         // Fail closed if makespan increased beyond floating-point rounding tolerance.
         if new_schedule.makespan() > schedule.makespan() + 1e-9 {

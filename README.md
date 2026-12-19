@@ -21,8 +21,14 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.6.5`** (`qcc 0.6.5` Rust crate & CLI + isolated `qcc-py 0.6.5` PyO3/Qiskit plugin — Stage `V4-S02` complete)
-- **What's New in `v0.6.5` (Roadmap v4.0 Stage `V4-S02`, Phases 92–97)**:
+- **Current Release**: **`v0.7.0`** (`qcc 0.7.0` Rust crate & CLI + isolated `qcc-py 0.7.0` PyO3/Qiskit plugin — Stage `V4-S03` complete)
+- **What's New in `v0.7.0` (Roadmap v4.0 Stage `V4-S03`, Phases 98–103)**:
+  - **Calibration Provenance, Crosstalk & `BoxBoundary` (`2453717`, [`ADR-0010`](./docs/decisions/ADR-0010-calibration-fidelity-dd.md))**: Extends `TargetCalibration` backward-compatibly with `MetricKind` / `MetricValue<T>` provenance accessors, sparse canonical `zz_crosstalk_hz`, and strict `Operation::BoxBoundary` timing-region annotations (`Ns` vs `Dt` vs `Stretch`, opaque to every optimizer pass). Uncalibrated presets (`heavy_hex_27/65/127/133/156`, `heron_line_5_fractional`) keep all calibration/timing fields strictly `None`.
+  - **Sub-Millisecond Log-Infidelity Dijkstra & Analytical $F_{\text{est}}$ (`3c79261`)**: All-pairs log-infidelity edge-weight matrix (`heavy_hex_156` in **`0.554 ms` min / `0.571 ms` med**) plus analytical independent-error `AnalyticalFidelityEstimator` (explicitly a proxy, **not** density-matrix simulation).
+  - **Calibration-Aware `max-fidelity` Routing (`0985bcf` + `v0.7.0` cut-escape fix)**: Upgrades `WeightedPlacer`, `VF2PostLayout`, and SABRE (`fast.rs` ↔ reference `SabreHeuristic` parity verified; `--routing-objective max-fidelity`, fail-closed on uncalibrated targets; `--threads 1 == --threads 4` byte-identical SHA-256). Adds normalized `swap_edge_weight` scaling and a guaranteed-progress hop-distance release escape for full-width heterogeneous Heavy-Hex cuts.
+  - **Qiskit `BackendV2.target` Calibration Bridge (`8b6794f`)**: Adds `extract_target_from_qiskit_target` / `extract_target_from_qiskit_backend` inside isolated `crates/qcc-python/` with exact unit conversions (`s → µs` for `T1`/`T2`, `s → ns` for durations, `Hz → GHz` for frequency), strict `None` preservation, faulty/disabled qubit exclusion, and `estimated_fidelity` exposure (`18/18` `pytest` pass).
+  - **Scheduled Idle-Window Dynamical Decoupling (`a77e16b`)**: Adds opt-in `DynamicalDecouplingPass` (`--dd-sequence <none|xx|xy4>`, Python `dd_sequence="xx"|"xy4"`) lowering phase-neutral `XX` and `XY4`/`DD-4` (`global_phase += π`, zero virtual-Z frame drift, zero makespan blowup, strict `BoxBoundary`/`Measure`/`Reset`/`Barrier`/unknown-timing guards) plus $O(1)$/`O(n log n)` `AsapScheduler` and sweep-line `ScheduleValidator` fast paths.
+- **Previously Shipped in `v0.6.5` (Roadmap v4.0 Stage `V4-S02`, Phases 92–97)**:
   - **Bounded `ParameterDomain::Interval` & Heron `133q`/`156q` Topologies (`c634f68`, [`ADR-0009`](./docs/decisions/ADR-0009-fractional-native-kak.md))**: Freezes canonical $R_{ZZ}(\theta) = \exp(-i\frac{\theta}{2} Z\otimes Z)$ matrix/simulation (preserving `GateCatalog::lookup("rzz").is_none()`), adds fail-closed `Interval` legality (`T0008`, including rejecting unresolved symbolic params on bounded ops), and ships uncalibrated `heavy_hex_133` (`133q`, `150` edges), `heavy_hex_156` (`156q`, `176` edges), their `*_fractional` variants, and `heron_line_5_fractional` (all timing/error fields strictly `None`).
   - **Pure-Rust `CZ`-Native KAK Lowering & `CZ`-Only SWAP Routing (`507a5e0`)**: Direct `0/1/2/3-CZ` synthesis absorbing basis-change Hadamards before `RzSx` lowering (`1,000`-case $U(4)$ worst error `2.29e-15`; `-46` 1Q gates vs. naive wrapper) plus direct `CZ`-only physical SWAP expansion in SABRE.
   - **Fractional `RZZ(θ)` Weyl-Chamber Synthesis & `(0, π/2]` Folding (`d01b0da`)**: Pure-Rust `TwoQubitNativeBasis::CzRzz` lowering (`1,000`-case $U(4)$ worst error `2.05e-15`; `500`-case 1-entangler optimal worst error `1.36e-15`) with exact angle folding (`X⊗I` flip, `π`/`2π` spinor phase, `RZZ(π/2) = e^{-iπ/4}(S⊗S)CZ`) and zero-angle snapping so every emitted `rzz(θ)` strictly satisfies `0 < θ ≤ π/2`.
@@ -154,6 +160,34 @@ Measured in-process via `QccTranspilePass` (`qcc-py 0.6.5`) vs. `qiskit.transpil
 
 - **`v0.6.5` Phase 70 Regression Check (`{rz, sx, cx}`, `18/18` `< 1e-12`)**: `B=1 (KAK ON)` **`293 CX / depth 601`** (`2.36 ms` med rust, worst error `1.02e-15`); `B=4 + score_after_kak=True` **`266 CX / depth 597`** (`6.09 ms` med rust, worst error `1.09e-15`) — exact gate-for-gate parity with `v0.6.0`.
 
+### Calibrated Routing & Dynamical Decoupling Benchmarks (`v0.7.0` vs. Qiskit `2.6.2` O2/O3, 3 Trials Each)
+
+> **Important Disclaimer**: `F_est` is an **analytical independent-error proxy** ($\prod_g(1-\epsilon_g)\prod_m(1-\epsilon_{\text{ro}})\prod_q e^{-t_{\text{idle}}/T_2}$) evaluated identically on every QCC and Qiskit output using the same deterministic **synthetic** (`Estimated`) target calibration (`0.3%–0.5%` clean 2Q vs. `5%–9%` hot 2Q, `0.03%–0.06%` 1Q, `0.8%–4%` readout, `T1=120–220 µs`, `T2=80–160 µs`, `sx=x=rx=32 ns`, `cx=cz=rzz=280 ns`, `measure=800 ns`). It is **NOT** density-matrix or open-system noise simulation. Uncalibrated QCC presets keep all calibration/timing fields strictly `None`.
+
+#### Suite A — Exact-Verified Calibrated `12q` Ring (`Statevector < 1e-12` + `ADR-0001`, Worst Err `≤ 9.04e-16`)
+
+| Workload | QCC `min-swaps` (`F` / 2Q / D) | QCC `max-fid B=1` (`F` / 2Q / D) | QCC `max-fid B=4` (`F` / 2Q / D) | QCC `max-fid B=4 + XY4` (`F` / DD / Idle % / D) | Qiskit O2 (`F` / 2Q / D) | Qiskit O3 (`F` / 2Q / D) |
+|---|---|---|---|---|---|---|
+| `ghz_6q_on_12q` | 0.650 / 5 / 8 | **0.940** / 5 / 8 | **0.940** / 5 / 8 | **0.940** / 0 / — / 8 | **0.940** / 5 / 8 | 0.939 / 5 / 8 |
+| `qaoa_6q_on_12q` | 0.168 / 22 / 38 | 0.785 / 27 / 37 | **0.826** / 22 / 38 | 0.821 / 48 / **95.3%** / 56 | 0.784 / 25 / 39 | 0.784 / 25 / 39 |
+| `qft_6q_on_12q` | 0.017 / 51 / 77 | **0.688** / 45 / 84 | **0.688** / 45 / 84 | 0.680 / 88 / **97.6%** / 122 | 0.671 / 47 / 65 | 0.671 / 47 / 65 |
+| `rand_layered_6q_on_12q` | 0.010 / 58 / 71 | 0.579 / 68 / 88 | 0.591 / 67 / 88 | 0.575 / 192 / **99.7%** / 150 | **0.697** / 55 / 59 | **0.697** / 55 / 59 |
+
+#### Suite B — Calibrated Heavy-Hex Scaling (`27q`/`65q`/`127q` Eagle & `133q` Heron, 100% Legal)
+
+| Workload | QCC `min-swaps` (`F` / 2Q / Rust ms) | QCC `max-fid B=1` (`F` / 2Q / Rust ms) | QCC `max-fid B=4` (`F` / 2Q / Rust ms) | QCC `max-fid B=4 + XY4` (DD / Idle % / Rust ms) | Qiskit O2 (`F` / 2Q / ms) | Qiskit O3 (`F` / 2Q / ms) |
+|---|---|---|---|---|---|---|
+| `hh27_island_12q` | 1.42e-5 / 188 / 8.1 | 5.19e-2 / 240 / 11.4 | 5.19e-2 / 240 / 12.8 | 712 / **99.8%** / 67.4 | 2.95e-1 / 153 / 22.0 | **3.17e-1** / 147 / 27.1 |
+| `hh27_layered_27q` | 1.03e-14 / 782 / 29.8 | 1.63e-19 / 919 / 44.3 | 2.06e-18 / 906 / 51.8 | 2,640 / **99.8%** / 615.0 | **7.07e-14** / 750 / 38.3 | 6.63e-14 / 744 / 41.2 |
+| `hh65_layered_65q` | 5.32e-70 / 3,088 / 117.7 | 4.57e-67 / 3,639 / 195.7 | 4.57e-67 / 3,639 / 250.6 | 9,152 / **99.9%** / 7,888 | **1.96e-52** / 2,746 / 104.5 | 5.36e-53 / 2,719 / 114.8 |
+| `hh127_layered_127q` | 5.20e-259 / 9,512 / 547.5 | 3.00e-238 / 10,403 / 606.3 | 2.18e-215 / 9,970 / 941.2 | 24,848 / **99.9%** / 77,381 | **1.04e-156** / 7,671 / 544.9 | 4.91e-161 / 7,742 / 809.6 |
+| `hh133_heron_ising_133q` | 1.23e-120 / 4,472 / 1,125 | 1.84e-110 / 5,108 / 1,862 | 3.99e-117 / 4,995 / 2,929 | 6,164 / **99.9%** / 27,226 | 3.48e-76 / 3,658 / 292.6 | **3.71e-76** / 3,572 / 502.8 |
+
+- **Honest Assessment**:
+  - **Wins**: On `12q` chips, QCC `max-fidelity` lifts `F_est` up to **56.8×** over `min-swaps` and beats Qiskit O2/O3 on `ghz_6q` (`0.940` tie/win), `qaoa_6q` (`0.826 vs 0.784`), and `qft_6q` (`0.688 vs 0.671`). On `hh27_island_12q`, `hh65`, `hh127`, and `hh133`, `max-fidelity` delivers dramatic `F_est` lifts over `min-swaps` (`+21` to `+44` orders of magnitude on `hh127`, `+10` on `hh133`, `3,650×` on `hh27_island_12q`), and `XY4` covers **`95.3%–99.9%`** of all interior idle time while preserving exact global-phase-inclusive unitary equivalence.
+  - **Honest Losses / Future Work**: On full-width Heavy-Hex layered circuits (`hh27`/`hh65`/`hh127`/`hh133`) and `rand_layered_6q_on_12q`, Qiskit O2/O3 still achieve lower 2Q count, depth, and higher `F_est` (and `hh127` `XY4` scheduling/validation takes `77s` due to remaining `to_output` / `generate_timeline` / validator overhead on ~50k ops; `py_ms` includes local ASAP `F_est` evaluation). Also `hh27_layered_27q` shows `max-fidelity` adding extra SWAPs (`906 vs 782`) that offset its error-avoidance gain under this uniform-hot-cut profile.
+- **`v0.7.0` Phase 70 Regression Check (`{rz, sx, cx}`, `18/18` `< 1e-12`, all `estimated_fidelity is None`)**: `B=1 (KAK ON)` **`293 CX / depth 601`** (`2.17 ms` med rust, worst error `9.23e-16`); `B=4 + score_after_kak=True` **`266 CX / depth 597`** (`5.69 ms` med rust, worst error `6.41e-16`).
+
 ### Why QCC Closed Most of the Gap — and Where Losses Remain
 
 1. **Logical SWAP Elision ([`ADR-0006`](./docs/decisions/ADR-0006-logical-swap-elision.md), `v0.3.0`)**: Eliminated `-48 CX` by composing explicit logical SWAPs into layout permutations.
@@ -167,7 +201,7 @@ Measured in-process via `QccTranspilePass` (`qcc-py 0.6.5`) vs. `qiskit.transpil
 
 ## Python & Qiskit 2.6 Integration (`crates/qcc-python`)
 
-`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.6.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
+`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.7.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
 
 ```python
 from qiskit import QuantumCircuit, transpile

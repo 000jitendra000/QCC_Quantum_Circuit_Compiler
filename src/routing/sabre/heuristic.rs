@@ -348,7 +348,11 @@ impl SabreHeuristic {
                     sum / lookahead_pairs.len() as f64
                 };
                 let sw = fmat.swap_edge_weight(u, v);
-                let sw_eff = if sw.is_finite() { sw } else { FID_PENALTY };
+                let sw_eff = if sw.is_finite() {
+                    sw / (front_pairs.len().max(1) as f64 * 4.0)
+                } else {
+                    FID_PENALTY
+                };
                 (fc, lc, sw_eff)
             } else {
                 // Compute normalized Front-Layer distance under virtual swap (u, v)

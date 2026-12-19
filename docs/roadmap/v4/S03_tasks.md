@@ -1,5 +1,7 @@
 # Stage `V4-S03` Atomic Backlog (`Phases 98–103` → `v0.7.0`)
 
+> **Status**: **COMPLETED** (`v0.7.0` — `P098` `2453717`, `P099` `3c79261`, `P100` `0985bcf`, `P101` `8b6794f`, `P102` `a77e16b`, `P103` `v0.7.0` release commit). All 6 phases and 36 tasks verified locally.
+
 **Stage Goal**: Upgrade QCC with calibration-aware, noise-informed compilation and scheduled idle-window Dynamical Decoupling (`XX` & `DD-4` / `XY4`) — extending `TargetCalibration` with `MetricValue<T>` provenance and sparse pairwise `zz_crosstalk_hz`, adding `BoxAnnotation` / `DurationSpec` (`Fixed` / `Stretch`) timing boundaries to `QccIR`, building all-pairs log-infidelity Dijkstra routing + analytical `F_est`, integrating `--routing-objective max-fidelity` across `WeightedPlacer`/`VF2PostLayout`/SABRE (`fast.rs` + reference `heuristic.rs` parity), bridging Qiskit `BackendV2.target` calibration in `crates/qcc-python/`, and verifying calibrated `27q–133q` workloads against Qiskit `2.6.2` O2/O3.
 
 **Audited Baseline Paths (`v0.6.5`, Commit `62b0fdb`)**:

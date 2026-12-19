@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01 & V4-S02 Phases 86–97 Complete -> v0.6.5; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S02 (v0.6.5) Released Locally — Ready for Review / Stage V4-S03 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01, V4-S02 & V4-S03 Phases 86–103 Complete -> v0.7.0; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S03 (v0.7.0) Released Locally — Ready for Review / Stage V4-S04 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S02 (v0.6.5) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S02` (`v0.6.5`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 97 (`v0.6.5`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, and Stage `V4-S02` `Phases 92–97` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S03` (`v0.7.0`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 103 (`v0.7.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, and Stage `V4-S03` `Phases 98–103` complete; Milestone M11 skipped).
 
 ---
 
@@ -1321,6 +1321,32 @@ Active Next Task: Stage V4-S02 (v0.6.5) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.6.5`**
+
+---
+
+## Roadmap v4.0 — Stage `V4-S03` (`Phases 98–103`, Release `v0.7.0`)
+
+- **Completion Date**: 2026-12-19
+- **Status**: Completed & Verified Locally (Annotated tag `v0.7.0`)
+- **Commit Ledger**:
+  - **Phase 98 (`2453717`)**: `ADR-0010` (`docs/decisions/ADR-0010-calibration-fidelity-dd.md`), `docs/roadmap/v4/S03_tasks.md` (`36` tasks / `144` checks), `MetricKind`/`MetricValue<T>` provenance accessors + sparse canonical `zz_crosstalk_hz` on `TargetCalibration`, and strict `Operation::BoxBoundary` IR annotations (`src/ir/annotation.rs`) opaque to all optimizer passes
+  - **Phase 99 (`3c79261`)**: All-pairs log-infidelity Dijkstra (`src/routing/placement/distance.rs`, sparse FIFO fast path `0.554 ms` min / `0.571 ms` med on `heavy_hex_156`) and analytical `AnalyticalFidelityEstimator` (`src/routing/fidelity.rs`, explicitly an independent-error proxy, not density-matrix simulation)
+  - **Phase 100 (`0985bcf`)**: Calibration-aware `WeightedPlacer`, `VF2PostLayout`, and SABRE (`--routing-objective max-fidelity`, `fast.rs` ↔ reference `SabreHeuristic` parity on `noisy_ring_{6,10,12}q`, `--threads 1 == --threads 4` byte-identical SHA-256 on `27q`, fail-closed on uncalibrated targets)
+  - **Phase 101 (`8b6794f`)**: Isolated `crates/qcc-python/` Qiskit `BackendV2.target` calibration bridge (`target_bridge.py`, `calibration_bridge.rs`, exact `s → µs` / `s → ns` / `Hz → GHz` conversions, strict `None` preservation, faulty/disabled qubit exclusion, `estimated_fidelity` exposure, `18/18` `pytest` pass)
+  - **Phase 102 (`a77e16b`)**: Post-scheduling idle-window dynamical decoupling pass (`src/scheduler/dynamical_decoupling.rs`, `XX` & `XY4`/`DD-4`, global-phase `+π` compensation, zero virtual-Z frame drift, `BoxBoundary`/`Measure`/`Reset`/`Barrier`/unknown-timing guards, CLI `--dd-sequence`, Python `dd_sequence`)
+  - **Phase 103 (`v0.7.0`)**: Normalized `swap_edge_weight` + `stagnant_swaps >= num_physical.min(12)` cut-escape fix in `fast.rs`/`heuristic.rs`, $O(1)$/`O(n log n)` `AsapScheduler` + `Schedule::extend_operations` + sweep-line `ScheduleValidator` fast paths, version bump (`qcc 0.7.0`, `qcc-py 0.7.0`), calibrated `12q`–`133q` & Phase 70 benchmarks, docs refresh, full Tier 2 Release Gate, local commit & annotated tag `v0.7.0`
+- **Calibrated `v0.7.0` Benchmark Evidence (`target/v4_s03_v070_bench/run_calibrated_bench.py`, synthetic `Estimated` targets, 3 trials each)**:
+  - **Suite A — `12q` Ring (exact `Statevector < 1e-12` + `ADR-0001`, worst err `≤ 9.04e-16`)**: `ghz_6q` `min-swaps 0.650 → max-fid 0.940` (Qiskit O2 `0.940`); `qaoa_6q` `0.168 → 0.826` (Qiskit O2 `0.784`, `XY4 95.3%`); `qft_6q` `0.017 → 0.688` (Qiskit O2 `0.671`, `XY4 97.6%`); `rand_layered_6q` `0.010 → 0.591` (Qiskit O2 `0.697`, `XY4 99.7%`).
+  - **Suite B — Heavy-Hex `27q`/`65q`/`127q`/`133q` (`100%` legal)**: `hh27_island_12q` `1.42e-5 → 5.19e-2` (`11.4 ms`, `XY4 99.8%`, Qiskit O3 `3.17e-1`); `hh27_layered_27q` `1.03e-14 → 2.06e-18` (honest swap overhead `906 vs 782`, `XY4 99.8%`, Qiskit O2 `7.07e-14`); `hh65_layered_65q` `5.32e-70 → 4.57e-67` (`195.7 ms`, `XY4 99.9%`, Qiskit O2 `1.96e-52`); `hh127_layered_127q` `5.20e-259 → 2.18e-215` (`941.2 ms` B=4, `XY4 99.9% / 24,848 pulses`, Qiskit O2 `1.04e-156`); `hh133_heron_ising_133q` `1.23e-120 → 1.84e-110` (`XY4 99.9% / 6,164 pulses`, Qiskit O3 `3.71e-76`).
+  - **Suite C — Phase 70 Regression (`18/18` `< 1e-12`, all `estimated_fidelity is None`)**: `B=1 (KAK ON)` **`293 CX / d 601`** (`2.17 ms` med rust, worst err `9.23e-16`); `B=4 + score_after_kak=True` **`266 CX / d 597`** (`5.69 ms` med rust, worst err `6.41e-16`).
+- **Tier 2 Release Gate Evidence (All 10 Checks Passed)**:
+  - `cargo fmt --check` (root + `crates/qcc-python/`), `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root + `crates/qcc-python/`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps`: **PASS** (zero warnings/errors)
+  - `cargo test --offline`: **1,715 passed / 0 failed / 0 ignored** across **45** entries (test binaries + doc-tests)
+  - `pytest crates/qcc-python/tests/ -v`: **19 / 19 passed** (`11.63s`)
+  - `test_fractional_oracle.py -v`: **5 / 5 passed** (`18/18` subtests, `total_rzz=59`, worst diff `1.524e-15`, worst ancilla `0.000e+00`)
+  - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
+  - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.7.0`**
 
 
 

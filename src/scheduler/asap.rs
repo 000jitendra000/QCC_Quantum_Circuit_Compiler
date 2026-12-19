@@ -149,6 +149,7 @@ impl AsapScheduler {
         let mut schedule = Schedule::new(&circuit.name, &target.name);
         let mut completed_times: HashMap<OperationId, f64> =
             HashMap::with_capacity(topological_order.len());
+        let mut qubit_end_times: Vec<f64> = vec![0.0; target.num_qubits()];
         let mut scheduled_ops: Vec<ScheduledOperation> =
             Vec::with_capacity(topological_order.len());
 
@@ -224,47 +225,67 @@ impl AsapScheduler {
                 }
             }
 
-            // 4. Collect candidate start times: t_pred and end times of all scheduled operations >= t_pred
-            let mut candidates = vec![t_pred];
-            for scheduled in &scheduled_ops {
-                if scheduled.end_time >= t_pred {
-                    candidates.push(scheduled.end_time);
-                }
-            }
-            candidates.sort_by(|a, b| a.total_cmp(b));
-            let mut dedup_candidates: Vec<f64> = Vec::with_capacity(candidates.len());
-            for c in candidates {
-                if let Some(&last) = dedup_candidates.last() {
-                    if c == last {
-                        continue;
+            // 4. Exact O(1) fast path when there are no shared resources or mutual exclusions:
+            // predecessor completion `t_pred` already guarantees qubit single-occupancy.
+            let start_time = if is_barrier
+                || (requirements.is_empty() && resource_model.mutual_exclusions.is_empty())
+            {
+                let mut t = t_pred;
+                for &pq in &operands {
+                    let q_end = qubit_end_times[pq.index()];
+                    if q_end > t {
+                        t = q_end;
                     }
                 }
-                dedup_candidates.push(c);
-            }
+                t
+            } else {
+                // Collect candidate start times: t_pred and end times of all scheduled operations >= t_pred
+                let mut candidates = vec![t_pred];
+                for scheduled in &scheduled_ops {
+                    if scheduled.end_time >= t_pred {
+                        candidates.push(scheduled.end_time);
+                    }
+                }
+                candidates.sort_by(|a, b| a.total_cmp(b));
+                let mut dedup_candidates: Vec<f64> = Vec::with_capacity(candidates.len());
+                for c in candidates {
+                    if let Some(&last) = dedup_candidates.last() {
+                        if c == last {
+                            continue;
+                        }
+                    }
+                    dedup_candidates.push(c);
+                }
 
-            // 5. Scan candidate times in increasing chronological order
-            let mut feasible_start_time = None;
+                // 5. Scan candidate times in increasing chronological order
+                let mut feasible_start_time = None;
 
-            for candidate_t in dedup_candidates {
-                let candidate_end = candidate_t + duration;
+                for candidate_t in dedup_candidates {
+                    let candidate_end = candidate_t + duration;
 
-                if is_interval_feasible(
-                    candidate_t,
-                    candidate_end,
-                    duration,
-                    op_name,
-                    &operands,
-                    &requirements,
-                    &scheduled_ops,
-                    resource_model,
-                ) {
-                    feasible_start_time = Some(candidate_t);
-                    break;
+                    if is_interval_feasible(
+                        candidate_t,
+                        candidate_end,
+                        duration,
+                        op_name,
+                        &operands,
+                        &requirements,
+                        &scheduled_ops,
+                        resource_model,
+                    ) {
+                        feasible_start_time = Some(candidate_t);
+                        break;
+                    }
+                }
+
+                feasible_start_time.expect("candidate time search invariant")
+            };
+            let end_time = start_time + duration;
+            for &pq in &operands {
+                if end_time > qubit_end_times[pq.index()] {
+                    qubit_end_times[pq.index()] = end_time;
                 }
             }
-
-            let start_time = feasible_start_time.expect("candidate time search invariant");
-            let end_time = start_time + duration;
 
             let effects = op.wire_effects();
             let scheduled_op = ScheduledOperation::new(
@@ -286,10 +307,10 @@ impl AsapScheduler {
             .with_classical_writes(effects.classical_writes);
 
             completed_times.insert(op_id, end_time);
-            scheduled_ops.push(scheduled_op.clone());
-            schedule.add_operation(scheduled_op);
+            scheduled_ops.push(scheduled_op);
         }
 
+        schedule.extend_operations(scheduled_ops);
         Ok(schedule)
     }
 }

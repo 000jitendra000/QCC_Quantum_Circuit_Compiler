@@ -870,11 +870,15 @@ impl ScheduleValidator {
 
         // 4. Concurrency constraints (qubits, couplers, exclusive resources, mutual exclusions)
         let ops = schedule.operations();
+        let ops_sorted_by_start = ops.windows(2).all(|w| w[0].start_time <= w[1].start_time);
         for i in 0..ops.len() {
             let op1 = &ops[i];
+            let is_b1 = op1.name.eq_ignore_ascii_case("barrier");
 
             for op2 in ops.iter().skip(i + 1) {
-                let is_b1 = op1.name.eq_ignore_ascii_case("barrier");
+                if ops_sorted_by_start && op2.start_time >= op1.end_time {
+                    break;
+                }
                 let is_b2 = op2.name.eq_ignore_ascii_case("barrier");
 
                 let overlaps = op1.overlaps(op2);

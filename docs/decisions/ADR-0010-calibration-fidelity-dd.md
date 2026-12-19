@@ -1,6 +1,6 @@
 # ADR-0010: Calibration Provenance, Pairwise Crosstalk, Fidelity Routing & `BoxOp`/Stretch DD Semantics
 
-- **Status**: Accepted (Stage `V4-S03`, Phase 98)
+- **Status**: Accepted & Implemented (`v0.7.0`, Stage `V4-S03`, Phases 98–103)
 - **Date**: 2026-12-19
 - **Deciders**: QCC Core Engineering
 - **Extends**: Extends existing `TargetCalibration` (`src/target/calibration.rs`), `MetricValue<T>` (`src/target/metrics.rs`), `ADR-0001` (clean ancillas), and `QccIR` basic-block DAGs (`src/ir/`).
@@ -97,3 +97,16 @@ $$w(u, v) = -3 \ln\!\big(1 - \epsilon_{\text{2Q}}(u, v)\big)$$
 ### Trade-offs
 - `zz_crosstalk_hz` requires a compact custom serde helper for deterministic JSON serialization of tuple keys.
 - `Operation::BoxBoundary` adds one exhaustive match arm across existing `Operation` consumers and intentionally fails closed in static unitary simulation rather than pretending timing delays are no-ops.
+
+---
+
+## 4. `v0.7.0` Empirical Implementation Evidence (Stage `V4-S03`)
+
+- **All-Pairs Log-Infidelity Solver (`3c79261`, Phase 99)**: Sparse FIFO label-correcting fast path for `usable_edges <= 4n` (with `BinaryHeap` Dijkstra for dense graphs) computes `heavy_hex_156` all-pairs log-infidelity distances in **`0.554 ms` min / `0.571 ms` median** (release); analytical `F_est` matches hand-computed reference to `0.000e0`.
+- **Fidelity-Aware Routing & Parity (`0985bcf`, Phase 100 + `v0.7.0` cut-escape tuning)**: `fast.rs` ↔ reference `SabreHeuristic` parity verified identically on `noisy_ring_{6,10,12}q`; `--threads 1 == --threads 4` byte-identical OpenQASM 3 SHA-256 on `27q` Heavy-Hex; `max-fidelity` fails closed on uncalibrated targets. During `v0.7.0` full-width Heavy-Hex benchmarking, `swap_edge_weight` was normalized to `sw / (front_len.max(1) * 4.0)` in both `fast.rs` and `heuristic.rs` and paired with a guaranteed-progress hop-distance release escape at `stagnant_swaps >= num_physical.min(12)` to prevent oscillation across heterogeneous hot/clean cuts.
+- **Qiskit `BackendV2.target` Calibration Bridge (`8b6794f`, Phase 101)**: Exact unit conversions (`t1`/`t2` `s → µs`, durations `s → ns`, `frequency` `Hz → GHz`), strict `None` preservation, faulty/disabled qubit exclusion, and `18/18` `pytest` pass (`+0.670554` `F_est` lift on noisy `12q` ring at `2.00e-16` `Statevector` error).
+- **Scheduled Idle-Window DD (`a77e16b`, Phase 102 + `v0.7.0` $O(n \log n)$ scheduling fixes)**: `XX` (`native_x=true/false`, `sv_err=0.000e0`) and `XY4` / `DD-4` (`native_x=true`: `sv_err=2.776e-16`; `native_x=false`: `sv_err=3.724e-16`) preserve exact global-phase-inclusive unitary equivalence, zero virtual-Z frame drift, zero makespan blowup, and `BoxBoundary`/terminal-`Measure`/unknown-timing guards. `AsapScheduler` received an exact $O(1)$ fast path for empty-resource/no-mutex ops and `Schedule::extend_operations` bulk reindexing; `ScheduleValidator` received an exact sorted sweep-line early break.
+- **Calibrated `12q`–`133q` Highlights (`v0.7.0` vs. Qiskit `2.6.2` O2/O3, analytical `F_est` proxy)**:
+  - Exact-verified `12q` ring (`Statevector` worst error `<= 9.04e-16`, `ADR-0001` clean ancillas): `max-fidelity` lifts `F_est` by `1.4×–56.8×` over `min-swaps` (`qaoa_6q`: `0.168 → 0.826` beating Qiskit O2 `0.784`; `qft_6q`: `0.017 → 0.688` beating Qiskit O2 `0.671`); `XY4` covers `95.2%–99.8%` of interior idle time.
+  - Heavy-Hex `27q`/`65q`/`127q`/`133q`: `max-fidelity` delivers massive `F_est` lifts over `min-swaps` on `hh27_island_12q` (`1.42e-5 → 5.19e-2`), `hh65` (`5.32e-70 → 4.57e-67`), `hh127` (`5.20e-259 → 2.18e-215`), and `hh133` Heron (`1.23e-120 → 1.84e-110`); `XY4` covers `99.8%–99.9%` of interior idle time across all sizes. Honest remaining gap: Qiskit O2/O3 still achieve fewer 2Q gates, lower depth, and higher `F_est` on full-width Heavy-Hex layered circuits (`hh27`/`hh65`/`hh127`/`hh133`).
+  - Phase 70 uncalibrated regression (`18/18` `< 1e-12`, all `estimated_fidelity is None`): exact `293 CX / d 601` (`B=1`) and `266 CX / d 597` (`B=4 + score_after_kak`).

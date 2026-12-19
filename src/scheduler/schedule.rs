@@ -283,6 +283,17 @@ impl Schedule {
         self.sort_and_reindex();
     }
 
+    /// Appends multiple scheduled operations in bulk, sorting and reindexing once in $O(n \log n)$.
+    pub fn extend_operations(&mut self, ops: impl IntoIterator<Item = ScheduledOperation>) {
+        for op in ops {
+            if op.end_time > self.makespan {
+                self.makespan = op.end_time;
+            }
+            self.operations.push(op);
+        }
+        self.sort_and_reindex();
+    }
+
     /// Sorts operations deterministically by `(start_time, end_time, sequence_number, id)` and rebuilds index.
     fn sort_and_reindex(&mut self) {
         self.operations.sort_by(|a, b| {

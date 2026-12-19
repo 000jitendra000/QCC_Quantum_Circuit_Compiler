@@ -484,6 +484,7 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
     let mut remaining_ops = indexed.num_ops;
     let mut iterations = 0usize;
     let mut swaps_inserted = 0usize;
+    let mut stagnant_swaps = 0usize;
 
     let decay_delta = config.heuristic_config.decay_delta;
     let lookahead_weight = config.heuristic_config.lookahead_weight;
@@ -549,6 +550,7 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
             remove_sorted_u32(&mut scratch.ready_2q, slot);
             advance_slot_only(slot as usize, indexed, &mut scratch);
             scratch.decay.fill(1.0);
+            stagnant_swaps = 0;
             continue;
         }
 
@@ -587,6 +589,7 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
                 remove_sorted_u32(&mut scratch.ready_2q, slot);
                 advance_slot_only(slot as usize, indexed, &mut scratch);
                 scratch.decay.fill(1.0);
+                stagnant_swaps = 0;
                 continue;
             } else {
                 let op_name = circuit
@@ -677,107 +680,159 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
             });
         }
 
-        // Build extended lookahead pairs with zero SabreFrontier clones via epoch-stamped scratch.
-        build_lookahead_zero_clone(indexed, &mut scratch, &config.lookahead_config);
+        // Guaranteed-progress release escape when fidelity-weighted SABRE stagnates across a hot cut.
+        let escape_cand = if let Some(fmat) = fidelity_distances {
+            if stagnant_swaps >= num_physical.min(12) && !scratch.front_pairs.is_empty() {
+                let target_pair = scratch
+                    .front_pairs
+                    .iter()
+                    .copied()
+                    .min_by_key(|&(p1, p2)| (cache.distance_or_penalty(p1, p2), p1, p2))
+                    .expect("front_pairs non-empty");
+                let cur_d = cache.distance_or_penalty(target_pair.0, target_pair.1);
+                let mut best_esc: Option<(usize, f64, usize, usize)> = None;
+                for &(u, v) in &scratch.cand_list {
+                    let mp1 = apply_virtual_swap(target_pair.0, u, v);
+                    let mp2 = apply_virtual_swap(target_pair.1, u, v);
+                    let nd = cache.distance_or_penalty(mp1, mp2);
+                    if nd < cur_d {
+                        let sw = fmat.swap_edge_weight(
+                            PhysicalQubitId::new(u as u32),
+                            PhysicalQubitId::new(v as u32),
+                        );
+                        let sw_eff = if sw.is_finite() { sw } else { 1.0e6 };
+                        let better = match best_esc {
+                            None => true,
+                            Some((bd, bsw, bu, bv)) => {
+                                (nd, sw_eff.to_bits(), u, v) < (bd, bsw.to_bits(), bu, bv)
+                            }
+                        };
+                        if better {
+                            best_esc = Some((nd, sw_eff, u, v));
+                        }
+                    }
+                }
+                best_esc.map(|(_, _, u, v)| {
+                    CandidateSwap::new(
+                        PhysicalQubitId::new(u as u32),
+                        PhysicalQubitId::new(v as u32),
+                    )
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        let front_len = scratch.front_pairs.len() as f64;
-        let lookahead_len = scratch.lookahead_pairs.len() as f64;
+        let best_cand = if let Some(esc) = escape_cand {
+            esc
+        } else {
+            // Build extended lookahead pairs with zero SabreFrontier clones via epoch-stamped scratch.
+            build_lookahead_zero_clone(indexed, &mut scratch, &config.lookahead_config);
 
-        let mut best_score: Option<ScoreComponents> = None;
-        for &(u, v) in &scratch.cand_list {
-            let cand = CandidateSwap::new(
-                PhysicalQubitId::new(u as u32),
-                PhysicalQubitId::new(v as u32),
-            );
-            let (front_cost, lookahead_cost, swap_edge_cost) =
-                if let Some(fmat) = fidelity_distances {
-                    const FID_PENALTY: f64 = 1.0e6;
-                    let fc = if scratch.front_pairs.is_empty() {
-                        0.0
+            let front_len = scratch.front_pairs.len() as f64;
+            let lookahead_len = scratch.lookahead_pairs.len() as f64;
+
+            let mut best_score: Option<ScoreComponents> = None;
+            for &(u, v) in &scratch.cand_list {
+                let cand = CandidateSwap::new(
+                    PhysicalQubitId::new(u as u32),
+                    PhysicalQubitId::new(v as u32),
+                );
+                let (front_cost, lookahead_cost, swap_edge_cost) =
+                    if let Some(fmat) = fidelity_distances {
+                        const FID_PENALTY: f64 = 1.0e6;
+                        let fc = if scratch.front_pairs.is_empty() {
+                            0.0
+                        } else {
+                            let mut f_sum = 0.0f64;
+                            for &(p1, p2) in &scratch.front_pairs {
+                                let mp1 = apply_virtual_swap(p1, u, v);
+                                let mp2 = apply_virtual_swap(p2, u, v);
+                                let d = fmat.distance(
+                                    PhysicalQubitId::new(mp1 as u32),
+                                    PhysicalQubitId::new(mp2 as u32),
+                                );
+                                f_sum += if d.is_finite() { d } else { FID_PENALTY };
+                            }
+                            f_sum / front_len
+                        };
+                        let lc = if scratch.lookahead_pairs.is_empty() {
+                            0.0
+                        } else {
+                            let mut e_sum = 0.0f64;
+                            for &(p1, p2) in &scratch.lookahead_pairs {
+                                let mp1 = apply_virtual_swap(p1, u, v);
+                                let mp2 = apply_virtual_swap(p2, u, v);
+                                let d = fmat.distance(
+                                    PhysicalQubitId::new(mp1 as u32),
+                                    PhysicalQubitId::new(mp2 as u32),
+                                );
+                                e_sum += if d.is_finite() { d } else { FID_PENALTY };
+                            }
+                            e_sum / lookahead_len
+                        };
+                        let sw = fmat.swap_edge_weight(cand.u, cand.v);
+                        let sw_eff = if sw.is_finite() {
+                            sw / (front_len.max(1.0) * 4.0)
+                        } else {
+                            FID_PENALTY
+                        };
+                        (fc, lc, sw_eff)
                     } else {
-                        let mut f_sum = 0.0f64;
+                        let mut f_sum = 0usize;
                         for &(p1, p2) in &scratch.front_pairs {
                             let mp1 = apply_virtual_swap(p1, u, v);
                             let mp2 = apply_virtual_swap(p2, u, v);
-                            let d = fmat.distance(
-                                PhysicalQubitId::new(mp1 as u32),
-                                PhysicalQubitId::new(mp2 as u32),
-                            );
-                            f_sum += if d.is_finite() { d } else { FID_PENALTY };
+                            f_sum += cache.distance_or_penalty(mp1, mp2);
                         }
-                        f_sum / front_len
-                    };
-                    let lc = if scratch.lookahead_pairs.is_empty() {
-                        0.0
-                    } else {
-                        let mut e_sum = 0.0f64;
+                        let fc = if scratch.front_pairs.is_empty() {
+                            0.0
+                        } else {
+                            f_sum as f64 / front_len
+                        };
+
+                        let mut e_sum = 0usize;
                         for &(p1, p2) in &scratch.lookahead_pairs {
                             let mp1 = apply_virtual_swap(p1, u, v);
                             let mp2 = apply_virtual_swap(p2, u, v);
-                            let d = fmat.distance(
-                                PhysicalQubitId::new(mp1 as u32),
-                                PhysicalQubitId::new(mp2 as u32),
-                            );
-                            e_sum += if d.is_finite() { d } else { FID_PENALTY };
+                            e_sum += cache.distance_or_penalty(mp1, mp2);
                         }
-                        e_sum / lookahead_len
-                    };
-                    let sw = fmat.swap_edge_weight(cand.u, cand.v);
-                    let sw_eff = if sw.is_finite() { sw } else { FID_PENALTY };
-                    (fc, lc, sw_eff)
-                } else {
-                    let mut f_sum = 0usize;
-                    for &(p1, p2) in &scratch.front_pairs {
-                        let mp1 = apply_virtual_swap(p1, u, v);
-                        let mp2 = apply_virtual_swap(p2, u, v);
-                        f_sum += cache.distance_or_penalty(mp1, mp2);
-                    }
-                    let fc = if scratch.front_pairs.is_empty() {
-                        0.0
-                    } else {
-                        f_sum as f64 / front_len
+                        let lc = if scratch.lookahead_pairs.is_empty() {
+                            0.0
+                        } else {
+                            e_sum as f64 / lookahead_len
+                        };
+                        (fc, lc, 0.0)
                     };
 
-                    let mut e_sum = 0usize;
-                    for &(p1, p2) in &scratch.lookahead_pairs {
-                        let mp1 = apply_virtual_swap(p1, u, v);
-                        let mp2 = apply_virtual_swap(p2, u, v);
-                        e_sum += cache.distance_or_penalty(mp1, mp2);
-                    }
-                    let lc = if scratch.lookahead_pairs.is_empty() {
-                        0.0
-                    } else {
-                        e_sum as f64 / lookahead_len
-                    };
-                    (fc, lc, 0.0)
+                let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
+                let basic_cost = front_cost + weighted_lookahead_cost + swap_edge_cost;
+                let decay_factor = scratch.decay[u].max(scratch.decay[v]);
+                let total_score = decay_factor * basic_cost;
+
+                let sc = ScoreComponents::new(
+                    cand,
+                    front_cost,
+                    lookahead_cost,
+                    lookahead_weight,
+                    weighted_lookahead_cost,
+                    basic_cost,
+                    decay_factor,
+                    total_score,
+                );
+
+                let take = match &best_score {
+                    None => true,
+                    Some(curr) => sc.cmp_deterministic_with_seed(curr, seed).is_lt(),
                 };
-
-            let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
-            let basic_cost = front_cost + weighted_lookahead_cost + swap_edge_cost;
-            let decay_factor = scratch.decay[u].max(scratch.decay[v]);
-            let total_score = decay_factor * basic_cost;
-
-            let sc = ScoreComponents::new(
-                cand,
-                front_cost,
-                lookahead_cost,
-                lookahead_weight,
-                weighted_lookahead_cost,
-                basic_cost,
-                decay_factor,
-                total_score,
-            );
-
-            let take = match &best_score {
-                None => true,
-                Some(curr) => sc.cmp_deterministic_with_seed(curr, seed).is_lt(),
-            };
-            if take {
-                best_score = Some(sc);
+                if take {
+                    best_score = Some(sc);
+                }
             }
-        }
-
-        let best_cand = best_score.expect("non-empty candidate list").candidate;
+            best_score.expect("non-empty candidate list").candidate
+        };
         let bu = best_cand.u.index();
         let bv = best_cand.v.index();
         let caused_by_slot = scratch.ready_2q.first().copied();
@@ -791,6 +846,7 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
             step: swaps_inserted,
         });
         swaps_inserted += 1;
+        stagnant_swaps += 1;
     }
 
     circuit_layout.commit_final();
