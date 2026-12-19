@@ -41,3 +41,7 @@ harness = false
 [[bench]]
 name = "routing"
 harness = false
+
+[[bench]]
+name = "v4_s01_baseline"
+harness = false
