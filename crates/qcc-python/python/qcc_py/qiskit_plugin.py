@@ -567,6 +567,9 @@ class QccTranspilePass(TransformationPass):
         target_preset: str | None = None,
         calibration: Mapping[str, Any] | None = None,
         dd_sequence: str | None = None,
+        enable_phase_polynomial: bool | None = None,
+        enable_pauli_network: bool | None = None,
+        enable_zx_opt: bool | None = None,
     ) -> None:
         super().__init__()
         self.coupling_map = coupling_map
@@ -587,6 +590,9 @@ class QccTranspilePass(TransformationPass):
         self.target_preset = target_preset
         self.calibration = calibration
         self.dd_sequence = dd_sequence
+        self.enable_phase_polynomial = enable_phase_polynomial
+        self.enable_pauli_network = enable_pauli_network
+        self.enable_zx_opt = enable_zx_opt
         self.last_result: BatchedCompileResult | CompiledCircuitResult | None = None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
@@ -649,6 +655,9 @@ class QccTranspilePass(TransformationPass):
                 target_preset=self.target_preset,
                 calibration=effective_calibration,
                 dd_sequence=self.dd_sequence,
+                enable_phase_polynomial=self.enable_phase_polynomial,
+                enable_pauli_network=self.enable_pauli_network,
+                enable_zx_opt=self.enable_zx_opt,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
@@ -720,6 +729,9 @@ def compile_with_qcc(
     target_preset: str | None = None,
     calibration: Mapping[str, Any] | None = None,
     dd_sequence: str | None = None,
+    enable_phase_polynomial: bool | None = None,
+    enable_pauli_network: bool | None = None,
+    enable_zx_opt: bool | None = None,
 ) -> QuantumCircuit:
     """Compile a Qiskit QuantumCircuit in-memory using QCC via batched PyO3 FFI."""
     qcc_pass = QccTranspilePass(
@@ -740,6 +752,9 @@ def compile_with_qcc(
         target_preset=target_preset,
         calibration=calibration,
         dd_sequence=dd_sequence,
+        enable_phase_polynomial=enable_phase_polynomial,
+        enable_pauli_network=enable_pauli_network,
+        enable_zx_opt=enable_zx_opt,
     )
     pm = PassManager([qcc_pass])
     return pm.run(circuit)

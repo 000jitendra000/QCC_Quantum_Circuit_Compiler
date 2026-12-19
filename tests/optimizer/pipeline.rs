@@ -876,13 +876,13 @@ fn test_exact_optimization_level_pass_sequences() {
         assert_eq!(report.passes[5].pass_id.0, "inverse_cancellation");
     }
 
-    // Level O3: exactly 7 passes per iteration (commutation_reorder first)
+    // Level O3: 7 local passes + 3 cost-gated non-local passes (ADR-0011, V4-S04.P108)
     {
         let mut c = make_circuit();
         let pipeline = OptimizerPipeline::for_level(OptimizationLevel::O3);
         let report = pipeline.optimize(&mut c).unwrap();
         assert_eq!(report.termination, PipelineTermination::Converged);
-        assert_eq!(report.passes.len(), 7);
+        assert_eq!(report.passes.len(), 10);
         assert_eq!(report.passes[0].pass_id.0, "commutation_reorder");
         assert_eq!(report.passes[1].pass_id.0, "identity_elimination");
         assert_eq!(report.passes[2].pass_id.0, "inverse_cancellation");
@@ -890,5 +890,8 @@ fn test_exact_optimization_level_pass_sequences() {
         assert_eq!(report.passes[4].pass_id.0, "one_qubit_fusion");
         assert_eq!(report.passes[5].pass_id.0, "identity_elimination");
         assert_eq!(report.passes[6].pass_id.0, "inverse_cancellation");
+        assert_eq!(report.passes[7].pass_id.0, "phase_polynomial");
+        assert_eq!(report.passes[8].pass_id.0, "pauli_network");
+        assert_eq!(report.passes[9].pass_id.0, "zx_simplify");
     }
 }

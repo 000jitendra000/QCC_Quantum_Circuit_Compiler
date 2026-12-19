@@ -97,6 +97,12 @@ pub struct CompileOptions {
     pub routing_objective: Option<String>,
     /// Optional worker thread count for parallel routing and placement (`None` = auto, `Some(1)` = sequential).
     pub threads: Option<usize>,
+    /// Optional override for `PhasePolynomialPass` (`None` = follow `opt_level`).
+    pub enable_phase_polynomial: Option<bool>,
+    /// Optional override for `PauliNetworkPass` (`None` = follow `opt_level`).
+    pub enable_pauli_network: Option<bool>,
+    /// Optional override for `ZxSimplifyPass` (`None` = follow `opt_level`).
+    pub enable_zx_opt: Option<bool>,
     /// Optional dynamical decoupling sequence (`"none"`, `"xx"`, `"xy4"`).
     pub dd_sequence: Option<String>,
 }
@@ -131,6 +137,9 @@ impl Default for CompileOptions {
             routing_candidates: 1,
             routing_objective: None,
             threads: None,
+            enable_phase_polynomial: None,
+            enable_pauli_network: None,
+            enable_zx_opt: None,
             dd_sequence: None,
         }
     }
@@ -152,6 +161,9 @@ pub fn print_compile_help() {
     println!("      --measure-syntax <SYN>   Measurement syntax: 'assign' (default) or 'arrow'");
     println!("  -b, --bind <NAME=VAL>        Bind parameter symbol to a numerical value");
     println!("  -O, --opt-level <LEVEL>      Optimization level: '0', '1', '2' (default), '3'");
+    println!("      --[no-]phase-poly        Override PhasePolynomialPass (default: on in O3)");
+    println!("      --[no-]pauli-network     Override PauliNetworkPass (default: on in O3)");
+    println!("      --[no-]zx-opt            Override ZxSimplifyPass (default: on in O3)");
     println!(
         "      --threads <N>            Worker threads for parallel routing/placement ('1' = sequential, default: auto)"
     );
@@ -745,6 +757,24 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
             "--enable-commutative-cancellation" => {
                 opts.enable_commutative_cancellation = true;
             }
+            "--phase-poly" => {
+                opts.enable_phase_polynomial = Some(true);
+            }
+            "--no-phase-poly" => {
+                opts.enable_phase_polynomial = Some(false);
+            }
+            "--pauli-network" => {
+                opts.enable_pauli_network = Some(true);
+            }
+            "--no-pauli-network" => {
+                opts.enable_pauli_network = Some(false);
+            }
+            "--zx-opt" => {
+                opts.enable_zx_opt = Some(true);
+            }
+            "--no-zx-opt" => {
+                opts.enable_zx_opt = Some(false);
+            }
             "--elide-swaps" => {
                 opts.elide_swaps = true;
             }
@@ -1004,6 +1034,15 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             if opts.enable_commutative_cancellation {
                 compiler_config.optimization.enable_commutative_cancellation = true;
             }
+            if let Some(v) = opts.enable_phase_polynomial {
+                compiler_config.optimization.enable_phase_polynomial = v;
+            }
+            if let Some(v) = opts.enable_pauli_network {
+                compiler_config.optimization.enable_pauli_network = v;
+            }
+            if let Some(v) = opts.enable_zx_opt {
+                compiler_config.optimization.enable_zx_opt = v;
+            }
             compiler_config.elide_swaps = opts.elide_swaps;
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
@@ -1106,7 +1145,10 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                 || opts.inspect_pass.is_some()
                 || opts.pass_summary
                 || opts.opt_level != OptimizationLevel::O2
-                || opts.enable_commutative_cancellation;
+                || opts.enable_commutative_cancellation
+                || opts.enable_phase_polynomial == Some(true)
+                || opts.enable_pauli_network == Some(true)
+                || opts.enable_zx_opt == Some(true);
 
             if needs_optimizer {
                 let mut opt_circuit = circuit.clone();
@@ -1114,6 +1156,15 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                     OptimizerConfig::new(opts.opt_level).with_diagnostics(diag_cfg.clone());
                 if opts.enable_commutative_cancellation {
                     opt_config.enable_commutative_cancellation = true;
+                }
+                if let Some(v) = opts.enable_phase_polynomial {
+                    opt_config.enable_phase_polynomial = v;
+                }
+                if let Some(v) = opts.enable_pauli_network {
+                    opt_config.enable_pauli_network = v;
+                }
+                if let Some(v) = opts.enable_zx_opt {
+                    opt_config.enable_zx_opt = v;
                 }
                 let optimizer = OptimizerPipeline::new(opt_config);
                 let mut opt_context = PassContext::new();

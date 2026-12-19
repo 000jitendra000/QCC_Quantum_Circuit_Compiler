@@ -25,9 +25,12 @@ use crate::optimizer::passes::commutative_cancellation::{
 };
 use crate::optimizer::passes::identity::{IdentityEliminationConfig, IdentityEliminationPass};
 use crate::optimizer::passes::one_qubit_fusion::{OneQubitFusionConfig, OneQubitFusionPass};
+use crate::optimizer::passes::pauli_network::{PauliNetworkConfig, PauliNetworkPass};
+use crate::optimizer::passes::phase_polynomial::{PhasePolynomialConfig, PhasePolynomialPass};
 use crate::optimizer::passes::rotation_merge::{
     RotationMergeConfig, RotationMergePass, SymbolicMergePolicy,
 };
+use crate::optimizer::passes::zx_simplify::{ZxSimplifyConfig, ZxSimplifyPass};
 use crate::optimizer::report::{
     CircuitMetrics, OptimizerReport, PassExecutionReport, PipelineTermination,
 };
@@ -411,6 +414,55 @@ impl OptimizerPipeline {
             if !any_modified_in_iteration {
                 termination = PipelineTermination::Converged;
                 break;
+            }
+        }
+
+        // Non-local algebraic stage (enabled by default in O3; all false in O0–O2 for byte-identical behavior).
+        let mut nonlocal_passes = self.build_nonlocal_passes();
+        if !nonlocal_passes.is_empty() {
+            let mut any_nonlocal_modified = false;
+            for pass in nonlocal_passes.iter_mut() {
+                total_passes_executed += 1;
+                let report = self.execute_single_pass(
+                    pass.as_mut(),
+                    circuit,
+                    context,
+                    iteration + 1,
+                    step_index,
+                    current_metrics,
+                    &mut total_duration_ns,
+                    &mut diagnostic_reports,
+                )?;
+                current_metrics = report.final_metrics.clone();
+                if report.modified {
+                    any_nonlocal_modified = true;
+                    total_passes_modified += 1;
+                }
+                reports.push(report);
+                step_index += 1;
+            }
+
+            if any_nonlocal_modified {
+                let mut trailing_passes = self.build_trailing_peephole_passes();
+                for pass in trailing_passes.iter_mut() {
+                    total_passes_executed += 1;
+                    let report = self.execute_single_pass(
+                        pass.as_mut(),
+                        circuit,
+                        context,
+                        iteration + 1,
+                        step_index,
+                        current_metrics,
+                        &mut total_duration_ns,
+                        &mut diagnostic_reports,
+                    )?;
+                    current_metrics = report.final_metrics.clone();
+                    if report.modified {
+                        total_passes_modified += 1;
+                    }
+                    reports.push(report);
+                    step_index += 1;
+                }
             }
         }
 
@@ -879,6 +931,72 @@ impl OptimizerPipeline {
             }
         }
 
+        passes
+    }
+
+    fn build_nonlocal_passes(&self) -> Vec<Box<dyn CompilerPass>> {
+        let mut passes: Vec<Box<dyn CompilerPass>> = Vec::new();
+        if self.config.enable_phase_polynomial {
+            passes.push(Box::new(PhasePolynomialPass::with_config(
+                PhasePolynomialConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+            )));
+        }
+        if self.config.enable_pauli_network {
+            passes.push(Box::new(PauliNetworkPass::with_config(
+                PauliNetworkConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+            )));
+        }
+        if self.config.enable_zx_opt {
+            passes.push(Box::new(ZxSimplifyPass::with_config(
+                ZxSimplifyConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+            )));
+        }
+        passes
+    }
+
+    fn build_trailing_peephole_passes(&self) -> Vec<Box<dyn CompilerPass>> {
+        let mut passes: Vec<Box<dyn CompilerPass>> = Vec::new();
+        passes.push(Box::new(InverseCancellationPass::with_config(
+            InverseCancellationConfig {
+                tolerance: self.config.tolerance,
+                symbol_env: self.config.symbol_env.clone(),
+                ..Default::default()
+            },
+        )));
+        passes.push(Box::new(RotationMergePass::with_config(
+            RotationMergeConfig {
+                tolerance: self.config.tolerance,
+                symbol_env: self.config.symbol_env.clone(),
+                symbolic_policy: SymbolicMergePolicy::PreserveUnresolved,
+                ..Default::default()
+            },
+        )));
+        passes.push(Box::new(IdentityEliminationPass::with_config(
+            IdentityEliminationConfig {
+                tolerance: self.config.tolerance,
+                eliminate_two_pi_rotations: true,
+                symbol_env: self.config.symbol_env.clone(),
+            },
+        )));
+        if self.config.enable_commutative_cancellation {
+            passes.push(Box::new(CommutativeTwoQubitCancellationPass::with_config(
+                CommutativeCancellationConfig {
+                    symbol_env: self.config.symbol_env.clone(),
+                    ..Default::default()
+                },
+            )));
+        }
+        if self.config.one_qubit_fusion {
+            passes.push(Box::new(OneQubitFusionPass::with_config(
+                OneQubitFusionConfig {
+                    tolerance: self.config.tolerance,
+                    symbol_env: self.config.symbol_env.clone(),
+                    min_window_size: 2,
+                    eliminate_identities: true,
+                    ..Default::default()
+                },
+            )));
+        }
         passes
     }
 }

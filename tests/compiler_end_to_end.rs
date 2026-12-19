@@ -20,3 +20,6 @@ mod acceptance;
 
 #[path = "compiler/post_kak_scoring.rs"]
 mod post_kak_scoring;
+
+#[path = "compiler/o3_nonlocal.rs"]
+mod o3_nonlocal;

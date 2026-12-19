@@ -2248,3 +2248,54 @@ fn test_cli_max_fidelity_fails_closed_on_uncalibrated_target() {
 
     let _ = fs::remove_file(input_path);
 }
+
+#[test]
+fn test_compile_o3_flag_and_nonlocal_diagnostics() {
+    let dir = std::env::temp_dir();
+    let input_path = dir.join("qcc_cli_o3_test.qasm");
+    let report_path = dir.join("qcc_cli_o3_report.json");
+    let qasm = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+h q[0]; h q[1]; cx q[1], q[0]; rz(0.3) q[0]; cx q[1], q[0]; h q[0]; h q[1];
+cx q[1], q[0]; rz(0.5) q[0]; cx q[1], q[0];
+h q[0]; h q[1]; cx q[1], q[0]; rz(0.7) q[0]; cx q[1], q[0]; h q[0]; h q[1];
+cx q[1], q[0]; rz(-0.5) q[0]; cx q[1], q[0];
+"#;
+    fs::write(&input_path, qasm).expect("write qasm");
+
+    let out = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            "-O3",
+            "--target",
+            "linear",
+            "--pass-report",
+            report_path.to_str().unwrap(),
+            input_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run qcc compile -O3");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = fs::read_to_string(&report_path).expect("read pass report");
+    assert!(report.contains("phase_polynomial"));
+    assert!(report.contains("pauli_network"));
+    assert!(report.contains("zx_simplify"));
+
+    let help = Command::new(QCC_BIN)
+        .args(["compile", "--help"])
+        .output()
+        .expect("compile --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--[no-]phase-poly"));
+    assert!(help_text.contains("--[no-]pauli-network"));
+    assert!(help_text.contains("--[no-]zx-opt"));
+
+    let _ = fs::remove_file(input_path);
+    let _ = fs::remove_file(report_path);
+}

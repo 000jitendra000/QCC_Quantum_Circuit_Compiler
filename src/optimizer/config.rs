@@ -18,7 +18,8 @@ pub enum OptimizationLevel {
     O2,
     /// O3: Aggressive logical optimization. Fixed-point loop including DAG-aware commutation reordering
     /// (`ReorderStrategy::ExposeOpportunities`), identity elimination, inverse cancellation,
-    /// rotation merging, and single-qubit fusion.
+    /// rotation merging, and single-qubit fusion, followed by cost-gated non-local passes
+    /// (`PhasePolynomialPass` -> `PauliNetworkPass` -> `ZxSimplifyPass`) and trailing local cleanup.
     O3,
 }
 
@@ -74,6 +75,15 @@ pub struct OptimizerConfig {
     /// Whether logical SWAP operations are elided into output wire permutations (ADR-0006).
     /// Defaults to `true` following WP3 benchmark evidence (-48 CX at B=1, 0 regressions, 100% oracle pass).
     pub elide_swaps: bool,
+    /// Whether cost-gated `PhasePolynomialPass` (`GraySynth` + `PMH`) runs (`ADR-0011`, `V4-S04.P108`).
+    /// Defaults to `false` in `O0`–`O2`, `true` in `O3`.
+    pub enable_phase_polynomial: bool,
+    /// Whether cost-gated `PauliNetworkPass` runs (`ADR-0011`, `V4-S04.P108`).
+    /// Defaults to `false` in `O0`–`O2`, `true` in `O3`.
+    pub enable_pauli_network: bool,
+    /// Whether cost-gated `ZxSimplifyPass` runs (`ADR-0011`, `V4-S04.P108`).
+    /// Defaults to `false` in `O0`–`O2`, `true` in `O3`.
+    pub enable_zx_opt: bool,
     /// Configuration for per-pass diagnostic instrumentation and audit reporting.
     pub diagnostics: PassDiagnosticConfig,
 }
@@ -93,6 +103,9 @@ impl Default for OptimizerConfig {
             one_qubit_fusion: true,
             enable_commutative_cancellation: false,
             elide_swaps: true,
+            enable_phase_polynomial: false,
+            enable_pauli_network: false,
+            enable_zx_opt: false,
             diagnostics: PassDiagnosticConfig::default(),
         }
     }
@@ -106,9 +119,13 @@ impl OptimizerConfig {
             OptimizationLevel::O1 => 1,
             OptimizationLevel::O2 | OptimizationLevel::O3 => DEFAULT_MAX_OPTIMIZATION_ITERATIONS,
         };
+        let nonlocal = level == OptimizationLevel::O3;
         Self {
             level,
             max_iterations,
+            enable_phase_polynomial: nonlocal,
+            enable_pauli_network: nonlocal,
+            enable_zx_opt: nonlocal,
             ..Default::default()
         }
     }
@@ -118,9 +135,34 @@ impl OptimizerConfig {
         self.level = level;
         if level == OptimizationLevel::O0 {
             self.max_iterations = 0;
+            self.enable_phase_polynomial = false;
+            self.enable_pauli_network = false;
+            self.enable_zx_opt = false;
         } else if level == OptimizationLevel::O1 {
             self.max_iterations = 1;
+        } else if level == OptimizationLevel::O3 {
+            self.enable_phase_polynomial = true;
+            self.enable_pauli_network = true;
+            self.enable_zx_opt = true;
         }
+        self
+    }
+
+    /// Enables or disables `PhasePolynomialPass`.
+    pub fn with_phase_polynomial(mut self, enabled: bool) -> Self {
+        self.enable_phase_polynomial = enabled;
+        self
+    }
+
+    /// Enables or disables `PauliNetworkPass`.
+    pub fn with_pauli_network(mut self, enabled: bool) -> Self {
+        self.enable_pauli_network = enabled;
+        self
+    }
+
+    /// Enables or disables `ZxSimplifyPass`.
+    pub fn with_zx_opt(mut self, enabled: bool) -> Self {
+        self.enable_zx_opt = enabled;
         self
     }
 

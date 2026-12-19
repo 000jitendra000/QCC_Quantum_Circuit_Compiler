@@ -472,6 +472,9 @@ fn build_compiler_config(
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
+    enable_phase_polynomial: Option<bool>,
+    enable_pauli_network: Option<bool>,
+    enable_zx_opt: Option<bool>,
 ) -> PyResult<CompilerConfig> {
     let level = parse_opt_level(opt_level)?;
     if routing_candidates == 0 {
@@ -498,6 +501,15 @@ fn build_compiler_config(
     cfg.vf2_post_layout = vf2_post_layout;
     cfg.score_after_kak = score_after_kak;
     cfg.post_kak_top_k = post_kak_top_k;
+    if let Some(v) = enable_phase_polynomial {
+        cfg.optimization.enable_phase_polynomial = v;
+    }
+    if let Some(v) = enable_pauli_network {
+        cfg.optimization.enable_pauli_network = v;
+    }
+    if let Some(v) = enable_zx_opt {
+        cfg.optimization.enable_zx_opt = v;
+    }
 
     if routing_candidates > 1 {
         let objective = parse_routing_objective(routing_objective)?;
@@ -999,6 +1011,9 @@ fn extract_compiled_result(
     target_preset = None,
     calibration = None,
     dd_sequence = None,
+    enable_phase_polynomial = None,
+    enable_pauli_network = None,
+    enable_zx_opt = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
@@ -1025,6 +1040,9 @@ fn compile_circuit(
     target_preset: Option<&str>,
     calibration: Option<&Bound<'_, PyAny>>,
     dd_sequence: Option<&str>,
+    enable_phase_polynomial: Option<bool>,
+    enable_pauli_network: Option<bool>,
+    enable_zx_opt: Option<bool>,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -1072,6 +1090,9 @@ fn compile_circuit(
         vf2_post_layout,
         score_after_kak,
         post_kak_top_k,
+        enable_phase_polynomial,
+        enable_pauli_network,
+        enable_zx_opt,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 
@@ -1364,6 +1385,9 @@ fn compile_circuit(
     post_kak_top_k = 4,
     calibration = None,
     dd_sequence = None,
+    enable_phase_polynomial = None,
+    enable_pauli_network = None,
+    enable_zx_opt = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_qasm(
@@ -1386,6 +1410,9 @@ fn compile_qasm(
     post_kak_top_k: usize,
     calibration: Option<&Bound<'_, PyAny>>,
     dd_sequence: Option<&str>,
+    enable_phase_polynomial: Option<bool>,
+    enable_pauli_network: Option<bool>,
+    enable_zx_opt: Option<bool>,
 ) -> PyResult<(String, CompiledCircuitResult)> {
     let dd_seq = parse_dd_sequence(dd_sequence)?;
     let lower_res = lower_qasm_str(qasm_source, Some("py_qasm"), None);
@@ -1432,6 +1459,9 @@ fn compile_qasm(
         vf2_post_layout,
         score_after_kak,
         post_kak_top_k,
+        enable_phase_polynomial,
+        enable_pauli_network,
+        enable_zx_opt,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target_obj, dd_seq);
     apply_non_unitary_routing_policy(&mut cfg, is_circuit_non_unitary);
@@ -1962,6 +1992,9 @@ fn extract_batched_result(
     target_preset = None,
     calibration = None,
     dd_sequence = None,
+    enable_phase_polynomial = None,
+    enable_pauli_network = None,
+    enable_zx_opt = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit_batched(
@@ -1994,6 +2027,9 @@ fn compile_circuit_batched(
     target_preset: Option<&str>,
     calibration: Option<&Bound<'_, PyAny>>,
     dd_sequence: Option<&str>,
+    enable_phase_polynomial: Option<bool>,
+    enable_pauli_network: Option<bool>,
+    enable_zx_opt: Option<bool>,
 ) -> PyResult<BatchedCompileResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -2051,6 +2087,9 @@ fn compile_circuit_batched(
         vf2_post_layout,
         score_after_kak,
         post_kak_top_k,
+        enable_phase_polynomial,
+        enable_pauli_network,
+        enable_zx_opt,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 

@@ -766,3 +766,41 @@ def test_heavy_hex_133_fractional_in_process_smoke():
         f"rzz={res.rzz_count}, cz={res.cz_count}, cx={res.cx_count}, "
         f"rx={counts.get('rx', 0)}, gates={res.gate_count}, depth={res.depth}"
     )
+
+
+def test_o3_nonlocal_compilation_and_statevector_equivalence():
+    qc = QuantumCircuit(3)
+    # XX(0,1,0.3), ZZ(0,1,0.5), XX(0,1,0.7), ZZ(0,1,-0.5)
+    qc.h([0, 1])
+    qc.cx(1, 0)
+    qc.rz(0.3, 0)
+    qc.cx(1, 0)
+    qc.h([0, 1])
+    qc.cx(1, 0)
+    qc.rz(0.5, 0)
+    qc.cx(1, 0)
+    qc.h([0, 1])
+    qc.cx(1, 0)
+    qc.rz(0.7, 0)
+    qc.cx(1, 0)
+    qc.h([0, 1])
+    qc.cx(1, 0)
+    qc.rz(-0.5, 0)
+    qc.cx(1, 0)
+    qc.cx(1, 2)
+    qc.rz(0.4, 2)
+    qc.cx(1, 2)
+
+    cmap = CouplingMap.from_line(4)  # 1 spare ancilla (ADR-0001 clean-ancilla check)
+    t_o2 = compile_with_qcc(qc, coupling_map=cmap, opt_level=2)
+    t_o3 = compile_with_qcc(qc, coupling_map=cmap, opt_level=3)
+    t_o2_nokak = compile_with_qcc(qc, coupling_map=cmap, opt_level=2, kak_resynthesis=False)
+    t_o3_nokak = compile_with_qcc(qc, coupling_map=cmap, opt_level=3, kak_resynthesis=False)
+
+    _assert_unitary_statevector_equiv(qc, t_o2, tol=1e-12)
+    _assert_unitary_statevector_equiv(qc, t_o3, tol=1e-12)
+    _assert_unitary_statevector_equiv(qc, t_o2_nokak, tol=1e-12)
+    _assert_unitary_statevector_equiv(qc, t_o3_nokak, tol=1e-12)
+    assert t_o3.count_ops().get("cx", 0) <= t_o2.count_ops().get("cx", 0)
+    assert sum(t_o3.count_ops().values()) < sum(t_o2.count_ops().values())
+    assert t_o3_nokak.count_ops().get("cx", 0) < t_o2_nokak.count_ops().get("cx", 0)
