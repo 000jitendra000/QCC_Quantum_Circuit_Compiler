@@ -21,8 +21,14 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.6.0`** (`qcc 0.6.0` Rust crate & CLI + isolated `qcc-py 0.6.0` PyO3/Qiskit plugin — Stage `V4-S01` complete)
-- **What's New in `v0.6.0` (Roadmap v4.0 Stage `V4-S01`, Phases 86–91)**:
+- **Current Release**: **`v0.6.5`** (`qcc 0.6.5` Rust crate & CLI + isolated `qcc-py 0.6.5` PyO3/Qiskit plugin — Stage `V4-S02` complete)
+- **What's New in `v0.6.5` (Roadmap v4.0 Stage `V4-S02`, Phases 92–97)**:
+  - **Bounded `ParameterDomain::Interval` & Heron `133q`/`156q` Topologies (`c634f68`, [`ADR-0009`](./docs/decisions/ADR-0009-fractional-native-kak.md))**: Freezes canonical $R_{ZZ}(\theta) = \exp(-i\frac{\theta}{2} Z\otimes Z)$ matrix/simulation (preserving `GateCatalog::lookup("rzz").is_none()`), adds fail-closed `Interval` legality (`T0008`, including rejecting unresolved symbolic params on bounded ops), and ships uncalibrated `heavy_hex_133` (`133q`, `150` edges), `heavy_hex_156` (`156q`, `176` edges), their `*_fractional` variants, and `heron_line_5_fractional` (all timing/error fields strictly `None`).
+  - **Pure-Rust `CZ`-Native KAK Lowering & `CZ`-Only SWAP Routing (`507a5e0`)**: Direct `0/1/2/3-CZ` synthesis absorbing basis-change Hadamards before `RzSx` lowering (`1,000`-case $U(4)$ worst error `2.29e-15`; `-46` 1Q gates vs. naive wrapper) plus direct `CZ`-only physical SWAP expansion in SABRE.
+  - **Fractional `RZZ(θ)` Weyl-Chamber Synthesis & `(0, π/2]` Folding (`d01b0da`)**: Pure-Rust `TwoQubitNativeBasis::CzRzz` lowering (`1,000`-case $U(4)$ worst error `2.05e-15`; `500`-case 1-entangler optimal worst error `1.36e-15`) with exact angle folding (`X⊗I` flip, `π`/`2π` spinor phase, `RZZ(π/2) = e^{-iπ/4}(S⊗S)CZ`) and zero-angle snapping so every emitted `rzz(θ)` strictly satisfies `0 < θ ≤ π/2`.
+  - **Compact `SingleQubitBasis::RzSxRx` & OpenQASM 3 `rzz` Preamble (`1b1a56c`)**: Native `rx(θ)` 1Q lowering (`500`-case $U(2)$ worst error `1.27e-15`, respecting optional `[0, π]` domains), pulse-aware Stage 4.5 fusion, and automatic `gate rzz(theta) a, b { cx a, b; rz(theta) b; cx a, b; }` QASM3 preamble emission.
+  - **Heron PyO3 Bridge & Independent Fractional Oracle (`a6ce408`)**: Wires Heron presets and `OP_RZZ`/`OP_RX`/`OP_CZ` round-tripping through batched FFI in `crates/qcc-python/` (`12/12` `pytest`) and adds `tools/independent_oracle/tests/test_fractional_oracle.py` (`5/5` tests / `18/18` subtests, worst error `1.52e-15`, ancilla leakage `0.0`).
+- **Previously Shipped in `v0.6.0` (Roadmap v4.0 Stage `V4-S01`, Phases 86–91)**:
   - **Threshold-Gated `Rayon` Parallelism (`38ad71c`, default `parallel` feature)**: Parallelizes `WeightedPlacer` candidate anchor sweeps (`n >= 40 && anchors >= 80`, **`6.54×`** faster on `heavy_hex_127`: `52.21 → 7.99 ms`) and `MultiCandidateSearchRunner` (`B >= 2 && (n >= 12 || 2Q >= 32)` without cumulative budget caps, **`2.1×–2.9×`** faster at `B=4` across `12q–127q`) with bit-identical `--threads 1` vs. `--threads N` determinism and clean `--no-default-features` compilation.
   - **Deterministic `VF2Layout` & `VF2PostLayout` (`bc319dd`)**: Pure-safe-Rust bounded subgraph isomorphism (`call_limit = 50,000`, $O(V \log V + E)$ degree-sequence pre-pruning aborts dense `127q` & `K_5` in `< 5 ms` with `calls_used = 0`), exact `0`-SWAP embeddings on embeddable linear/ring/grid/Heavy-Hex subgraphs (`--vf2-layout`), and calibration-scored post-routing subgraph remapping (`--vf2-post-layout`) updating every operation plus `initial_layout`/`final_layout` (explicitly preserving `None` for uncalibrated targets).
   - **Opt-In Post-KAK Candidate Scoring (`631c448`, `--score-after-kak`)**: Re-scores the top-`K` legal multi-candidate routes *after* Stage 4/4.5 KAK consolidation and native-`RzSx` 1Q fusion, consuming the winning candidate directly with zero duplicate lowering work. On Phase 70 `B=4`, cuts **`278 → 266 CX`** (`-12 CX`, **`3 / 10 / 5` W/T/L vs. Qiskit O2's `261 CX`** — first net wins on `c0034`, `c0036`, and `c0074`).
@@ -118,6 +124,35 @@ Deterministic layered random 2Q circuits compiled on uncalibrated `{rz, sx, cx}`
   - **Batched FFI Marshaling Drop**: On `heavy_hex_127` (`~23,577` physical ops), Python+Qiskit DAG marshaling dropped from `~99.4 ms` (`v0.5.1`) to **`69.8 ms`** (`-29.8%`).
   - **Single-Candidate (`B=1`) vs. Multi-Candidate (`B=4` Rayon)**: Single-candidate `heavy_hex_127` runs serial inside `fast_route_single_pass` and `KakResynthesisPass` (`849.3 ms` rust / `919.2 ms` Python vs. `839.8 ms` Qiskit O2 — essentially parity at `1.09×` full Python). With `B=4`, Rayon parallelizes all 4 candidates so `heavy_hex_127` takes only `1,263.1 ms` full Python (`+37.4%` wall-clock over `B=1` for 4× candidates!) while cutting depth **`3,237 → 2,680` (`-17.2%`)**. On `heavy_hex_27`, both `B=1` (`53.2 ms`) and `B=4` (`59.0 ms`) beat Qiskit O2 (`64.4 ms`), and `B=4` beats Qiskit O2 depth (`521 vs. 523`). On `heavy_hex_65`, `B=4` lands within **`+4 CX` (`+0.06%`)** of Qiskit O2 (`6,383 vs. 6,379`).
   - **Explicit Scope & Calibration Caveats**: Topologies are uncalibrated (`None` for unknown timing/error metrics, never defaulted to zero); `>16q` circuits report `verification_status="skipped_exceeds_qubit_limit"` alongside mandatory `TargetLegalityValidator` enforcement; and `--score-after-kak` remains opt-in (`default: false`) due to its modest depth trade-off on Phase 70 (`575 → 597`).
+
+### Heron Fractional Matched-Basis Benchmarks (`v0.6.5` vs. Qiskit `2.6.2` O2/O3, 3 Trials Each)
+
+Measured in-process via `QccTranspilePass` (`qcc-py 0.6.5`) vs. `qiskit.transpile(..., optimization_level=2/3)` on matched `{rz, sx, x, rx, cz, rzz}` targets (`target/v4_s02_v065_bench/heron_v065_results.json`):
+
+> **Honest Fairness & Domain Disclosure**: QCC enforces Heron's strict bounded domain **`0 < θ ≤ π/2`** (`0` out-of-domain `rzz` gates across every workload below), whereas Qiskit's `RZZGate` accepts arbitrary angles (so most Qiskit-emitted `rzz` gates fall outside `(0, π/2]`). Qiskit O2/O3 also run 20 internal randomized trials (`equal_internal_compute_budget = false`). All Heron timing/error metadata remains strictly `None`.
+
+#### Suite A — `heron_line_5_fractional` (Full `Statevector` Equivalence `< 1e-12` + `ADR-0001`)
+
+| Workload | QCC `CZ`-Only (2Q / D, Rust / Py ms) | QCC Fractional (2Q = `cz+rzz` / D, Rust / Py ms, OOD) | Qiskit O2 (2Q = `cz+rzz` / D, ms, OOD) | Qiskit O3 (2Q = `cz+rzz` / D, ms, OOD) |
+|---|---|---|---|---|
+| `qaoa_4q_on_5q` | 18 / 78 (`6.35 / 7.12`) | **9** (`0+9`) / **22** (`5.03 / 5.82`, **0** OOD) | 9 (`0+9`) / 23 (`9.19`, 9 OOD) | 9 (`0+9`) / 23 (`9.33`, 9 OOD) |
+| `ising_mixed_5q` | 7 / 37 (`5.29 / 5.91`) | **4** (`1+3`) / **12** (`3.96 / 4.46`, **0** OOD) | 4 (`0+4`) / 15 (`7.50`, 4 OOD) | 4 (`0+4`) / 14 (`8.96`, 4 OOD) |
+| `qft4_on_5q` | 24 / 95 (`6.42 / 7.37`) | 18 (`12+6`) / 51 (`6.23 / 7.28`, **0** OOD) | **14** (`6+8`) / **37** (`14.24`, 7 OOD) | **14** (`6+8`) / **37** (`12.75`, 7 OOD) |
+
+*(Worst QCC fractional statevector amplitude error across Suite A: `2.30e-15`.)*
+
+#### Suite B — Heron `133q` & `156q` (100% Legal; `>16q` `skipped_exceeds_qubit_limit`)
+
+| Workload | QCC `CZ`-Only (2Q / D, Rust / Py ms) | QCC Fractional (2Q = `cz+rzz` / D, Rust / Py ms, OOD) | Qiskit O2 (2Q = `cz+rzz` / D, ms, OOD) | Qiskit O3 (2Q = `cz+rzz` / D, ms, OOD) |
+|---|---|---|---|---|
+| `hh133_native_ising_2p` (`133q`) | 600 / 400 (`107.6 / 122.6`) | **300** (`0+300`) / 105 (`70.7 / 80.1`, **0** OOD) | 300 (`0+300`) / 101 (`32.1`, 300 OOD) | 300 (`0+300`) / **100** (`49.7`, 300 OOD) |
+| `hh156_native_ising_2p` (`156q`) | 704 / 454 (`144.4 / 164.0`) | **352** (`0+352`) / 112 (`88.2 / 100.9`, **0** OOD) | 352 (`0+352`) / 113 (`34.4`, 352 OOD) | 352 (`0+352`) / **109** (`56.4`, 352 OOD) |
+| `hh133_routed_ising_200` (`133q`) | 2,657 / 1,449 (`462.5 / 516.6`) | 2,491 (`2,304+187`) / 1,345 (`458.1 / 511.5`, **0** OOD) | 2,072 (`1,827+245`) / **461** (`111.4`, 237 OOD) | **2,026** (`1,773+253`) / 584 (`145.9`, 247 OOD) |
+| `hh156_routed_ising_200` (`156q`) | 2,620 / 1,319 (`517.1 / 567.4`) | 2,456 (`2,265+191`) / 1,285 (`476.2 / 540.1`, **0** OOD) | 2,172 (`1,914+258`) / **468** (`131.1`, 246 OOD) | **1,928** (`1,689+239`) / 484 (`149.5`, 228 OOD) |
+
+*(Honest gap note: on routed random 200-CX Ising workloads, QCC fractional cuts 2Q count by `-166` / `-164` vs. `QCC CZ-only` while enforcing strict `(0, π/2]`, but trails Qiskit O2/O3 in 2Q count, depth, and compile time because QCC currently routes decomposed `cx; rz; cx` without pre-routing 2Q `RZZ` recognition.)*
+
+- **`v0.6.5` Phase 70 Regression Check (`{rz, sx, cx}`, `18/18` `< 1e-12`)**: `B=1 (KAK ON)` **`293 CX / depth 601`** (`2.36 ms` med rust, worst error `1.02e-15`); `B=4 + score_after_kak=True` **`266 CX / depth 597`** (`6.09 ms` med rust, worst error `1.09e-15`) — exact gate-for-gate parity with `v0.6.0`.
 
 ### Why QCC Closed Most of the Gap — and Where Losses Remain
 

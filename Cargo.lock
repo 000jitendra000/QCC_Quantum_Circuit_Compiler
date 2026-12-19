@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "qcc"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "num-complex",
  "petgraph",

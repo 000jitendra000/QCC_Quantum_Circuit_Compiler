@@ -1,6 +1,6 @@
 # ADR-0009: Hardware-Native Fractional Gates (`CZ`, Bounded `RZZ(θ)`, `RX(θ)`) & `ParameterDomain::Interval`
 
-- **Status**: Accepted (Stage `V4-S02`, Phase 92)
+- **Status**: Accepted & Implemented (`v0.6.5` — Stage `V4-S02`, Phases 92–97)
 - **Date**: 2026-12-19
 - **Deciders**: QCC Core Engineering
 - **Supersedes / Extends**: Extends `ADR-0007` (Pure-Rust $U(4)$ KAK resynthesis) without altering existing `{rz, sx, cx}` defaults or `GateCatalog::lookup("rzz").is_none()`.
@@ -112,3 +112,19 @@ ParameterDomain::Interval {
 ### Trade-offs
 - Adding `Interval` introduces floating-point fields inside `ParameterDomain`, requiring manual canonical `Eq`/`Hash` implementations (`-0.0` normalized to `+0.0`).
 - Unresolved symbolic parameters on `Interval`-bounded operations are rejected by `TargetLegalityValidator` until bound, trading symbolic pass-through for strict hardware legality guarantees.
+
+---
+
+## 4. Empirical Verification Summary (`v0.6.5`, Stage `V4-S02`)
+
+- **Synthesis Accuracy (Pure Safe Rust)**:
+  - `CZ`-native KAK (`0/1/2/3-CZ`, `507a5e0`): `1,000`-case random $U(4)$ proptest worst error `2.291643e-15`; saved `46` 1Q gates (`73 vs 119`) by absorbing basis-change Hadamards before `RzSx` lowering.
+  - Fractional `RZZ(θ)` Weyl-chamber synthesis (`d01b0da`): `1,000`-case random $U(4)$ worst error `2.047903e-15`; `500`-case QAOA/Ising/CP/CRZ 1-entangler optimal worst error `1.360023e-15`; all emitted `rzz(θ)` strictly obey `θ ∈ (0, π/2]`.
+  - Compact `SingleQubitBasis::RzSxRx` (`1b1a56c`): `500`-case random $U(2)$ worst error `1.265849e-15`.
+- **Independent Qiskit `2.6.2` Fractional Oracle (`a6ce408`)**:
+  - `tools/independent_oracle/tests/test_fractional_oracle.py`: `5/5` tests (`18/18` subtests) passing via `qiskit-qasm3-import==0.6.0` (retaining emitted `gate rzz(theta) a, b { ... }` preamble verbatim + `ADR-0004` colliding-register rename on body); `total_rzz = 59`, worst amplitude error `1.524e-15`, worst ancilla population `0.0` (`ADR-0001`).
+- **Matched-Basis Heron Benchmarks (`target/v4_s02_v065_bench/heron_v065_results.json`, `3` trials each)**:
+  - On `heron_line_5_fractional` (`qaoa_4q_on_5q`, `ising_mixed_5q`, `qft4_on_5q`), fractional lowering cuts 2Q gates by **`25%–50%`** and depth by **`46.3%–71.8%`** vs. `QCC CZ-only`, with `0` out-of-domain `rzz` gates and worst error `2.30e-15`.
+  - On `heavy_hex_133_fractional` / `heavy_hex_156_fractional` native 2-pass Ising, QCC emits **`300 rzz / 0 cz`** (`d 105`, `70.7 ms` rust) and **`352 rzz / 0 cz`** (`d 112`, `88.2 ms` rust) — **`-50%` 2Q** and **`-73.8%` / `-75.3%` depth** vs. `QCC CZ-only`, matching Qiskit O2/O3 2Q counts while keeping `0` out-of-domain `rzz` gates (vs. `300/300` and `352/352` out-of-domain in Qiskit's unconstrained `RZZGate`).
+  - **Honest Gap on Routed Random 200-CX Ising (`133q`/`156q`)**: QCC fractional saves `-166` / `-164` 2Q gates vs. `QCC CZ-only` (`2,491` vs. `2,657` on `133q`, `2,456` vs. `2,620` on `156q`), but trails Qiskit O2/O3 (`2,072/2,026` on `133q`, `2,172/1,928` on `156q`) in 2Q count, depth, and compile time (`458–476 ms` rust vs. `111–150 ms` Qiskit) because QCC currently routes decomposed `cx; rz; cx` without pre-routing 2Q `RZZ` recognition and Qiskit O2/O3 runs 20 internal randomized trials.
+  - All uncalibrated Heron timing and calibration/error fields remain strictly `None`.

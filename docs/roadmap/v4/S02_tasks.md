@@ -2,6 +2,14 @@
 
 **Stage Goal**: Extend QCC's pure-Rust KAK synthesis, target legality validator, 1Q native lowering, and independent Qiskit oracle to support IBM Heron-class hardware-native fractional gates — **`CZ`**, **bounded `RZZ(θ)` for `θ ∈ (0, π/2]`**, and **compact `RX(θ)`** (`SingleQubitBasis::RzSxRx`) — on exact `133q` (`heavy_hex_133`) and `156q` (`heavy_hex_156`) Heavy-Hex presets without breaking existing `GateCatalog::lookup("rzz").is_none()`, `{rz, sx, cx}` defaults, or explicit `None` calibration/timing invariants.
 
+**Stage Status**: **Completed (`v0.6.5`, Tier 2 Release Gate Verified Locally)**
+- **Phase 92 (`V4-S02.P092`)**: `c634f68` — `ADR-0009`, `ParameterDomain::Interval` legality (`T0008`), `matrix_rzz`/dispatch, and Heron `133q`/`156q` presets.
+- **Phase 93 (`V4-S02.P093`)**: `507a5e0` — Pure-Rust `CZ`-native KAK lowering (`0/1/2/3-CZ`) and direct `CZ`-only SWAP routing.
+- **Phase 94 (`V4-S02.P094`)**: `d01b0da` — Fractional `RZZ(θ)` Weyl-chamber synthesis and strict `(0, π/2]` domain folding.
+- **Phase 95 (`V4-S02.P095`)**: `1b1a56c` — Native `SingleQubitBasis::RzSxRx` 1Q lowering, pulse-aware Stage 4.5 fusion, and automatic `rzz` QASM3 preamble.
+- **Phase 96 (`V4-S02.P096`)**: `a6ce408` — Heron `CZ`/`RZZ`/`RX` PyO3 FFI bridge and independent Qiskit `2.6.2` fractional oracle (`test_fractional_oracle.py`).
+- **Phase 97 (`V4-S02.P097`)**: Release commit & local annotated tag `v0.6.5` — Version bump (`0.6.5`), matched-basis Heron benchmarks (`target/v4_s02_v065_bench/heron_v065_results.json`), docs, and Tier 2 Release Gate.
+
 **Audited Baseline Paths (`v0.6.0`, Commit `df3ebd6`)**:
 - Gate signatures & catalog: `src/gate_signature.rs` (`ParameterDomain`, `GateId`), `src/gate_catalog.rs` (intentionally keeps `rzz` excluded as target-native; verified by `tests/target.rs:948`, `tests/gate_catalog.rs:924`).
 - Matrices & simulator: `src/quantum/gate_matrix.rs` (`Matrix2x2`, `Matrix4x4`, `matrix_cz`, `kron_2x2`), `src/simulator/operation_dispatch.rs` (`dispatch_gate`), `src/simulator/statevector.rs` (`apply_matrix4x4`).
