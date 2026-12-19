@@ -10,8 +10,8 @@ pub mod templates;
 pub use kak::{
     canonical_interaction_matrix, extract_common_global_phase, reconstruct_operations_matrix,
     KakCxDirection, KakDecomposition, KakError, KakSynthesisResult, KakSynthesizer,
-    WeylCoordinates, DEFAULT_KAK_UNITARY_TOLERANCE, DEFAULT_KAK_VERIFICATION_TOLERANCE,
-    DEFAULT_KAK_WEYL_TOLERANCE,
+    TwoQubitNativeBasis, WeylCoordinates, DEFAULT_KAK_UNITARY_TOLERANCE,
+    DEFAULT_KAK_VERIFICATION_TOLERANCE, DEFAULT_KAK_WEYL_TOLERANCE,
 };
 pub use single_qubit::{
     normalize_angle_with_spinor_shift, SingleQubitSynthesis, SingleQubitSynthesizer,

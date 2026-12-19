@@ -28,8 +28,8 @@ use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_h, matrix_rx, matrix_ry, matrix_rz,
-    matrix_sx, matrix_u3, matrix_x, Matrix2x2, Matrix4x4,
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_h, matrix_rx, matrix_ry,
+    matrix_rz, matrix_sx, matrix_u3, matrix_x, Matrix2x2, Matrix4x4,
 };
 use crate::quantum::parameter::{Angle, GlobalPhase};
 use crate::synthesis::single_qubit::{
@@ -57,6 +57,17 @@ pub enum KakCxDirection {
     C0T1,
     /// `CX(q1, q0)` where `q1` (MSB) is control and `q0` (LSB) is target.
     C1T0,
+}
+
+/// Hardware-native two-qubit entangler family targeted by [`KakSynthesizer`].
+///
+/// Designed so Phase 94 can add fractional `RZZ(θ)` variants without breaking callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TwoQubitNativeBasis {
+    /// Fixed `CX` entangler with explicit physical control/target orientation.
+    Cx(KakCxDirection),
+    /// Symmetric fixed `CZ` entangler (`CZ(q0, q1) = CZ(q1, q0)`).
+    Cz,
 }
 
 /// Canonical Weyl chamber interaction coordinates $(c_x, c_y, c_z)$ for
@@ -176,6 +187,8 @@ pub struct KakSynthesisResult {
     pub global_phase: GlobalPhase,
     /// Number of physical `cx` gates in `operations` (`0`, `1`, `2`, or `3`).
     pub cx_count: usize,
+    /// Number of physical `cz` gates in `operations` (`0`, `1`, `2`, or `3`).
+    pub cz_count: usize,
     /// Canonical Weyl coordinates of the synthesized unitary.
     pub weyl_coords: WeylCoordinates,
     /// Verified max-element reconstruction error $\|U_{\text{target}} - e^{i\Delta\phi} U_{\text{ops}}\|_{\max}$.
@@ -183,6 +196,12 @@ pub struct KakSynthesisResult {
 }
 
 impl KakSynthesisResult {
+    /// Returns the total number of native two-qubit entangling gates emitted (`cx` + `cz`).
+    #[inline]
+    pub fn two_qubit_gate_count(&self) -> usize {
+        self.cx_count + self.cz_count
+    }
+
     /// Reconstructs the full $4 \times 4$ unitary matrix of `operations` (with `global_phase`)
     /// under little-endian basis $|q_1 q_0\rangle$.
     pub fn reconstruct_matrix(&self, q0: QubitId, q1: QubitId) -> Matrix4x4 {
@@ -379,6 +398,34 @@ impl KakSynthesizer {
         q1: QubitId,
         direction: KakCxDirection,
     ) -> Result<KakSynthesisResult, KakError> {
+        self.synthesize_with_basis(matrix, q0, q1, TwoQubitNativeBasis::Cx(direction))
+    }
+
+    /// Decomposes and synthesizes a $4 \times 4$ unitary matrix into optimal 0, 1, 2, or 3 `CZ` gates
+    /// in the configured single-qubit basis with all basis-change Hadamards absorbed into flanking
+    /// single-qubit factors (zero extraneous `H` gates).
+    ///
+    /// Qubit `q0` is the LSB qubit and `q1` is the MSB qubit of `matrix` (`|q1 q0>`).
+    pub fn synthesize_cz(
+        &self,
+        matrix: &Matrix4x4,
+        q0: QubitId,
+        q1: QubitId,
+    ) -> Result<KakSynthesisResult, KakError> {
+        self.synthesize_with_basis(matrix, q0, q1, TwoQubitNativeBasis::Cz)
+    }
+
+    /// Decomposes and synthesizes a $4 \times 4$ unitary matrix into optimal 0, 1, 2, or 3 native
+    /// two-qubit entangling gates (`CX` with fixed direction, or symmetric `CZ`).
+    ///
+    /// Qubit `q0` is the LSB qubit and `q1` is the MSB qubit of `matrix` (`|q1 q0>`).
+    pub fn synthesize_with_basis(
+        &self,
+        matrix: &Matrix4x4,
+        q0: QubitId,
+        q1: QubitId,
+        basis: TwoQubitNativeBasis,
+    ) -> Result<KakSynthesisResult, KakError> {
         if q0 == q1 {
             return Err(KakError::SameQubitOperands { qubit: q0 });
         }
@@ -387,11 +434,11 @@ impl KakSynthesizer {
         let synth_target = build_local_synthesis_target(self.one_qubit_basis);
         let one_q_synth = SingleQubitSynthesizer::new().with_tolerance(self.unitary_tolerance);
 
-        let initial_cx_tier = decomp.weyl.minimal_cx_count(self.weyl_tolerance);
+        let initial_tier = decomp.weyl.minimal_cx_count(self.weyl_tolerance);
 
-        // Try the minimal predicted CX tier first; if boundary rounding exceeds verification_tolerance,
-        // fall back up through higher CX tiers (up to 3 CX) before failing closed.
-        let candidate_tiers: &[usize] = match initial_cx_tier {
+        // Try the minimal predicted entangler tier first; if boundary rounding exceeds
+        // verification_tolerance, fall back up through higher tiers (up to 3) before failing closed.
+        let candidate_tiers: &[usize] = match initial_tier {
             0 => &[0, 1, 2, 3],
             1 => &[1, 2, 3],
             2 => &[2, 3],
@@ -400,15 +447,25 @@ impl KakSynthesizer {
 
         let mut last_err = None;
         for &tier in candidate_tiers {
-            let ops = self.build_operations_for_tier(
-                &decomp,
-                tier,
-                q0,
-                q1,
-                direction,
-                &synth_target,
-                &one_q_synth,
-            )?;
+            let ops = match basis {
+                TwoQubitNativeBasis::Cx(direction) => self.build_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    direction,
+                    &synth_target,
+                    &one_q_synth,
+                )?,
+                TwoQubitNativeBasis::Cz => self.build_cz_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    &synth_target,
+                    &one_q_synth,
+                )?,
+            };
 
             let rec = reconstruct_operations_matrix(&ops, q0, q1);
             let phase_rad = extract_common_global_phase(matrix, &rec)?;
@@ -418,10 +475,12 @@ impl KakSynthesizer {
 
             if max_diff <= self.verification_tolerance {
                 let cx_count = ops.iter().filter(|op| op.name() == "cx").count();
+                let cz_count = ops.iter().filter(|op| op.name() == "cz").count();
                 return Ok(KakSynthesisResult {
                     operations: ops,
                     global_phase: phase,
                     cx_count,
+                    cz_count,
                     weyl_coords: decomp.weyl,
                     max_reconstruction_error: max_diff,
                 });
@@ -573,6 +632,104 @@ impl KakSynthesizer {
         Ok(ops)
     }
 
+    /// Synthesizes a decomposed $U(4)$ directly into `0`, `1`, `2`, or `3` symmetric `CZ(q0, q1)`
+    /// gates by absorbing every basis-change Hadamard from
+    /// $CX(q_0, q_1) = (H_{q_1} \otimes I_{q_0})\,CZ(q_0, q_1)\,(H_{q_1} \otimes I_{q_0})$
+    /// directly into the adjacent local $2 \times 2$ factors prior to single-qubit lowering.
+    #[allow(clippy::too_many_arguments)]
+    fn build_cz_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        let a1 = decomp.after_q1;
+        let a0 = decomp.after_q0;
+        let b1 = decomp.before_q1;
+        let b0 = decomp.before_q0;
+        let cx_val = decomp.weyl.cx;
+        let cy_val = decomp.weyl.cy;
+        let cz_val = decomp.weyl.cz;
+        let h = matrix_h();
+
+        let mut ops = Vec::new();
+        let emit_cz = |ops: &mut Vec<Operation>| {
+            ops.push(Operation::custom_gate("cz", vec![q0, q1], vec![]));
+        };
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                let lowered = self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?;
+                ops.extend(lowered);
+                Ok(())
+            };
+
+        match tier {
+            0 => {
+                // 0-CZ: U = e^{i alpha} (A1 * B1) ⊗ (A0 * B0)
+                push_1q(&mut ops, &a0.matmul(&b0), q0)?;
+                push_1q(&mut ops, &a1.matmul(&b1), q1)?;
+            }
+            1 => {
+                // 1-CZ: absorb (H ⊗ I) flanking CX(q0, q1) into q1's pre/post factors.
+                let m_rx_neg = matrix_rx(Angle::from_radians(-FRAC_PI_2));
+                let m_ry_pos = matrix_ry(Angle::from_radians(FRAC_PI_2));
+                let m_ry_neg = matrix_ry(Angle::from_radians(-FRAC_PI_2));
+                let m_rz_neg = matrix_rz(Angle::from_radians(-FRAC_PI_2));
+
+                push_1q(&mut ops, &m_ry_neg.matmul(&b0), q0)?;
+                push_1q(&mut ops, &h.matmul(&b1), q1)?;
+                emit_cz(&mut ops);
+                push_1q(&mut ops, &a0.matmul(&m_ry_pos).matmul(&m_rz_neg), q0)?;
+                push_1q(&mut ops, &a1.matmul(&m_rx_neg).matmul(&h), q1)?;
+            }
+            2 => {
+                // 2-CZ: N(cx, cy, 0) with H absorbed into q1 pre/mid/post factors.
+                // Note H * Rz(-2*cy) * H = Rx(-2*cy), eliminating wrapper Hadamards.
+                let rx_pos = matrix_rx(Angle::from_radians(FRAC_PI_2));
+                let rx_neg = matrix_rx(Angle::from_radians(-FRAC_PI_2));
+
+                push_1q(&mut ops, &rx_neg.matmul(&b0), q0)?;
+                push_1q(&mut ops, &h.matmul(&rx_neg).matmul(&b1), q1)?;
+                emit_cz(&mut ops);
+                push_1q(&mut ops, &matrix_rx(Angle::from_radians(-2.0 * cx_val)), q0)?;
+                push_1q(&mut ops, &matrix_rx(Angle::from_radians(-2.0 * cy_val)), q1)?;
+                emit_cz(&mut ops);
+                push_1q(&mut ops, &a0.matmul(&rx_pos), q0)?;
+                push_1q(&mut ops, &a1.matmul(&rx_pos).matmul(&h), q1)?;
+            }
+            _ => {
+                // 3-CZ: Vatan-Williams with every CX(q0, q1) replaced by (H ⊗ I) CZ (H ⊗ I)
+                // and all internal H*H pairs analytically cancelled.
+                let rz_pos = matrix_rz(Angle::from_radians(FRAC_PI_2));
+                let rz_neg = matrix_rz(Angle::from_radians(-FRAC_PI_2));
+                let mid1_ry = matrix_ry(Angle::from_radians(FRAC_PI_2 - 2.0 * cy_val));
+                let mid2_ry = matrix_ry(Angle::from_radians(2.0 * cx_val - FRAC_PI_2));
+                let mid2_rz = matrix_rz(Angle::from_radians(FRAC_PI_2 - 2.0 * cz_val));
+
+                // Layer 0 (before CZ1): q0 = B0, q1 = H * Rz(-pi/2) * B1
+                push_1q(&mut ops, &b0, q0)?;
+                push_1q(&mut ops, &h.matmul(&rz_neg).matmul(&b1), q1)?;
+                emit_cz(&mut ops);
+                // Layer 1 (between CZ1 & CZ2): q0 = H * Ry(pi/2 - 2*cy), q1 = H * H * H = H
+                push_1q(&mut ops, &h.matmul(&mid1_ry), q0)?;
+                push_1q(&mut ops, &h, q1)?;
+                emit_cz(&mut ops);
+                // Layer 2 (between CZ2 & CZ3): q0 = Ry(2*cx - pi/2) * H, q1 = H * Rz(pi/2 - 2*cz) * H * H = H * Rz(pi/2 - 2*cz)
+                push_1q(&mut ops, &mid2_ry.matmul(&h), q0)?;
+                push_1q(&mut ops, &h.matmul(&mid2_rz), q1)?;
+                emit_cz(&mut ops);
+                // Layer 3 (after CZ3): q0 = A0 * Rz(pi/2), q1 = A1 * H
+                push_1q(&mut ops, &a0.matmul(&rz_pos), q0)?;
+                push_1q(&mut ops, &a1.matmul(&h), q1)?;
+            }
+        }
+
+        Ok(ops)
+    }
+
     fn lower_1q_matrix(
         &self,
         matrix: &Matrix2x2,
@@ -704,6 +861,14 @@ pub fn reconstruct_operations_matrix(
                     matrix_cx_c1_t0()
                 } else {
                     panic!("unexpected CX operands {:?} for ({}, {})", qs, q0, q1);
+                }
+            }
+            "cz" => {
+                let qs = op.qubits();
+                if (qs == [q0, q1]) || (qs == [q1, q0]) {
+                    matrix_cz()
+                } else {
+                    panic!("unexpected CZ operands {:?} for ({}, {})", qs, q0, q1);
                 }
             }
             "rz" | "rx" | "ry" | "sx" | "x" | "h" | "u3" | "u" => {

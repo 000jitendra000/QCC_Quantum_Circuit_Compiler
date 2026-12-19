@@ -210,6 +210,42 @@ pub fn emit_physical_swap_with_provenance(
         }
     }
 
+    // 3b. Decomposed CZ support if neither native SWAP nor CX is supported
+    if !emitted && target.is_operation_supported("cz") {
+        let uv_legal = target.is_valid_operand_tuple("cz", &[u, v]);
+        let vu_legal = target.is_valid_operand_tuple("cz", &[v, u]);
+        if uv_legal || vu_legal {
+            let (qa, qb) = if uv_legal { (qu, qv) } else { (qv, qu) };
+            let h_as_rz_sx = !target.is_operation_supported("h")
+                && target.is_operation_supported("rz")
+                && target.is_operation_supported("sx");
+            // SWAP(u, v) = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+            let h1 = emit_hadamard(target, circuit, v, prov.clone())?;
+            let c1 = circuit.add_operation_with_provenance(
+                Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                prov.clone(),
+            )?;
+            let h2 = emit_hadamard(target, circuit, v, prov.clone())?;
+            let h3 = emit_hadamard(target, circuit, u, prov.clone())?;
+            let c2 = circuit.add_operation_with_provenance(
+                Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                prov.clone(),
+            )?;
+            let h4 = emit_hadamard(target, circuit, u, prov.clone())?;
+            let h5 = emit_hadamard(target, circuit, v, prov.clone())?;
+            let c3 = circuit.add_operation_with_provenance(
+                Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                prov.clone(),
+            )?;
+            let h6 = emit_hadamard(target, circuit, v, prov.clone())?;
+            if h_as_rz_sx {
+                circuit.add_global_phase(ParameterExpr::constant(1.5 * PI));
+            }
+            inserted_ids.extend([h1, c1, h2, h3, c2, h4, h5, c3, h6]);
+            emitted = true;
+        }
+    }
+
     // 4. Fallback: emit standard SWAP gate
     if !emitted {
         let id = circuit.add_operation_with_provenance(

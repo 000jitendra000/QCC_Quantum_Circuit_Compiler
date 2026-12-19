@@ -17,3 +17,6 @@ mod single_qubit;
 
 #[path = "synthesis/kak.rs"]
 mod kak;
+
+#[path = "synthesis/kak_cz.rs"]
+mod kak_cz;

@@ -23,7 +23,7 @@ use crate::quantum::gate_matrix::{
 };
 use crate::quantum::parameter::Angle;
 use crate::synthesis::kak::{
-    KakCxDirection, KakSynthesizer, DEFAULT_KAK_UNITARY_TOLERANCE,
+    KakCxDirection, KakSynthesizer, TwoQubitNativeBasis, DEFAULT_KAK_UNITARY_TOLERANCE,
     DEFAULT_KAK_VERIFICATION_TOLERANCE, DEFAULT_KAK_WEYL_TOLERANCE,
 };
 use crate::target::model::Target;
@@ -65,6 +65,10 @@ pub struct KakResynthesisStats {
     pub cx_before: usize,
     /// Total `cx` gates in the circuit after resynthesis.
     pub cx_after: usize,
+    /// Total `cz` gates in the circuit before resynthesis.
+    pub cz_before: usize,
+    /// Total `cz` gates in the circuit after resynthesis.
+    pub cz_after: usize,
     /// Total operations removed across replaced blocks.
     pub operations_removed: usize,
     /// Total operations inserted across replaced blocks.
@@ -80,10 +84,16 @@ pub struct KakResynthesisStats {
 }
 
 impl KakResynthesisStats {
-    /// Returns the net `cx` reduction (`cx_before.saturating_sub(cx_after)`).
+    /// Returns the net `cx` reduction (`cx_before - cx_after`).
     #[inline]
     pub fn net_cx_reduction(&self) -> isize {
         self.cx_before as isize - self.cx_after as isize
+    }
+
+    /// Returns the net `cz` reduction (`cz_before - cz_after`).
+    #[inline]
+    pub fn net_cz_reduction(&self) -> isize {
+        self.cz_before as isize - self.cz_after as isize
     }
 }
 
@@ -120,7 +130,8 @@ impl KakResynthesisPass {
         target: &Target,
     ) -> Result<KakResynthesisStats, String> {
         let mut stats = KakResynthesisStats {
-            cx_before: count_cx_gates(circuit),
+            cx_before: count_gate_by_name(circuit, "cx"),
+            cz_before: count_gate_by_name(circuit, "cz"),
             ..Default::default()
         };
 
@@ -228,20 +239,26 @@ impl KakResynthesisPass {
                     continue;
                 }
 
-                // Query Target for legal CX direction and common 1Q synthesis basis.
+                // Query Target for preferred native 2Q entangler (CX first for byte-identical
+                // compatibility on CX-native targets; symmetric CZ otherwise) and 1Q basis.
                 let p0 = PhysicalQubitId(local_0.0 as u32);
                 let p1 = PhysicalQubitId(local_1.0 as u32);
-                let direction = if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
-                    KakCxDirection::C0T1
-                } else if target.check_operand_legality("cx", &[p1, p0]).is_ok() {
-                    KakCxDirection::C1T0
-                } else {
-                    stats.blocks_skipped_illegal += 1;
-                    for id in block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
-                    continue;
-                };
+                let (native_basis, flip_cz_operands) =
+                    if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
+                        (TwoQubitNativeBasis::Cx(KakCxDirection::C0T1), false)
+                    } else if target.check_operand_legality("cx", &[p1, p0]).is_ok() {
+                        (TwoQubitNativeBasis::Cx(KakCxDirection::C1T0), false)
+                    } else if target.check_operand_legality("cz", &[p0, p1]).is_ok() {
+                        (TwoQubitNativeBasis::Cz, false)
+                    } else if target.check_operand_legality("cz", &[p1, p0]).is_ok() {
+                        (TwoQubitNativeBasis::Cz, true)
+                    } else {
+                        stats.blocks_skipped_illegal += 1;
+                        for id in block_2q_ids {
+                            skipped_seed_2q_ids.insert(id);
+                        }
+                        continue;
+                    };
 
                 let common_basis_opt = *basis_cache.entry((p0.0, p1.0)).or_insert_with(|| {
                     target
@@ -278,7 +295,8 @@ impl KakResynthesisPass {
                     .with_verification_tolerance(self.config.verification_tolerance)
                     .with_one_qubit_basis(common_basis);
 
-                let Ok(kak_res) = synth.synthesize(&block_unitary, local_0, local_1, direction)
+                let Ok(mut kak_res) =
+                    synth.synthesize_with_basis(&block_unitary, local_0, local_1, native_basis)
                 else {
                     stats.blocks_failed_verification += 1;
                     for id in block_2q_ids {
@@ -287,8 +305,40 @@ impl KakResynthesisPass {
                     continue;
                 };
 
-                // Only replace if KAK strictly reduces 2Q gate count.
-                if kak_res.cx_count >= block_2q_count {
+                // Exploit CZ symmetry on directed CZ-only edges without inserting Hadamards.
+                if flip_cz_operands {
+                    for op in &mut kak_res.operations {
+                        if op.name() == "cz" && op.qubits().len() == 2 {
+                            *op = Operation::custom_gate("cz", vec![local_1, local_0], vec![]);
+                        }
+                    }
+                }
+
+                // Cost guard:
+                // - On CX-native targets, keep strict 2Q reduction for byte-identical v0.6.0 behavior.
+                // - On CZ-native targets, accept strictly fewer CZ gates, or equal CZ gates with
+                //   strictly fewer (total gates, sx gates).
+                let kak_2q_count = kak_res.two_qubit_gate_count();
+                let should_replace = match native_basis {
+                    TwoQubitNativeBasis::Cx(_) => kak_2q_count < block_2q_count,
+                    TwoQubitNativeBasis::Cz => {
+                        if kak_2q_count < block_2q_count {
+                            true
+                        } else if kak_2q_count == block_2q_count {
+                            let block_sx_count = count_sx_in_block(current_graph, &block_ids);
+                            let kak_sx_count = kak_res
+                                .operations
+                                .iter()
+                                .filter(|op| op.name().eq_ignore_ascii_case("sx"))
+                                .count();
+                            (kak_res.operations.len(), kak_sx_count)
+                                < (block_ids.len(), block_sx_count)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !should_replace {
                     stats.blocks_skipped_no_gain += 1;
                     for id in block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
@@ -307,7 +357,6 @@ impl KakResynthesisPass {
 
                 let rem_count = block_ids.len();
                 let add_count = kak_res.operations.len();
-                let kak_cx_count = kak_res.cx_count;
                 let phase_rad = kak_res.global_phase.angle().radians();
                 let anchor_id = block_2q_ids[0];
 
@@ -325,7 +374,7 @@ impl KakResynthesisPass {
 
                 pending_removed += rem_count;
                 pending_added += add_count;
-                if kak_cx_count == 0 {
+                if kak_2q_count == 0 {
                     created_zero_cx_hole = true;
                 }
                 pending_batches.push((block_ids, anchor_id, kak_res.operations));
@@ -345,6 +394,7 @@ impl KakResynthesisPass {
 
         if plan.batches.is_empty() {
             stats.cx_after = stats.cx_before;
+            stats.cz_after = stats.cz_before;
             return Ok(stats);
         }
 
@@ -375,7 +425,8 @@ impl KakResynthesisPass {
         tx.commit()
             .map_err(|e| format!("KAK resynthesis transaction commit failed: {e}"))?;
 
-        stats.cx_after = count_cx_gates(circuit);
+        stats.cx_after = count_gate_by_name(circuit, "cx");
+        stats.cz_after = count_gate_by_name(circuit, "cz");
         Ok(stats)
     }
 }
@@ -755,10 +806,18 @@ fn all_operations_legal(target: &Target, operations: &[Operation]) -> bool {
     true
 }
 
-fn count_cx_gates(circuit: &Circuit) -> usize {
+fn count_gate_by_name(circuit: &Circuit, name: &str) -> usize {
     circuit
         .graph
         .nodes()
-        .filter(|n| n.operation.name().eq_ignore_ascii_case("cx"))
+        .filter(|n| n.operation.name().eq_ignore_ascii_case(name))
+        .count()
+}
+
+fn count_sx_in_block(graph: &CircuitGraph, block_ids: &[OperationId]) -> usize {
+    block_ids
+        .iter()
+        .filter_map(|id| graph.get_node(*id))
+        .filter(|n| n.operation.name().eq_ignore_ascii_case("sx"))
         .count()
 }

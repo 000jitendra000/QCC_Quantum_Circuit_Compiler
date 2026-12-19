@@ -444,3 +444,201 @@ rz(0.6) q[1];
         chain_verdict.max_amplitude_difference
     );
 }
+
+fn make_standard_rz_sx_cz_target(
+    name: &str,
+    num_qubits: usize,
+    is_ring: bool,
+    directed_only: bool,
+) -> Target {
+    let mut builder = TargetBuilder::new(name, num_qubits);
+    builder = builder
+        .add_operation(
+            TargetOperationBuilder::new("sx", 1)
+                .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+                .duration(30.0)
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("rz", 1)
+                .add_parameter_domain(ParameterDomain::Angle4Pi)
+                .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+                .duration(0.0)
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("measure", 1)
+                .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+                .duration(500.0)
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("reset", 1)
+                .connectivity(OperationConnectivity::all_single_qubits(num_qubits))
+                .duration(1000.0)
+                .build(),
+        );
+
+    let mut edges = Vec::new();
+    for i in 0..num_qubits.saturating_sub(1) {
+        edges.push((PhysicalQubitId(i as u32), PhysicalQubitId((i + 1) as u32)));
+    }
+    if is_ring && num_qubits > 2 {
+        edges.push((PhysicalQubitId((num_qubits - 1) as u32), PhysicalQubitId(0)));
+    }
+    if !edges.is_empty() {
+        let conn = if directed_only {
+            OperationConnectivity::directed_two_qubit(edges)
+        } else {
+            OperationConnectivity::undirected_two_qubit(edges)
+        };
+        builder = builder.add_operation(
+            TargetOperationBuilder::new("cz", 2)
+                .connectivity(conn)
+                .duration(150.0)
+                .build(),
+        );
+    }
+    builder.build().expect("valid CZ target")
+}
+
+fn count_gate(circuit: &Circuit, name: &str) -> usize {
+    circuit
+        .graph
+        .nodes()
+        .filter(|n| n.operation.name().eq_ignore_ascii_case(name))
+        .count()
+}
+
+fn count_1q(circuit: &Circuit) -> usize {
+    circuit
+        .graph
+        .nodes()
+        .filter(|n| n.operation.qubits().len() == 1)
+        .count()
+}
+
+#[test]
+fn test_kak_cz_end_to_end_linear_and_ring_with_clean_ancillas() {
+    let qasm = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\n\nqubit[4] q;\nh q[0];\ncx q[0], q[3];\nrz(pi / 5) q[0];\ncx q[3], q[0];\nswap q[1], q[2];\ncz q[0], q[2];\nrx(pi / 3) q[1];\nt q[2];\ncx q[1], q[3];\ncx q[3], q[1];\nry(pi / 4) q[3];\ncx q[0], q[1];\n";
+    let circuit = parse_qasm("cz_swap_heavy_4q", qasm);
+
+    // 4 logical qubits on 5q linear and 6q ring CZ-only targets (verifies ADR-0001 clean ancillas)
+    for (name, nq, is_ring) in [("cz_linear_5", 5, false), ("cz_ring_6", 6, true)] {
+        let target = make_standard_rz_sx_cz_target(name, nq, is_ring, false);
+
+        let base_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(false))
+            .compile(&circuit, &target)
+            .expect("CZ baseline compile");
+        assert_eq!(count_gate(&base_res.physical_circuit, "cx"), 0);
+        assert!(base_res.legality_report.is_valid());
+
+        let kak_res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+            .compile(&circuit, &target)
+            .expect("CZ KAK compile");
+        assert_eq!(count_gate(&kak_res.physical_circuit, "cx"), 0);
+        assert!(kak_res.legality_report.is_valid());
+        assert!(kak_res.report.verification.is_equivalent);
+
+        for node in kak_res.physical_circuit.graph.nodes() {
+            assert!(
+                matches!(node.operation.name(), "rz" | "sx" | "cz"),
+                "{name}: unexpected emitted op '{}'",
+                node.operation.name()
+            );
+        }
+
+        let base_cz = count_gate(&base_res.physical_circuit, "cz");
+        let kak_cz = count_gate(&kak_res.physical_circuit, "cz");
+        let base_1q = count_1q(&base_res.physical_circuit);
+        let kak_1q = count_1q(&kak_res.physical_circuit);
+        println!("{name}: CZ {base_cz} -> {kak_cz}, 1Q {base_1q} -> {kak_1q}");
+        assert!(
+            kak_cz < base_cz || (kak_cz == base_cz && kak_1q < base_1q),
+            "{name}: expected CZ/1Q reduction (cz: {base_cz}->{kak_cz}, 1q: {base_1q}->{kak_1q})"
+        );
+
+        let verdict = LayoutEquivalenceChecker::new()
+            .check_layout_equivalence(&circuit, &kak_res.physical_circuit, &kak_res.layout)
+            .expect("layout equivalence");
+        assert!(verdict.is_equivalent);
+        assert!(
+            verdict.max_amplitude_difference < 1e-12,
+            "{name}: max diff = {:e}",
+            verdict.max_amplitude_difference
+        );
+        println!(
+            "{name}: LayoutEquivalenceChecker max_diff = {:e}",
+            verdict.max_amplitude_difference
+        );
+    }
+}
+
+#[test]
+fn test_kak_cz_directed_edge_exploits_symmetry_without_hadamards() {
+    let qasm = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\ncz q[1], q[0];\nrz(0.4) q[0];\ncx q[0], q[1];\n";
+    let circuit = parse_qasm("cz_directed_2q", qasm);
+    // Only directed cz(0, 1) allowed; cz(1, 0) disallowed
+    let target = make_standard_rz_sx_cz_target("cz_directed_2", 2, false, true);
+
+    let res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &target)
+        .expect("directed CZ compile");
+    assert!(res.legality_report.is_valid());
+    assert_eq!(count_gate(&res.physical_circuit, "cx"), 0);
+    assert_eq!(count_gate(&res.physical_circuit, "h"), 0);
+
+    let verdict = LayoutEquivalenceChecker::new()
+        .check_layout_equivalence(&circuit, &res.physical_circuit, &res.layout)
+        .expect("layout equivalence");
+    assert!(verdict.is_equivalent);
+    assert!(verdict.max_amplitude_difference < 1e-12);
+}
+
+#[test]
+fn test_kak_cz_heavy_hex_133_smoke_200_cx() {
+    let mut b = qcc::builder::CircuitBuilder::new("heavy_hex_133_smoke_200_cx");
+    let q = b.add_quantum_register("q", 133).unwrap();
+    let mut rng = 0x51A7_BEEFu64;
+    let mut next_u64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        rng
+    };
+
+    for i in 0..133 {
+        let angle = ((next_u64() % 1000) as f64) * 0.006283185307179586;
+        b.rz(q[i], angle).unwrap();
+    }
+    for _ in 0..200 {
+        let a = (next_u64() % 133) as usize;
+        let mut c = (next_u64() % 133) as usize;
+        if c == a {
+            c = (a + 1) % 133;
+        }
+        b.cx(q[a], q[c]).unwrap();
+    }
+    let circuit = b.finish().unwrap();
+    let target = qcc::target::heavy_hex_133();
+
+    let start = std::time::Instant::now();
+    let res = CompilerPipeline::new(CompilerConfig::default().with_kak_resynthesis(true))
+        .compile(&circuit, &target)
+        .expect("heavy_hex_133 compile");
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    assert!(res.legality_report.is_valid());
+    assert_eq!(count_gate(&res.physical_circuit, "cx"), 0);
+    let cz_count = count_gate(&res.physical_circuit, "cz");
+    let total_ops = res.physical_circuit.num_operations();
+    for node in res.physical_circuit.graph.nodes() {
+        assert!(
+            matches!(node.operation.name(), "rz" | "sx" | "cz"),
+            "unexpected op '{}' on heavy_hex_133",
+            node.operation.name()
+        );
+    }
+    println!(
+        "heavy_hex_133 smoke (200 in_cx): {elapsed_ms:.2} ms (debug), cz={cz_count}, total_ops={total_ops}, legal={}",
+        res.legality_report.is_valid()
+    );
+}

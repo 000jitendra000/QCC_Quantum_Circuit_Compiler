@@ -47,6 +47,8 @@ pub(crate) struct FastTargetCache {
     swap_legal_uv: Vec<bool>,
     cx_supported: bool,
     cx_legal_uv: Vec<bool>,
+    cz_supported: bool,
+    cz_legal_uv: Vec<bool>,
     h_supported: bool,
     rz_sx_supported: bool,
     pub(crate) has_duration_metadata: bool,
@@ -112,6 +114,21 @@ impl FastTargetCache {
             Vec::new()
         };
 
+        let cz_supported = target.is_operation_supported("cz");
+        let cz_legal_uv = if cz_supported {
+            let mut table = Vec::with_capacity(n * n);
+            for u in 0..n {
+                let pu = PhysicalQubitId::new(u as u32);
+                for v in 0..n {
+                    let pv = PhysicalQubitId::new(v as u32);
+                    table.push(target.is_valid_operand_tuple("cz", &[pu, pv]));
+                }
+            }
+            table
+        } else {
+            Vec::new()
+        };
+
         let h_supported = target.is_operation_supported("h");
         let rz_sx_supported =
             target.is_operation_supported("rz") && target.is_operation_supported("sx");
@@ -133,6 +150,8 @@ impl FastTargetCache {
             swap_legal_uv,
             cx_supported,
             cx_legal_uv,
+            cz_supported,
+            cz_legal_uv,
             h_supported,
             rz_sx_supported,
             has_duration_metadata,
@@ -185,6 +204,11 @@ impl FastTargetCache {
     #[inline]
     fn cx_legal(&self, u: usize, v: usize) -> bool {
         self.cx_supported && self.cx_legal_uv[u * self.num_physical + v]
+    }
+
+    #[inline]
+    fn cz_legal(&self, u: usize, v: usize) -> bool {
+        self.cz_supported && self.cz_legal_uv[u * self.num_physical + v]
     }
 }
 
@@ -1156,6 +1180,40 @@ fn evaluate_metrics_from_events(
                     } else {
                         push_swap_gate("swap", &[u, v]);
                     }
+                } else if cache.cz_supported && (cache.cz_legal(u, v) || cache.cz_legal(v, u)) {
+                    let (a, b) = if cache.cz_legal(u, v) { (u, v) } else { (v, u) };
+                    let h_seq: [usize; 6] = [v, v, u, u, v, v];
+                    // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+                    for idx in 0..3 {
+                        let p0 = h_seq[2 * idx];
+                        let p1 = h_seq[2 * idx + 1];
+                        if !cache.h_supported && cache.rz_sx_supported {
+                            if idx > 0 {
+                                for p in [p0, p1] {
+                                    push_swap_gate("rz", &[p]);
+                                    push_swap_gate("sx", &[p]);
+                                    push_swap_gate("rz", &[p]);
+                                }
+                            } else {
+                                push_swap_gate("rz", &[p0]);
+                                push_swap_gate("sx", &[p0]);
+                                push_swap_gate("rz", &[p0]);
+                            }
+                        } else if idx > 0 {
+                            push_swap_gate("h", &[p0]);
+                            push_swap_gate("h", &[p1]);
+                        } else {
+                            push_swap_gate("h", &[p0]);
+                        }
+                        push_swap_gate("cz", &[a, b]);
+                    }
+                    if !cache.h_supported && cache.rz_sx_supported {
+                        push_swap_gate("rz", &[v]);
+                        push_swap_gate("sx", &[v]);
+                        push_swap_gate("rz", &[v]);
+                    } else {
+                        push_swap_gate("h", &[v]);
+                    }
                 } else {
                     push_swap_gate("swap", &[u, v]);
                 }
@@ -1457,6 +1515,37 @@ pub(crate) fn materialize_routed_circuit(
                             Operation::custom_gate("swap", vec![qu, qv], vec![]),
                             prov,
                         )?);
+                    }
+                } else if cache.cz_supported && (cache.cz_legal(u, v) || cache.cz_legal(v, u)) {
+                    let (qa, qb) = if cache.cz_legal(u, v) {
+                        (qu, qv)
+                    } else {
+                        (qv, qu)
+                    };
+                    let h_as_rz_sx = !cache.h_supported && cache.rz_sx_supported;
+                    // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+                    // Each H lowered to rz(pi/2); sx; rz(pi/2) shifts global phase by +pi/4.
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    inserted_ids.push(routed.add_operation_with_provenance(
+                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                        prov.clone(),
+                    )?);
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, u, &prov)?);
+                    inserted_ids.push(routed.add_operation_with_provenance(
+                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                        prov.clone(),
+                    )?);
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, u, &prov)?);
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    inserted_ids.push(routed.add_operation_with_provenance(
+                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                        prov.clone(),
+                    )?);
+                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    if h_as_rz_sx {
+                        routed
+                            .add_global_phase(ParameterExpr::constant(1.5 * std::f64::consts::PI));
                     }
                 } else {
                     inserted_ids.push(routed.add_operation_with_provenance(
