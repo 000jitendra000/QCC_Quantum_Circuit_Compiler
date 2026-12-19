@@ -33,7 +33,10 @@ use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
 use crate::routing::metrics::RoutingMetrics;
 use crate::routing::pathfinding::RoutingError;
-use crate::routing::placement::{place_circuit_with_distances_and_threads, PlacementStrategy};
+use crate::routing::placement::{
+    find_vf2_layout_for_circuit, is_zero_swap_layout, place_circuit_with_distances_and_threads,
+    PlacementStrategy, Vf2Config, Vf2Outcome,
+};
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::routing::sabre::fast::{
     fast_route_single_pass, materialize_routed_circuit, FastIndexedCircuit, FastTargetCache,
@@ -306,21 +309,54 @@ impl SabreBidirectionalRouter {
                 }
                 layout
             }
-            None => {
-                let placement_res = place_circuit_with_distances_and_threads(
-                    circuit,
-                    &cache.distances,
-                    self.config.placement_strategy,
-                    self.config.threads,
-                )?;
-                placement_res.layout
-            }
+            None => match self.config.placement_strategy {
+                PlacementStrategy::Vf2 { call_limit } => {
+                    let vf2_cfg = Vf2Config {
+                        call_limit,
+                        max_trials: 1,
+                        strict_direction: false,
+                    };
+                    match find_vf2_layout_for_circuit(circuit, target, &vf2_cfg)? {
+                        Vf2Outcome::Found(matched) => matched.layout,
+                        Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
+                            let placement_res = place_circuit_with_distances_and_threads(
+                                circuit,
+                                &cache.distances,
+                                PlacementStrategy::Weighted,
+                                self.config.threads,
+                            )?;
+                            placement_res.layout
+                        }
+                    }
+                }
+                strat => {
+                    let placement_res = place_circuit_with_distances_and_threads(
+                        circuit,
+                        &cache.distances,
+                        strat,
+                        self.config.threads,
+                    )?;
+                    placement_res.layout
+                }
+            },
         };
 
         let fwd_indexed = FastIndexedCircuit::from_circuit(circuit, &mut cache, target)?;
 
-        // If refinement_rounds <= 1, execute standard forward SABRE without reverse refinement
-        if self.config.refinement_rounds <= 1 {
+        // If refinement_rounds <= 1, OR VF2 found an exact 0-SWAP embedding for a unitary circuit,
+        // execute a single forward pass with 0 SWAPs (skipping redundant reverse refinement).
+        let is_unitary_only = !circuit.graph.nodes().any(|n| {
+            matches!(
+                n.operation,
+                Operation::Measure { .. } | Operation::Reset { .. } | Operation::Classical { .. }
+            )
+        });
+        let vf2_zero_swap_fast_path = matches!(
+            self.config.placement_strategy,
+            PlacementStrategy::Vf2 { .. }
+        ) && is_unitary_only
+            && is_zero_swap_layout(circuit, &cache.distances, &base_initial);
+        if self.config.refinement_rounds <= 1 || vf2_zero_swap_fast_path {
             let fwd_out = fast_route_single_pass(
                 circuit,
                 &fwd_indexed,

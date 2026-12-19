@@ -31,7 +31,9 @@ use crate::optimizer::report::CircuitMetrics;
 use crate::routing::greedy::BaselineRouter;
 use crate::routing::layout_map::LayoutError;
 use crate::routing::pathfinding::RoutingError;
-use crate::routing::placement::PlacementError;
+use crate::routing::placement::{
+    apply_vf2_post_layout, PlacementError, PlacementStrategy, Vf2PostLayoutConfig,
+};
 use crate::routing::sabre::SabreBidirectionalRouter;
 use crate::routing::search::MultiCandidateSearchRunner;
 use crate::scheduler::alap::AlapScheduler;
@@ -356,10 +358,18 @@ impl CompilerPipeline {
             self.config.translation.enable_direction_correction,
         );
 
+        let effective_placement_strategy = if self.config.use_vf2_layout {
+            PlacementStrategy::Vf2 {
+                call_limit: self.config.vf2_call_limit,
+            }
+        } else {
+            self.config.placement_strategy
+        };
+
         let (routed_circuit, mut circuit_layout, routing_report) = match &self.config.router {
             RouterChoice::Sabre(sabre_config) => {
                 let mut cfg = sabre_config.clone();
-                cfg.placement_strategy = self.config.placement_strategy;
+                cfg.placement_strategy = effective_placement_strategy;
                 cfg.threads = self.config.threads;
                 let router = SabreBidirectionalRouter::with_config(cfg);
                 let (routed, rep) = router.route_circuit(
@@ -370,7 +380,7 @@ impl CompilerPipeline {
 
                 let stage_rep = RoutingStageReport {
                     router_name: "SabreBidirectionalRouter".to_string(),
-                    placement_strategy: format!("{:?}", self.config.placement_strategy),
+                    placement_strategy: format!("{effective_placement_strategy:?}"),
                     swaps_inserted: rep.swaps_inserted,
                     original_operations: rep.original_operations,
                     routed_operations: rep.routed_operations,
@@ -407,7 +417,7 @@ impl CompilerPipeline {
                 if search_config.is_single_candidate() {
                     // Single-candidate fast path: 100% backward compatible with baseline SABRE
                     let mut cfg = search_config.baseline_sabre_config();
-                    cfg.placement_strategy = self.config.placement_strategy;
+                    cfg.placement_strategy = effective_placement_strategy;
                     if self.config.threads.is_some() {
                         cfg.threads = self.config.threads;
                     }
@@ -421,7 +431,7 @@ impl CompilerPipeline {
                     let stage_rep = RoutingStageReport {
                         router_name: "SabreBidirectionalRouter [MultiCandidate Baseline]"
                             .to_string(),
-                        placement_strategy: format!("{:?}", self.config.placement_strategy),
+                        placement_strategy: format!("{effective_placement_strategy:?}"),
                         swaps_inserted: rep.swaps_inserted,
                         original_operations: rep.original_operations,
                         routed_operations: rep.routed_operations,
@@ -619,6 +629,90 @@ impl CompilerPipeline {
             Some(build_skipped_pass_report(
                 "kak_resynthesis",
                 "KAK Two-Qubit Block Resynthesis",
+                0,
+                pass_config,
+                Some(&final_phys_circuit),
+                &self.config.diagnostics,
+            ))
+        } else {
+            None
+        };
+
+        // --------------------------------------------------------------------
+        // 4.6 Post-Routing VF2PostLayout Physical Subgraph Remapping (V4-S01.P088)
+        // --------------------------------------------------------------------
+        let vf2_post_diag = if self.config.vf2_post_layout {
+            let vf2_start = if self.config.diagnostics.enabled {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let circuit_before_vf2 = if self.config.diagnostics.enabled {
+                Some(final_phys_circuit.clone())
+            } else {
+                None
+            };
+
+            let vf2_post_cfg = Vf2PostLayoutConfig {
+                call_limit: self.config.vf2_call_limit,
+                ..Default::default()
+            };
+            let vf2_rep = apply_vf2_post_layout(
+                &mut final_phys_circuit,
+                &mut circuit_layout,
+                target,
+                &vf2_post_cfg,
+            )?;
+
+            if self.config.verify_each_stage {
+                final_phys_circuit.validate().map_err(|e| {
+                    CompilerError::InvalidInput(format!(
+                        "graph invalid after Stage 4.6 VF2PostLayout: {e}"
+                    ))
+                })?;
+            }
+
+            let duration_ms = vf2_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
+            if self.config.diagnostics.enabled {
+                let mut pass_config = BTreeMap::new();
+                pass_config.insert("vf2_post_layout".to_string(), serde_json::json!(true));
+                pass_config.insert("remapped".to_string(), serde_json::json!(vf2_rep.remapped));
+                pass_config.insert(
+                    "candidates_evaluated".to_string(),
+                    serde_json::json!(vf2_rep.candidates_evaluated),
+                );
+                pass_config.insert(
+                    "calls_used".to_string(),
+                    serde_json::json!(vf2_rep.calls_used),
+                );
+                pass_config.insert(
+                    "exhausted_limit".to_string(),
+                    serde_json::json!(vf2_rep.exhausted_limit),
+                );
+                let before_ref = circuit_before_vf2
+                    .as_ref()
+                    .expect("captured when diagnostics enabled");
+                Some(build_ran_pass_report(
+                    "vf2_post_layout",
+                    "VF2 Post-Routing Subgraph Remapping",
+                    0,
+                    pass_config,
+                    before_ref,
+                    &final_phys_circuit,
+                    duration_ms,
+                    vec![],
+                    PassVerification::not_run(),
+                    &self.config.diagnostics,
+                ))
+            } else {
+                None
+            }
+        } else if self.config.diagnostics.enabled {
+            let mut pass_config = BTreeMap::new();
+            pass_config.insert("vf2_post_layout".to_string(), serde_json::json!(false));
+            Some(build_skipped_pass_report(
+                "vf2_post_layout",
+                "VF2 Post-Routing Subgraph Remapping",
                 0,
                 pass_config,
                 Some(&final_phys_circuit),
@@ -899,6 +993,12 @@ impl CompilerPipeline {
         }
 
         if let Some(mut diag) = kak_diag {
+            diag.execution_order = pass_diagnostics.len();
+            pass_diagnostics.push(diag.clone());
+            opt_context.push_diagnostic_report(diag);
+        }
+
+        if let Some(mut diag) = vf2_post_diag {
             diag.execution_order = pass_diagnostics.len();
             pass_diagnostics.push(diag.clone());
             opt_context.push_diagnostic_report(diag);

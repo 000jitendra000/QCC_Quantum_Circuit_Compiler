@@ -22,6 +22,12 @@ pub enum PlacementStrategy {
     /// Interaction-weighted mapping prioritizing frequently interacting qubit pairs.
     #[default]
     Weighted,
+    /// Bounded deterministic VF2 subgraph isomorphism placement (`0` SWAPs when embeddable),
+    /// falling back seamlessly to [`Self::Weighted`] when unembeddable or hitting `call_limit`.
+    Vf2 {
+        /// Maximum recursive DFS search calls permitted before falling back.
+        call_limit: usize,
+    },
 }
 
 /// Output result produced by a placement algorithm.

@@ -26,9 +26,12 @@ pub use metrics::RoutingMetrics;
 pub use parallel::run_in_thread_pool;
 pub use pathfinding::{are_physical_neighbors, find_shortest_path, path_length, RoutingError};
 pub use placement::{
+    apply_vf2_post_layout, find_vf2_layout, find_vf2_layout_for_circuit, is_zero_swap_layout,
     place_best_of, place_circuit, place_circuit_with_coupling, DegreePlacer, IdentityPlacer,
     InteractionGraph, PlacementError, PlacementResult, PlacementScore, PlacementStrategy,
-    RandomPlacer, TopologyDistances, WeightedPlacer,
+    RandomPlacer, SubgraphScore, TopologyDistances, Vf2Config, Vf2MatchResult, Vf2MultiMatchResult,
+    Vf2Outcome, Vf2PostLayoutConfig, Vf2PostLayoutReport, WeightedPlacer, DEFAULT_VF2_CALL_LIMIT,
+    DEFAULT_VF2_MAX_TRIALS,
 };
 pub use provenance::{RouteOperationKind, RouteProvenanceRecord, RouteProvenanceTracker};
 pub use route_state::RouteState;

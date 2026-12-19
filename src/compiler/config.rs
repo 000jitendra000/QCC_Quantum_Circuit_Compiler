@@ -8,7 +8,7 @@ use crate::compiler::pass_diagnostic::PassDiagnosticConfig;
 use crate::optimizer::config::{OptimizationLevel, OptimizerConfig};
 use crate::routing::greedy::BaselineRouterConfig;
 use crate::routing::layout_map::LayoutMap;
-use crate::routing::placement::PlacementStrategy;
+use crate::routing::placement::{PlacementStrategy, DEFAULT_VF2_CALL_LIMIT};
 use crate::routing::sabre::SabreRouterConfig;
 use crate::routing::search::MultiCandidateRoutingConfig;
 use crate::scheduler::alap::AlapMakespanPolicy;
@@ -126,6 +126,12 @@ pub struct CompilerConfig {
     pub elide_swaps: bool,
     /// Whether post-routing KAK two-qubit block consolidation and resynthesis is enabled (ADR-0007, default: true in v0.4.0).
     pub kak_resynthesis: bool,
+    /// Whether to try bounded deterministic `VF2Layout` before falling back to `WeightedPlacer` (default: false).
+    pub use_vf2_layout: bool,
+    /// Whether to run post-routing `VF2PostLayout` physical subgraph remapping before legality validation (default: false).
+    pub vf2_post_layout: bool,
+    /// Recursive DFS call limit for bounded VF2 subgraph isomorphism queries (default: `50_000`).
+    pub vf2_call_limit: usize,
     /// Optional worker thread count for threshold-gated parallel placement and routing.
     ///
     /// - `None` (default): automatic (uses Rayon's default global pool when compiled with `parallel`).
@@ -151,6 +157,9 @@ impl Default for CompilerConfig {
             verify_each_stage: false,
             elide_swaps: true,
             kak_resynthesis: true,
+            use_vf2_layout: false,
+            vf2_post_layout: false,
+            vf2_call_limit: DEFAULT_VF2_CALL_LIMIT,
             threads: None,
             diagnostics: PassDiagnosticConfig::default(),
         }
@@ -272,6 +281,24 @@ impl CompilerConfig {
     /// Configures whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007).
     pub fn with_kak_resynthesis(mut self, enabled: bool) -> Self {
         self.kak_resynthesis = enabled;
+        self
+    }
+
+    /// Configures whether bounded `VF2Layout` subgraph isomorphism placement runs before `WeightedPlacer`.
+    pub fn with_vf2_layout(mut self, enabled: bool) -> Self {
+        self.use_vf2_layout = enabled;
+        self
+    }
+
+    /// Configures whether post-routing `VF2PostLayout` physical subgraph remapping runs before Stage 5 legality validation.
+    pub fn with_vf2_post_layout(mut self, enabled: bool) -> Self {
+        self.vf2_post_layout = enabled;
+        self
+    }
+
+    /// Configures the recursive DFS call limit for bounded VF2 queries.
+    pub fn with_vf2_call_limit(mut self, call_limit: usize) -> Self {
+        self.vf2_call_limit = call_limit;
         self
     }
 

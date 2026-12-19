@@ -48,5 +48,8 @@ mod fast_sabre;
 #[path = "routing/parallel_determinism.rs"]
 mod parallel_determinism;
 
+#[path = "routing/vf2_layout.rs"]
+mod vf2_layout;
+
 #[path = "routing/regressions/mod.rs"]
 mod regressions;

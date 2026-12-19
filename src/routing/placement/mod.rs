@@ -14,6 +14,8 @@ pub mod interaction_graph;
 pub mod score;
 pub mod strategy;
 pub mod trivial;
+pub mod vf2;
+pub mod vf2_post;
 pub mod weighted;
 
 pub use degree::DegreePlacer;
@@ -22,6 +24,13 @@ pub use interaction_graph::InteractionGraph;
 pub use score::PlacementScore;
 pub use strategy::{PlacementError, PlacementResult, PlacementStrategy};
 pub use trivial::{IdentityPlacer, RandomPlacer};
+pub use vf2::{
+    find_vf2_layout, find_vf2_layout_for_circuit, is_zero_swap_layout, Vf2Config, Vf2MatchResult,
+    Vf2MultiMatchResult, Vf2Outcome, DEFAULT_VF2_CALL_LIMIT, DEFAULT_VF2_MAX_TRIALS,
+};
+pub use vf2_post::{
+    apply_vf2_post_layout, SubgraphScore, Vf2PostLayoutConfig, Vf2PostLayoutReport,
+};
 pub use weighted::WeightedPlacer;
 
 use crate::ir::circuit::Circuit;
@@ -72,6 +81,28 @@ pub(crate) fn place_circuit_with_distances_and_threads(
         PlacementStrategy::Weighted => {
             WeightedPlacer::new().place_with_threads(&interactions, distances, threads)
         }
+        PlacementStrategy::Vf2 { call_limit } => {
+            let vf2_cfg = Vf2Config {
+                call_limit,
+                max_trials: 1,
+                strict_direction: false,
+            };
+            match find_vf2_layout(&interactions, distances, None, &vf2_cfg)? {
+                Vf2Outcome::Found(matched) => {
+                    let score = PlacementScore::evaluate(&matched.layout, &interactions, distances);
+                    Ok(PlacementResult {
+                        logical_qubits: matched.layout.num_logical(),
+                        physical_qubits: matched.layout.num_physical(),
+                        layout: matched.layout,
+                        strategy: PlacementStrategy::Vf2 { call_limit },
+                        score,
+                    })
+                }
+                Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
+                    WeightedPlacer::new().place_with_threads(&interactions, distances, threads)
+                }
+            }
+        }
         other => place_with_graph_and_distances(&interactions, distances, other),
     }
 }
@@ -88,6 +119,28 @@ fn place_with_graph_and_distances(
         }
         PlacementStrategy::Degree => DegreePlacer::new().place(interactions, distances),
         PlacementStrategy::Weighted => WeightedPlacer::new().place(interactions, distances),
+        PlacementStrategy::Vf2 { call_limit } => {
+            let vf2_cfg = Vf2Config {
+                call_limit,
+                max_trials: 1,
+                strict_direction: false,
+            };
+            match find_vf2_layout(interactions, distances, None, &vf2_cfg)? {
+                Vf2Outcome::Found(matched) => {
+                    let score = PlacementScore::evaluate(&matched.layout, interactions, distances);
+                    Ok(PlacementResult {
+                        logical_qubits: matched.layout.num_logical(),
+                        physical_qubits: matched.layout.num_physical(),
+                        layout: matched.layout,
+                        strategy: PlacementStrategy::Vf2 { call_limit },
+                        score,
+                    })
+                }
+                Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
+                    WeightedPlacer::new().place(interactions, distances)
+                }
+            }
+        }
     }
 }
 

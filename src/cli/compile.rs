@@ -83,6 +83,10 @@ pub struct CompileOptions {
     pub elide_swaps: bool,
     /// Whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007, default: true).
     pub kak_resynthesis: bool,
+    /// Whether to attempt bounded `VF2Layout` exact 0-SWAP placement before `WeightedPlacer` (default: false).
+    pub use_vf2_layout: bool,
+    /// Whether to run post-routing `VF2PostLayout` subgraph remapping before legality validation (default: false).
+    pub vf2_post_layout: bool,
     /// Number of routing candidates to explore (default: 1).
     pub routing_candidates: usize,
     /// Optional routing objective specification ("min-swaps", "min-depth", "min-cx", "min-gates").
@@ -114,6 +118,8 @@ impl Default for CompileOptions {
             enable_commutative_cancellation: false,
             elide_swaps: true,
             kak_resynthesis: true,
+            use_vf2_layout: false,
+            vf2_post_layout: false,
             routing_candidates: 1,
             routing_objective: None,
             threads: None,
@@ -183,6 +189,16 @@ pub fn print_compile_help() {
         "      --kak-resynthesis        Enable post-routing KAK two-qubit block resynthesis (ADR-0007, default: true)"
     );
     println!("      --no-kak-resynthesis     Disable post-routing KAK two-qubit block resynthesis");
+    println!(
+        "      --vf2-layout             Try bounded VF2Layout exact 0-SWAP placement before WeightedPlacer"
+    );
+    println!("      --no-vf2-layout          Disable VF2Layout pre-routing placement (default)");
+    println!(
+        "      --vf2-post-layout        Run post-routing VF2PostLayout physical subgraph remapping"
+    );
+    println!(
+        "      --no-vf2-post-layout     Disable post-routing VF2PostLayout remapping (default)"
+    );
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
         "      --routing-objective <OBJ> Routing objective: 'min-swaps' (default), 'min-depth', 'min-cx', 'min-gates'"
@@ -724,6 +740,18 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                 opts.kak_resynthesis = false;
                 explicit_kak = Some(false);
             }
+            "--vf2-layout" => {
+                opts.use_vf2_layout = true;
+            }
+            "--no-vf2-layout" => {
+                opts.use_vf2_layout = false;
+            }
+            "--vf2-post-layout" => {
+                opts.vf2_post_layout = true;
+            }
+            "--no-vf2-post-layout" => {
+                opts.vf2_post_layout = false;
+            }
             "-O" | "--opt-level" => {
                 i += 1;
                 if i >= args.len() {
@@ -914,6 +942,8 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.elide_swaps = opts.elide_swaps;
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
+            compiler_config.use_vf2_layout = opts.use_vf2_layout;
+            compiler_config.vf2_post_layout = opts.vf2_post_layout;
             compiler_config.threads = opts.threads;
             if opts.routing_candidates > 1 {
                 let mut builder = MultiCandidateRoutingConfig::builder()

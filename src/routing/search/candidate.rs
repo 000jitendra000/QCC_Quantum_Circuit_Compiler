@@ -107,6 +107,7 @@ pub fn derive_canonical_candidate_id(
         PlacementStrategy::Random { seed: s } => format!("rand_s{s:016x}"),
         PlacementStrategy::Degree => "deg".to_string(),
         PlacementStrategy::Weighted => "weight".to_string(),
+        PlacementStrategy::Vf2 { call_limit } => format!("vf2_c{call_limit}"),
     };
     let layout_suffix = match explicit_layout_index {
         Some(idx) => format!("_l{idx}"),
