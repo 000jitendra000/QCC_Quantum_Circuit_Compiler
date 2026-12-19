@@ -21,8 +21,24 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.7.0`** (`qcc 0.7.0` Rust crate & CLI + isolated `qcc-py 0.7.0` PyO3/Qiskit plugin — Stage `V4-S03` complete)
-- **What's New in `v0.7.0` (Roadmap v4.0 Stage `V4-S03`, Phases 98–103)**:
+- **Current Release**: **`v0.7.5`** (`qcc 0.7.5` Rust crate & CLI + isolated `qcc-py 0.7.5` PyO3/Qiskit plugin — Stage `V4-S04` complete)
+- **What's New in `v0.7.5` (Roadmap v4.0 Stage `V4-S04`, Phases 104–109, [`ADR-0011`](./docs/decisions/ADR-0011-nonlocal-phasepoly-zx.md))**:
+  - **Affine Phase-Polynomial IR, `PMH` & `GraySynth` (`f31d6f2`, `38bee9b`)**: Strictly convex `{CX, RZ, Z, S, Sdg, T, Tdg, X}` extraction (`u64` bitmasks, exact spinor global phase, `500`-case round-trip worst error `1.546e-15`), Patel–Markov–Hayes linear CNOT synthesis (`16q`: `160.0 → 101.7 CX`, `-36.5%`), Amy–Azimzadeh–Mosca recursive `GraySynth`, and hard cost-gated `PhasePolynomialPass` (`500`-case `CX: 1103 → 989`, `-10.3%`, worst error `1.399e-15`).
+  - **Symplectic `PauliNetworkPass` (`df9696d`)**: Compact `u64` signed Pauli strings with $O(1)$ symplectic commutation, exact $C^\dagger P C$ conjugation across all 11 Clifford generators (`608` matrix checks), commutation-aware gadget merging, balanced-depth $O(\log w)$ CNOT trees, and hard cost-gating (`Hamiltonian 2Q: 16 → 6`, `QAOA RZZ+2π: 3 → 1`, `500`-case `worst_err = 8.400e-16`).
+  - **Pure-Safe-Rust Bounded `ZxSimplifyPass` & gFlow Extraction (`657107b`)**: Deterministic `Vec`/`BTreeMap`/`BTreeSet` open `ZxGraph` (zero new crates, zero `unsafe`) with exact global-phase tracking across `lcomp` (`1.388e-16`), `pivot` (`2.001e-16`), and `gadget_fuse` (`1.755e-16`), plus Backens et al. GF(2) frontier extraction (`H-CX-H-CZ: 2 → 0`, `3Q: 4 → 0`, `500`-case `2Q: 1440 → 1233`, `-14.4%`, `aborted = 0`, `worst_err = 9.092e-16`).
+  - **`OptimizationLevel::O3` Orchestration & Overrides (`800b4c7`)**: Wires `PhasePolynomialPass -> PauliNetworkPass -> ZxSimplifyPass -> TrailingPeephole` into `O3` (leaving `O0`–`O2` **100% byte-identical** with zero non-local diagnostics), adds CLI `--[no-]phase-poly` / `--[no-]pauli-network` / `--[no-]zx-opt` and Python `enable_phase_polynomial` / `enable_pauli_network` / `enable_zx_opt` kwargs (`opt_level=2` default preserved), and adds independent Qiskit `2.6.2` `O3` oracle verification (`tools/independent_oracle/tests/test_o3_nonlocal_oracle.py`).
+  - **Phase 70 `O2` vs. `O3` vs. Qiskit `2.6.2` (`18` workloads × `3` trials, `18/18` `Statevector < 1e-12`, `target/v4_s04_v075_bench/v075_results.json`)**:
+
+| Config | Total CX | Agg. Depth | Med Rust ms | Med Py ms | W/T/L vs QO2 / QO3 | Worst SV Err |
+|---|---:|---:|---:|---:|:---:|---:|
+| `QCC O2 (B=1)` | 293 | 601 | 2.18 | 2.82 | `0 / 10 / 8` | `9.23e-16` |
+| `QCC O3 (B=1)` | 295 | 623 | 3.41 | 3.94 | `2 / 9 / 7` | `8.95e-16` |
+| `QCC O2 (B=4 + score_after_kak)` | **266** | 597 | 7.97 | 8.90 | `4 / 9 / 5` | `6.41e-16` |
+| `QCC O3 (B=4 + score_after_kak)` | 270 | 633 | 7.72 | 8.48 | **`5 / 9 / 4`** | `8.95e-16` |
+| `Qiskit 2.6.2 O2` / `O3` | 267 / 267 | 553 / 551 | — | 14.46 / 15.86 | — | `9.06e-16` |
+
+  - **Honest Trade-offs**: `O3` wins sharply on non-local parity/Clifford workloads (`05_nontrivial_routing: 6 → 2`, `c0036: 12 → 9` at `B=1` / `10 → 7` at `B=4+skak`, `parity_cascade_3q: 20 → 7`, `hamiltonian_pauli_3q: 12 → 6`, `zx_hadamard_cancel_3q: 4 → 0`) and cuts `hh133_routed_ising_200` depth by **`-21.3%`** (`1345 → 1059`, `rzz 187 → 185`, `cz 2304 → 2424`, `843.26 ms` vs `624.30 ms`), while pre-routing topology-blind ZX rewriting regresses `c0076_logical_swap_stress_5q_ring` (`22 → 35` CX at `B=1`, `22 → 33` CX at `B=4+skak`), leaving `O2` as the default.
+- **Previously Shipped in `v0.7.0` (Roadmap v4.0 Stage `V4-S03`, Phases 98–103)**:
   - **Calibration Provenance, Crosstalk & `BoxBoundary` (`2453717`, [`ADR-0010`](./docs/decisions/ADR-0010-calibration-fidelity-dd.md))**: Extends `TargetCalibration` backward-compatibly with `MetricKind` / `MetricValue<T>` provenance accessors, sparse canonical `zz_crosstalk_hz`, and strict `Operation::BoxBoundary` timing-region annotations (`Ns` vs `Dt` vs `Stretch`, opaque to every optimizer pass). Uncalibrated presets (`heavy_hex_27/65/127/133/156`, `heron_line_5_fractional`) keep all calibration/timing fields strictly `None`.
   - **Sub-Millisecond Log-Infidelity Dijkstra & Analytical $F_{\text{est}}$ (`3c79261`)**: All-pairs log-infidelity edge-weight matrix (`heavy_hex_156` in **`0.554 ms` min / `0.571 ms` med**) plus analytical independent-error `AnalyticalFidelityEstimator` (explicitly a proxy, **not** density-matrix simulation).
   - **Calibration-Aware `max-fidelity` Routing (`0985bcf` + `v0.7.0` cut-escape fix)**: Upgrades `WeightedPlacer`, `VF2PostLayout`, and SABRE (`fast.rs` ↔ reference `SabreHeuristic` parity verified; `--routing-objective max-fidelity`, fail-closed on uncalibrated targets; `--threads 1 == --threads 4` byte-identical SHA-256). Adds normalized `swap_edge_weight` scaling and a guaranteed-progress hop-distance release escape for full-width heterogeneous Heavy-Hex cuts.

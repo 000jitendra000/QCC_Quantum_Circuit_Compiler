@@ -1,7 +1,7 @@
 //! Cost-gated bounded local ZX-calculus simplification pass (`ADR-0011`, `V4-S04.P107`).
 //!
 //! Extracts strictly convex `{h, z, s, sdg, t, tdg, rz, x, sx, sxdg, rx, ry, cx, cz, swap}`
-//! slices into [`ZxGraph`]s, runs bounded gFlow-preserving Clifford simplification
+//! slices into [`crate::optimizer::nonlocal::ZxGraph`]s, runs bounded gFlow-preserving Clifford simplification
 //! (`lcomp`, `pivot`, `gadget_fuse`), extracts circuits via frontier Gaussian elimination
 //! over $\mathbb{F}_2$, and commits replacements atomically through [`CircuitTransaction`]
 //! **only when** the hard `ADR-0011` cost gate passes:

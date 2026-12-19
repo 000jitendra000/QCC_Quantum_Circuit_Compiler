@@ -1,6 +1,6 @@
 # ADR-0011: Dual-IR Non-Local Optimization Boundary, Phase Polynomials, Pauli Networks & Bounded ZX Rewriting
 
-- **Status**: Accepted (Stage `V4-S04`, Phase 104)
+- **Status**: Accepted & Implemented (`v0.7.5`, Stage `V4-S04`, Phases 104–109)
 - **Date**: 2026-12-19
 - **Deciders**: QCC Core Engineering
 - **Extends**: `QccIR` basic-block DAGs (`src/ir/`), transactional rewriting (`src/ir/rewrite/`), `ADR-0001` (clean ancillas), `ADR-0007` (KAK 2Q resynthesis), and `ADR-0010` (`Operation::BoxBoundary`).
@@ -90,3 +90,30 @@ To guarantee zero regressions when non-local passes activate in `OptimizationLev
 ### Trade-offs
 - `u64` bitmasks cap individual phase-polynomial slices at 64 active qubits (more than sufficient for local/regional subcircuits; wider circuits split cleanly into convex slices).
 - `BoxBoundary` and non-alphabet gates fragment extraction into multiple convex slices rather than spanning across opaque timing regions.
+- **Topology-Blind Pre-Routing ZX Trade-off (`c0076`)**: Because `ZxSimplifyPass` executes logically prior to Stage 3 routing, it can occasionally convert locally adjacent gates into fewer logical `CZ`s that require extra routing `SWAP`s on constrained rings (notably `c0076_logical_swap_stress_5q_ring`: `22 -> 35` CX at `B=1`, `22 -> 33` CX at `B=4+score_after_kak`). This is why `OptimizationLevel::O2` remains the default and `O3` is opt-in; future work may gate pre-routing ZX rewrites with a topology-aware routing-cost estimate.
+
+---
+
+## 4. Verified `v0.7.5` Empirical Results
+
+- **Phase 104 (`f31d6f2`) — Phase-Polynomial Extraction**: `500`-case deterministic round-trip worst error `1.546e-15`.
+- **Phase 105 (`38bee9b`) — `PMH` & `GraySynth` (`PhasePolynomialPass`)**:
+  - `PMH` linear CNOT scaling (`2q`–`16q`): `k=2: 8.0→1.3 (-83.8%)`, `k=4: 24.0→6.8 (-71.7%)`, `k=8: 60.0→26.4 (-56.0%)`, `k=12: 100.0→57.1 (-42.9%)`, `k=16: 160.0→101.7 (-36.5%)`.
+  - `500`-case random pass sweep: `accepted=1009, rejected=325, CX: 1103 -> 989 (-10.3%), worst_err=1.399e-15`.
+- **Phase 106 (`df9696d`) — Symplectic `PauliNetworkPass`**:
+  - Exhaustive 11-Clifford matrix conjugation proof (608 checks) + all 256 2Q Pauli commutation pairs passed (`< 1e-12`).
+  - Hamiltonian commuting fixture: `2Q: 16 -> 6 (-62.5%, err=3.554e-16)`; QAOA `RZZ+2π` spinor fixture: `2Q: 3 -> 1 (-66.7%, err=1.241e-16)`.
+  - `500`-case random pass sweep: `accepted=224, rejected=782, merged=238, 2Q: 2081 -> 2014 (-3.2%), worst_err=8.400e-16`.
+- **Phase 107 (`657107b`) — Bounded `ZxSimplifyPass` & gFlow Extraction**:
+  - Rule-by-rule exact tensor-contraction phase diffs: `roundtrip=4.041e-16`, `lcomp_worst=1.388e-16`, `pivot_worst=2.001e-16`, `gadget_fuse=1.755e-16`.
+  - Non-local fixtures: `H-CX-H-CZ` `2 -> 0`, `3Q` conjugated cancellation `4 -> 0` (`<= 1.144e-16`).
+  - `500`-case random pass sweep: `accepted=323, rejected=684, aborted=0, v_removed=224, 2Q: 1440 -> 1233 (-14.4%), worst_err=9.092e-16`.
+- **Phase 108–109 (`800b4c7` / `v0.7.5`) — `O3` vs. `O2` vs. Qiskit `2.6.2` (`target/v4_s04_v075_bench/v075_results.json`)**:
+  - Phase 70 (`18` workloads × `3` trials, `{rz, sx, cx}`, `18/18` Qiskit `Statevector < 1e-12`):
+    - `qcc_o2_b1`: `293 CX / d 601 / 2.18 ms Rust / 2.82 ms Py` (`W/T/L 0/10/8`)
+    - `qcc_o3_b1`: `295 CX / d 623 / 3.41 ms Rust / 3.94 ms Py` (`W/T/L 2/9/7`; wins on `05_nontrivial_routing 6→2`, `c0036 12→9`, `c0037 54→52`, `c0068 23→21`; loss on `c0076 22→35`)
+    - `qcc_o2_b4_skak`: **`266 CX / d 597 / 7.97 ms Rust / 8.90 ms Py`** (`W/T/L 4/9/5`)
+    - `qcc_o3_b4_skak`: `270 CX / d 633 / 7.72 ms Rust / 8.48 ms Py` (**`W/T/L 5/9/4`** vs. Qiskit `O2`/`O3`; `c0036 10→7`, `05 6→2`, `c0076 22→33`)
+    - `qiskit_o2` / `qiskit_o3`: `267 CX / d 553 (14.46 ms)` / `267 CX / d 551 (15.86 ms)`
+  - `hh133_routed_ising_200` (`heavy_hex_133_fractional`): `O2: 2Q=2491 (rzz=187, cz=2304), d=1345, 624.30 ms` vs. `O3: 2Q=2609 (rzz=185, cz=2424), d=1059 (-21.3%), 843.26 ms`.
+  - Independent Qiskit `2.6.2` `O3` oracle (`test_o3_nonlocal_oracle.py`): `18/18` Phase 70 (`O2` & `O3`, `B=1` & `B=4+skak`, worst `O2=9.560e-16`, `O3=1.412e-15`, ancilla `0.000e+00`); non-local stress cuts (`parity_cascade_3q: 20→7`, `hamiltonian_pauli_3q: 12→6`, `zx_hadamard_cancel_3q: 4→0`); `3/3` fault probes detected.

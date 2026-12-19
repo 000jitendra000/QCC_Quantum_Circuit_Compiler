@@ -463,3 +463,15 @@
   - `V4-S04.P109.T06.C02`: Annotated tag `v0.7.5` points to release commit.
   - `V4-S04.P109.T06.C03`: Commit/tag messages accurately summarize `V4-S04`.
   - `V4-S04.P109.T06.C04`: No unrequested `git push` executed.
+
+---
+
+## Stage `V4-S04` Completion Ledger (`v0.7.5`)
+
+- **Status**: **Completed & Verified Locally** (`2026-12-19`, annotated tag `v0.7.5`, unpushed)
+- **Phase 104 (`f31d6f2`)**: `ADR-0011`, `S04_tasks.md`, convex `PhasePolynomial` extraction & round-trip (`500`-case worst err `1.546e-15`).
+- **Phase 105 (`38bee9b`)**: `PMH` linear CNOT synthesis, `GraySynth`, `PhasePolynomialPass`, and `stage_replace_sequence` parallel-branch partition fix (`500`-case `CX: 1103 → 989`, `-10.3%`, worst err `1.399e-15`).
+- **Phase 106 (`df9696d`)**: Symplectic `PauliString` conjugation (11 Cliffords, 608 matrix checks + 256 commutation pairs), `PauliNetworkPass` (`Hamiltonian 16 → 6`, `QAOA RZZ+2π 3 → 1`, `500`-case worst err `8.400e-16`).
+- **Phase 107 (`657107b`)**: Deterministic pure-safe-Rust `ZxGraph`, `lcomp`/`pivot`/`gadget_fuse`, GF(2) frontier extraction, and `ZxSimplifyPass` (`500`-case `2Q: 1440 → 1233`, `-14.4%`, `aborted=0`, worst err `9.092e-16`).
+- **Phase 108 (`800b4c7`)**: `OptimizationLevel::O3` non-local orchestration, CLI `--[no-]phase-poly`/`--[no-]pauli-network`/`--[no-]zx-opt`, Python `enable_*` kwargs, byte-identical `O0`–`O2`, and Phase 70 gap-closure benchmark (`O3 B=4+skak` `5/9/4` W/T/L vs. Qiskit O2/O3; honest `c0076` regression documented).
+- **Phase 109 (`v0.7.5`)**: Independent Qiskit `2.6.2` `O3` oracle (`test_o3_nonlocal_oracle.py`: `18/18` Phase 70 `O2`/`O3` `B=1`/`B=4+skak`, `3/3` stress cuts, `3/3` fault probes), version bump `0.7.5`, docs refresh, and Tier 2 Release Gate.

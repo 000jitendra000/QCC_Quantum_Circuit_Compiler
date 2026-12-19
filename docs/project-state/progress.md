@@ -1348,6 +1348,31 @@ Active Next Task: Stage V4-S03 (v0.7.0) Released Locally — Ready for Review / 
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.7.0`**
 
+---
+
+## Roadmap v4.0 — Stage `V4-S04` (`Phases 104–109`, Release `v0.7.5`)
+
+- **Completion Date**: 2026-12-19
+- **Status**: Completed & Verified Locally (Annotated tag `v0.7.5`)
+- **Commit Ledger**:
+  - **Phase 104 (`f31d6f2`)**: `ADR-0011` (`docs/decisions/ADR-0011-nonlocal-phasepoly-zx.md`), `docs/roadmap/v4/S04_tasks.md` (`36` tasks / `144` checks), convex `{CX, RZ, Z, S, Sdg, T, Tdg, X}` `PhasePolynomial` IR extraction & round-trip (`500`-case worst error `1.546e-15`)
+  - **Phase 105 (`38bee9b`)**: `PMH` linear CNOT synthesis (`16q`: `160.0 → 101.7 CX`, `-36.5%`), Amy–Azimzadeh–Mosca recursive `GraySynth`, cost-gated `PhasePolynomialPass` (`500`-case `CX: 1103 → 989`, `-10.3%`, worst error `1.399e-15`), and `stage_replace_sequence` parallel-branch partition fix
+  - **Phase 106 (`df9696d`)**: Symplectic `PauliString` conjugation (11 Cliffords, 608 exact matrix checks + 256 commutation pairs), `PauliNetworkPass` (`Hamiltonian 2Q: 16 → 6`, `QAOA RZZ+2π: 3 → 1`, `500`-case `2Q: 2081 → 2014`, `-3.2%`, worst error `8.400e-16`)
+  - **Phase 107 (`657107b`)**: Deterministic pure-safe-Rust `ZxGraph`, `lcomp`/`pivot`/`gadget_fuse` exact scalar-phase rules (`<= 2.001e-16`), Backens et al. GF(2) frontier extraction, and `ZxSimplifyPass` (`H-CX-H-CZ: 2 → 0`, `3Q: 4 → 0`, `500`-case `2Q: 1440 → 1233`, `-14.4%`, `aborted=0`, worst error `9.092e-16`)
+  - **Phase 108 (`800b4c7`)**: `OptimizationLevel::O3` non-local orchestration (`PhasePolynomial -> PauliNetwork -> ZxSimplify -> TrailingPeephole`), byte-identical `O0`–`O2`, CLI `--[no-]phase-poly`/`--[no-]pauli-network`/`--[no-]zx-opt`, Python `enable_*` kwargs (`opt_level=2` default preserved), and `heavy_hex_127` bounded smoke
+  - **Phase 109 (`v0.7.5`)**: Independent Qiskit `2.6.2` `O3` oracle (`tools/independent_oracle/tests/test_o3_nonlocal_oracle.py`), version bump (`qcc 0.7.5`, `qcc-py 0.7.5`), doc-link fixes (`pauli_gadget.rs`, `zx_simplify.rs`), docs refresh, full Tier 2 Release Gate, local commit & annotated tag `v0.7.5`
+- **Uncontended `v0.7.5` Benchmark Evidence (`target/v4_s04_v075_bench/v075_results.json`)**:
+  - **Phase 70 (`18` workloads × `3` trials, `{rz, sx, cx}`, `18/18` Qiskit `Statevector < 1e-12`)**: `qcc_o2_b1` `293 CX / d 601` (`2.18 / 2.82 ms`, `0/10/8`); `qcc_o3_b1` `295 CX / d 623` (`3.41 / 3.94 ms`, `2/9/7`); `qcc_o2_b4_skak` **`266 CX / d 597`** (`7.97 / 8.90 ms`, `4/9/5`); `qcc_o3_b4_skak` `270 CX / d 633` (`7.72 / 8.48 ms`, **`5/9/4`** vs Qiskit `O2`/`O3`); `qiskit_o2`/`o3` `267 / d 553 (14.46 ms)` & `267 / d 551 (15.86 ms)`. Honest trade-off: `O3` wins sharply on `05_nontrivial_routing` (`6 → 2`) and `c0036` (`12 → 9` / `10 → 7`), while topology-blind pre-routing ZX regresses `c0076` (`22 → 35` / `22 → 33`), keeping `O2` default.
+  - **`hh133_routed_ising_200` (`heavy_hex_133_fractional`)**: `O2: 2Q=2491 (rzz=187, cz=2304), d=1345, 624.30 ms` vs `O3: 2Q=2609 (rzz=185, cz=2424), d=1059 (-21.3%), 843.26 ms`.
+- **Tier 2 Release Gate Evidence (All 10 Checks Passed)**:
+  - `cargo fmt --check` (root + `crates/qcc-python/`), `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root + `crates/qcc-python/`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps`: **PASS** (zero warnings/errors)
+  - `cargo test --offline`: **1,739 passed / 0 failed / 0 ignored** across **45** entries (test binaries + doc-tests)
+  - `pytest crates/qcc-python/tests/ -v`: **20 / 20 passed** (`22.52s`)
+  - `test_fractional_oracle.py` + `test_o3_nonlocal_oracle.py`: **8 / 8 passed** (`23.12s`; fractional `18/18` worst `1.524e-15`, ancilla `0.000e+00`; `O3` Phase 70 `18/18` `O2` & `O3` `B=1`/`B=4+skak` worst `O2=9.560e-16`, `O3=1.412e-15`, ancilla `0.000e+00`; stress `parity_cascade_3q 20→7`, `hamiltonian_pauli_3q 12→6`, `zx_hadamard_cancel_3q 4→0`; `3/3` non-local fault probes detected)
+  - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
+  - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.7.5`**
+
 
 
 

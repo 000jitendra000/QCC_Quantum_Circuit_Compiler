@@ -480,7 +480,7 @@ impl PauliExtractConfig {
 }
 
 /// Value-semantic Pauli-gadget network over $k \le 64$ local qubits:
-/// $$U_{\text{exec}} = \left(\text{gadgets}[0], \dots, \text{gadgets}[m-1], \text{clifford\_frame}[0], \dots\right)$$
+/// $$U_{\text{exec}} = \left(\text{gadgets}\[0\], \dots, \text{gadgets}\[m-1\], \text{clifford\_frame}\[0\], \dots\right)$$
 /// with explicit scalar `global_phase` ($\phi$ in $e^{i\phi}$).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PauliNetwork {
