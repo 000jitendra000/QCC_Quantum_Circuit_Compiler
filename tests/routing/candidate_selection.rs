@@ -830,6 +830,7 @@ fn test_invalid_weights_and_normalization_edge_cases() {
         total_gate_count: 10,
         circuit_depth: 6,
         estimated_duration_ns: Some(120.0),
+        estimated_fidelity: None,
     };
     let score = ObjectiveEvaluator::evaluate(&snapshot, &zero_and_pos.function).unwrap();
     assert_eq!(
@@ -1024,6 +1025,7 @@ fn test_weighted_score_numerical_overflow_safety() {
         total_gate_count: 20,
         circuit_depth: 10,
         estimated_duration_ns: None,
+        estimated_fidelity: None,
     };
 
     let eval_err = ObjectiveEvaluator::evaluate(&snapshot, &large_weight_obj).unwrap_err();

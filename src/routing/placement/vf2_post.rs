@@ -75,6 +75,9 @@ pub struct SubgraphScore {
     pub total_ops: usize,
     /// Deterministic tie-break: sum of physical qubit indices in the active embedding.
     pub canonical_index_sum: usize,
+    /// Optional sum of static `|zz_crosstalk_hz|` across active 2Q pairs in the embedding
+    /// (used only as a tie-breaker when calibrated; strictly `None` when absent).
+    pub crosstalk_hz_sum: Option<f64>,
 }
 
 impl SubgraphScore {
@@ -86,8 +89,20 @@ impl SubgraphScore {
                 if cand_e + EPS < curr_e {
                     return true;
                 }
-                if (cand_e - curr_e).abs() <= EPS && allow_uncalibrated_index {
-                    return self.canonical_index_sum < current.canonical_index_sum;
+                if (cand_e - curr_e).abs() <= EPS {
+                    if let (Some(cx), Some(cur_cx)) =
+                        (self.crosstalk_hz_sum, current.crosstalk_hz_sum)
+                    {
+                        if cx + 1e-9 < cur_cx {
+                            return true;
+                        }
+                        if cur_cx + 1e-9 < cx {
+                            return false;
+                        }
+                    }
+                    if allow_uncalibrated_index {
+                        return self.canonical_index_sum < current.canonical_index_sum;
+                    }
                 }
                 false
             }
@@ -397,6 +412,7 @@ fn score_embedding(
             calibrated_ops: 0,
             total_ops,
             canonical_index_sum,
+            crosstalk_hz_sum: None,
         };
     };
 
@@ -454,12 +470,34 @@ fn score_embedding(
         None
     };
 
+    let mut crosstalk_sum = 0.0f64;
+    let mut has_crosstalk = false;
+    for op in ops {
+        if let Operation::Gate { qubits, .. } = op {
+            if qubits.len() == 2 {
+                let pa = PhysicalQubitId::new(perm[qubits[0].0] as u32);
+                let pb = PhysicalQubitId::new(perm[qubits[1].0] as u32);
+                if let Some(hz) = cal.zz_crosstalk_hz_value(pa, pb) {
+                    if hz.is_finite() {
+                        crosstalk_sum += hz.abs();
+                        has_crosstalk = true;
+                    }
+                }
+            }
+        }
+    }
+
     SubgraphScore {
         total_error,
         known_error_sum,
         calibrated_ops,
         total_ops,
         canonical_index_sum,
+        crosstalk_hz_sum: if has_crosstalk {
+            Some(crosstalk_sum)
+        } else {
+            None
+        },
     }
 }
 

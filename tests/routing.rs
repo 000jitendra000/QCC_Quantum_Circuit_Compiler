@@ -48,6 +48,9 @@ mod fast_sabre;
 #[path = "routing/fidelity_distance.rs"]
 mod fidelity_distance;
 
+#[path = "routing/fidelity_routing.rs"]
+mod fidelity_routing;
+
 #[path = "routing/parallel_determinism.rs"]
 mod parallel_determinism;
 

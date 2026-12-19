@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::routing::pathfinding::RoutingError;
-use crate::routing::placement::distance::TopologyDistances;
+use crate::routing::placement::distance::{LogInfidelityDistanceMatrix, TopologyDistances};
 use crate::routing::sabre::candidate::{CandidateGenerator, CandidateSwap};
 use crate::routing::sabre::decay::{DecayTable, DEFAULT_DECAY_DELTA};
 use crate::routing::sabre::scoring::ScoreComponents;
@@ -123,6 +123,8 @@ pub struct SabreHeuristic {
     decay: DecayTable,
     /// Optional random seed for tie-breaking.
     seed: Option<u64>,
+    /// Optional calibration-aware log-infidelity distance matrix for `max-fidelity` mode (ADR-0010).
+    log_infidelity_distances: Option<LogInfidelityDistanceMatrix>,
 }
 
 impl SabreHeuristic {
@@ -146,7 +148,35 @@ impl SabreHeuristic {
             distances,
             decay,
             seed,
+            log_infidelity_distances: None,
         })
+    }
+
+    /// Constructs a calibration-aware SABRE heuristic engine backed by a precomputed
+    /// [`LogInfidelityDistanceMatrix`] (ADR-0010) for strict `fast.rs` ↔ reference parity.
+    pub fn with_seed_and_fidelity(
+        target: &Target,
+        config: SabreHeuristicConfig,
+        seed: Option<u64>,
+        fidelity_distances: LogInfidelityDistanceMatrix,
+    ) -> Result<Self, RoutingError> {
+        config.validate()?;
+        let coupling = target.combined_coupling_graph();
+        let distances = TopologyDistances::from_coupling_graph(&coupling);
+        let decay = DecayTable::with_delta(target.num_qubits(), config.decay_delta)?;
+        Ok(Self {
+            config,
+            distances,
+            decay,
+            seed,
+            log_infidelity_distances: Some(fidelity_distances),
+        })
+    }
+
+    /// Returns a reference to the optional log-infidelity distance matrix.
+    #[inline]
+    pub fn log_infidelity_distances(&self) -> Option<&LogInfidelityDistanceMatrix> {
+        self.log_infidelity_distances.as_ref()
     }
 
     /// Constructs a new SABRE heuristic engine directly from a [`CouplingGraph`] with no seed.
@@ -171,6 +201,7 @@ impl SabreHeuristic {
             distances,
             decay,
             seed,
+            log_infidelity_distances: None,
         })
     }
 
@@ -289,36 +320,69 @@ impl SabreHeuristic {
             }
         }
 
-        // Compute normalized Front-Layer distance under virtual swap (u, v)
-        let front_cost = if front_pairs.is_empty() {
-            0.0
-        } else {
-            let mut sum = 0usize;
-            for &(p1, p2) in front_pairs {
-                let mp1 = apply_virtual_swap(p1, u, v);
-                let mp2 = apply_virtual_swap(p2, u, v);
-                sum += self.distances.distance_or(mp1, mp2, penalty);
-            }
-            sum as f64 / front_pairs.len() as f64
-        };
+        let (front_cost, lookahead_cost, swap_edge_cost) =
+            if let Some(fmat) = &self.log_infidelity_distances {
+                const FID_PENALTY: f64 = 1.0e6;
+                let fc = if front_pairs.is_empty() {
+                    0.0
+                } else {
+                    let mut sum = 0.0f64;
+                    for &(p1, p2) in front_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        let d = fmat.distance(mp1, mp2);
+                        sum += if d.is_finite() { d } else { FID_PENALTY };
+                    }
+                    sum / front_pairs.len() as f64
+                };
+                let lc = if lookahead_pairs.is_empty() {
+                    0.0
+                } else {
+                    let mut sum = 0.0f64;
+                    for &(p1, p2) in lookahead_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        let d = fmat.distance(mp1, mp2);
+                        sum += if d.is_finite() { d } else { FID_PENALTY };
+                    }
+                    sum / lookahead_pairs.len() as f64
+                };
+                let sw = fmat.swap_edge_weight(u, v);
+                let sw_eff = if sw.is_finite() { sw } else { FID_PENALTY };
+                (fc, lc, sw_eff)
+            } else {
+                // Compute normalized Front-Layer distance under virtual swap (u, v)
+                let fc = if front_pairs.is_empty() {
+                    0.0
+                } else {
+                    let mut sum = 0usize;
+                    for &(p1, p2) in front_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        sum += self.distances.distance_or(mp1, mp2, penalty);
+                    }
+                    sum as f64 / front_pairs.len() as f64
+                };
 
-        // Compute normalized Extended-Lookahead distance under virtual swap (u, v)
-        let lookahead_cost = if lookahead_pairs.is_empty() {
-            0.0
-        } else {
-            let mut sum = 0usize;
-            for &(p1, p2) in lookahead_pairs {
-                let mp1 = apply_virtual_swap(p1, u, v);
-                let mp2 = apply_virtual_swap(p2, u, v);
-                sum += self.distances.distance_or(mp1, mp2, penalty);
-            }
-            sum as f64 / lookahead_pairs.len() as f64
-        };
+                // Compute normalized Extended-Lookahead distance under virtual swap (u, v)
+                let lc = if lookahead_pairs.is_empty() {
+                    0.0
+                } else {
+                    let mut sum = 0usize;
+                    for &(p1, p2) in lookahead_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        sum += self.distances.distance_or(mp1, mp2, penalty);
+                    }
+                    sum as f64 / lookahead_pairs.len() as f64
+                };
+                (fc, lc, 0.0)
+            };
 
-        // Combine basic distance cost
+        // Combine basic distance cost (plus immediate SWAP edge log-infidelity in max-fidelity mode)
         let w = self.config.lookahead_weight;
         let weighted_lookahead_cost = w * lookahead_cost;
-        let basic_cost = front_cost + weighted_lookahead_cost;
+        let basic_cost = front_cost + weighted_lookahead_cost + swap_edge_cost;
 
         // Apply decay factor for candidate physical qubits
         let decay_factor = self.decay.decay_factor(candidate);

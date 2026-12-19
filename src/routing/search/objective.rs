@@ -38,6 +38,10 @@ pub enum ObjectiveMetric {
     /// (Requires target hardware `TimingModel` and post-routing scheduler;
     ///  otherwise explicit Unknown/Unavailable).
     EstimatedDuration,
+    /// Analytical infidelity proxy ($1 - F_{\text{est}} \in [0, 1]$) minimized to maximize
+    /// estimated circuit fidelity under `--routing-objective max-fidelity` (ADR-0010).
+    /// Requires target calibration; fails closed when absent.
+    EstimatedFidelity,
     /// Explicitly unsupported or deferred metric (e.g. noise fidelity, cross-talk).
     Unsupported(String),
 }
@@ -52,6 +56,7 @@ impl ObjectiveMetric {
             Self::TotalGateCount => "total_gate_count",
             Self::CircuitDepth => "circuit_depth",
             Self::EstimatedDuration => "estimated_duration_ns",
+            Self::EstimatedFidelity => "estimated_infidelity",
             Self::Unsupported(_) => "unsupported",
         }
     }
@@ -71,6 +76,11 @@ impl ObjectiveMetric {
     /// Returns `true` if this metric requires a hardware timing model from the target device.
     pub fn requires_timing_model(&self) -> bool {
         matches!(self, Self::EstimatedDuration)
+    }
+
+    /// Returns `true` if this metric requires target hardware calibration data.
+    pub fn requires_calibration(&self) -> bool {
+        matches!(self, Self::EstimatedFidelity)
     }
 
     /// Returns `true` if the metric is currently supported by QCC compiler infrastructure.
@@ -249,6 +259,35 @@ impl RoutingObjective {
                 HardConstraint::SemanticEquivalence,
                 HardConstraint::AncillaZeroState,
             ],
+        }
+    }
+
+    /// Creates an objective maximizing analytical circuit fidelity ($F_{\text{est}}$)
+    /// by minimizing infidelity $1 - F_{\text{est}}$, breaking ties by
+    /// `(lower 2Q gate count, lower circuit depth, canonical candidate_id)` (ADR-0010).
+    pub fn maximize_fidelity() -> Self {
+        Self {
+            function: ObjectiveFunction::Lexicographic(vec![
+                ObjectiveMetric::EstimatedFidelity,
+                ObjectiveMetric::TwoQubitGateCount,
+                ObjectiveMetric::CircuitDepth,
+            ]),
+            hard_constraints: vec![
+                HardConstraint::TargetLegality,
+                HardConstraint::SemanticEquivalence,
+                HardConstraint::AncillaZeroState,
+            ],
+        }
+    }
+
+    /// Returns `true` if this objective requires hardware calibration data (`EstimatedFidelity`).
+    pub fn requires_calibration(&self) -> bool {
+        match &self.function {
+            ObjectiveFunction::Single(m) => m.requires_calibration(),
+            ObjectiveFunction::Lexicographic(ms) => ms.iter().any(|m| m.requires_calibration()),
+            ObjectiveFunction::Weighted(pairs) => pairs
+                .iter()
+                .any(|(m, w)| *w > 0.0 && m.requires_calibration()),
         }
     }
 

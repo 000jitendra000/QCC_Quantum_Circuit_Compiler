@@ -6,10 +6,11 @@
 
 use crate::ir::wire::QubitId;
 use crate::routing::layout_map::Layout;
-use crate::routing::placement::distance::TopologyDistances;
+use crate::routing::placement::distance::{LogInfidelityDistanceMatrix, TopologyDistances};
 use crate::routing::placement::interaction_graph::InteractionGraph;
 use crate::routing::placement::score::PlacementScore;
 use crate::routing::placement::strategy::{PlacementError, PlacementResult, PlacementStrategy};
+use crate::target::model::Target;
 use crate::target::operation::PhysicalQubitId;
 
 /// Interaction-weighted placement directly minimizing weighted physical distance.
@@ -485,5 +486,296 @@ impl WeightedPlacer {
             total_interactions,
             total_edges,
         }
+    }
+
+    /// Computes a calibration-aware initial placement using a precomputed
+    /// [`LogInfidelityDistanceMatrix`] (ADR-0010).
+    ///
+    /// Evaluates every usable calibrated physical anchor edge `(p_a, p_b)` for the heaviest
+    /// logical interaction edge, greedily growing the mapping by minimum incremental
+    /// log-infidelity distance plus optional per-qubit readout-error cost, and picks the
+    /// globally lowest `(log_infidelity_cost, anchor_idx)` deterministically across
+    /// `--threads 1` and `--threads N`.
+    ///
+    /// Fails closed if `target.calibration` is absent or no usable calibrated anchor exists.
+    pub fn place_with_fidelity(
+        &self,
+        interactions: &InteractionGraph,
+        hop_distances: &TopologyDistances,
+        fidelity_distances: &LogInfidelityDistanceMatrix,
+        target: &Target,
+        threads: Option<usize>,
+    ) -> Result<PlacementResult, PlacementError> {
+        let m = interactions.num_qubits();
+        let n = fidelity_distances.num_qubits();
+
+        if m > n {
+            return Err(PlacementError::InsufficientCapacity {
+                required: m,
+                available: n,
+            });
+        }
+
+        let Some(cal) = target.calibration.as_ref() else {
+            return Err(PlacementError::Layout(
+                crate::routing::layout_map::LayoutError::InvalidState(format!(
+                    "target '{}' has no calibration data for fidelity-aware placement",
+                    target.name
+                )),
+            ));
+        };
+
+        if m == 0 {
+            let layout = Layout::new(0, n);
+            let score = PlacementScore::evaluate(&layout, interactions, hop_distances);
+            return Ok(PlacementResult {
+                layout,
+                strategy: PlacementStrategy::Weighted,
+                score,
+                logical_qubits: 0,
+                physical_qubits: n,
+            });
+        }
+
+        // Precompute optional per-qubit readout log-infidelity penalty (0.0 only when unpopulated for tie-break).
+        let mut ro_cost = vec![0.0f64; n];
+        for (p_idx, slot) in ro_cost.iter_mut().enumerate() {
+            let p = PhysicalQubitId::new(p_idx as u32);
+            if let Some(err) = cal.get_qubit(p).and_then(|q| q.readout_error) {
+                if err.is_finite() && (0.0..1.0).contains(&err) {
+                    *slot = -(1.0 - err).ln();
+                } else if err >= 1.0 {
+                    *slot = 1.0e6;
+                }
+            }
+        }
+
+        if !interactions.has_interactions() || m == 1 {
+            // Order single/isolated logical qubits onto lowest readout-error physical sites deterministically.
+            let mut phys_order: Vec<usize> = (0..n).collect();
+            phys_order.sort_by(|&a, &b| ro_cost[a].total_cmp(&ro_cost[b]).then_with(|| a.cmp(&b)));
+            let mappings: Vec<(QubitId, PhysicalQubitId)> = (0..m)
+                .map(|i| (QubitId(i), PhysicalQubitId::new(phys_order[i] as u32)))
+                .collect();
+            let layout = Layout::from_mappings(m, n, mappings)?;
+            let score = PlacementScore::evaluate(&layout, interactions, hop_distances);
+            return Ok(PlacementResult {
+                layout,
+                strategy: PlacementStrategy::Weighted,
+                score,
+                logical_qubits: m,
+                physical_qubits: n,
+            });
+        }
+
+        let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        let mut weighted_deg = vec![0.0f64; m];
+        let mut edges_flat = Vec::with_capacity(interactions.edges().len());
+        for (&(u, v), &w) in interactions.edges() {
+            let wf = w as f64;
+            adj[u.0].push((v.0, wf));
+            adj[v.0].push((u.0, wf));
+            weighted_deg[u.0] += wf;
+            weighted_deg[v.0] += wf;
+            edges_flat.push((u.0, v.0, wf));
+        }
+
+        let sorted_edges = interactions.sorted_edges_by_weight_descending();
+        let (q_a, q_b) = sorted_edges[0].0;
+
+        // Collect all usable calibrated directed anchors (p_a, p_b) deterministically.
+        let mut anchors: Vec<(usize, usize)> = Vec::new();
+        for p in 0..n {
+            for &nb in hop_distances.neighbors(PhysicalQubitId::new(p as u32)) {
+                let np = nb.index();
+                if fidelity_distances
+                    .swap_edge_weight(PhysicalQubitId::new(p as u32), nb)
+                    .is_finite()
+                {
+                    anchors.push((p, np));
+                }
+            }
+        }
+        anchors.sort_unstable();
+        anchors.dedup();
+
+        if anchors.is_empty() {
+            return Err(PlacementError::Layout(
+                crate::routing::layout_map::LayoutError::InvalidState(format!(
+                    "target '{}' has zero usable calibrated coupling edges for fidelity-aware placement",
+                    target.name
+                )),
+            ));
+        }
+
+        let flat_fdist = fidelity_distances.raw_distances();
+        let penalty = 1.0e6_f64;
+
+        let eval_anchor = |(p_a, p_b): (usize, usize)| -> (u64, Vec<usize>) {
+            let mut placed = vec![false; m];
+            let mut assigned_p = vec![false; n];
+            let mut logical_affinity = vec![0.0f64; m];
+            let mut log_to_phys = vec![0usize; m];
+
+            placed[q_a.0] = true;
+            placed[q_b.0] = true;
+            assigned_p[p_a] = true;
+            assigned_p[p_b] = true;
+            log_to_phys[q_a.0] = p_a;
+            log_to_phys[q_b.0] = p_b;
+
+            for &(nbr, w) in &adj[q_a.0] {
+                if !placed[nbr] {
+                    logical_affinity[nbr] += w;
+                }
+            }
+            for &(nbr, w) in &adj[q_b.0] {
+                if !placed[nbr] {
+                    logical_affinity[nbr] += w;
+                }
+            }
+
+            for _ in 2..m {
+                // Choose unplaced logical qubit with highest affinity to placed set (tie-break: weighted deg, lowest idx).
+                let mut best_l: Option<usize> = None;
+                for l in 0..m {
+                    if placed[l] {
+                        continue;
+                    }
+                    let take = match best_l {
+                        None => true,
+                        Some(bl) => {
+                            let c_aff = logical_affinity[l].total_cmp(&logical_affinity[bl]);
+                            if c_aff.is_ne() {
+                                c_aff.is_gt()
+                            } else {
+                                let c_deg = weighted_deg[l].total_cmp(&weighted_deg[bl]);
+                                if c_deg.is_ne() {
+                                    c_deg.is_gt()
+                                } else {
+                                    l < bl
+                                }
+                            }
+                        }
+                    };
+                    if take {
+                        best_l = Some(l);
+                    }
+                }
+                let l_star = best_l.expect("at least one unplaced logical qubit");
+
+                // Choose free physical qubit minimizing log-infidelity distance to placed neighbors + readout cost.
+                let mut best_p: Option<(usize, f64)> = None;
+                for p in 0..n {
+                    if assigned_p[p] {
+                        continue;
+                    }
+                    let mut cost = ro_cost[p];
+                    let row = p * n;
+                    for &(nbr, w) in &adj[l_star] {
+                        if placed[nbr] {
+                            let d = flat_fdist[row + log_to_phys[nbr]];
+                            let eff = if d.is_finite() { d } else { penalty };
+                            cost += w * eff;
+                        }
+                    }
+                    let take = match best_p {
+                        None => true,
+                        Some((bp, bc)) => cost.total_cmp(&bc).is_lt() || (cost == bc && p < bp),
+                    };
+                    if take {
+                        best_p = Some((p, cost));
+                    }
+                }
+                let p_star = best_p.expect("at least one unassigned physical qubit").0;
+                placed[l_star] = true;
+                assigned_p[p_star] = true;
+                log_to_phys[l_star] = p_star;
+                for &(nbr, w) in &adj[l_star] {
+                    if !placed[nbr] {
+                        logical_affinity[nbr] += w;
+                    }
+                }
+            }
+
+            // Total anchor placement score: weighted edge log-infidelity + active qubit readout cost.
+            let mut total_score = 0.0f64;
+            for &(u, v, w) in &edges_flat {
+                let d = flat_fdist[log_to_phys[u] * n + log_to_phys[v]];
+                let eff = if d.is_finite() { d } else { penalty };
+                total_score += w * eff;
+            }
+            for &p in &log_to_phys {
+                total_score += ro_cost[p];
+            }
+            let norm = if total_score == 0.0 { 0.0 } else { total_score };
+            (norm.to_bits(), log_to_phys)
+        };
+
+        #[cfg(feature = "parallel")]
+        let (_, best_layout_vec) = {
+            use rayon::prelude::*;
+            if n >= 40 && anchors.len() >= 80 && threads != Some(1) {
+                let best = crate::routing::parallel::run_in_thread_pool(threads, || {
+                    anchors
+                        .par_iter()
+                        .enumerate()
+                        .map(|(idx, &anc)| {
+                            let (bits, lv) = eval_anchor(anc);
+                            (bits, idx, lv)
+                        })
+                        .reduce_with(|a, b| if (b.0, b.1) < (a.0, a.1) { b } else { a })
+                });
+                let (bits, _, lv) = best.expect("non-empty anchors");
+                (bits, lv)
+            } else {
+                let mut best: Option<(u64, usize, Vec<usize>)> = None;
+                for (idx, &anc) in anchors.iter().enumerate() {
+                    let (bits, lv) = eval_anchor(anc);
+                    let take = match &best {
+                        None => true,
+                        Some((bb, bi, _)) => (bits, idx) < (*bb, *bi),
+                    };
+                    if take {
+                        best = Some((bits, idx, lv));
+                    }
+                }
+                let (bits, _, lv) = best.expect("non-empty anchors");
+                (bits, lv)
+            }
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let (_, best_layout_vec) = {
+            let _ = threads;
+            let mut best: Option<(u64, usize, Vec<usize>)> = None;
+            for (idx, &anc) in anchors.iter().enumerate() {
+                let (bits, lv) = eval_anchor(anc);
+                let take = match &best {
+                    None => true,
+                    Some((bb, bi, _)) => (bits, idx) < (*bb, *bi),
+                };
+                if take {
+                    best = Some((bits, idx, lv));
+                }
+            }
+            let (bits, _, lv) = best.expect("non-empty anchors");
+            (bits, lv)
+        };
+
+        let mappings: Vec<(QubitId, PhysicalQubitId)> = best_layout_vec
+            .into_iter()
+            .enumerate()
+            .map(|(l, p)| (QubitId(l), PhysicalQubitId::new(p as u32)))
+            .collect();
+        let layout = Layout::from_mappings(m, n, mappings)?;
+        let score = PlacementScore::evaluate(&layout, interactions, hop_distances);
+        Ok(PlacementResult {
+            layout,
+            strategy: PlacementStrategy::Weighted,
+            score,
+            logical_qubits: m,
+            physical_qubits: n,
+        })
     }
 }

@@ -2207,3 +2207,44 @@ fn test_cli_compile_threads_determinism_and_validation() {
     let _ = fs::remove_file(manifest_1);
     let _ = fs::remove_file(manifest_4);
 }
+
+#[test]
+fn test_cli_max_fidelity_fails_closed_on_uncalibrated_target() {
+    let input_path = "target/test_cli_max_fidelity_uncal.qasm";
+    let src = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[4] q;\nh q[0];\ncx q[0], q[2];\ncx q[1], q[3];\n";
+    fs::write(input_path, src).expect("write input");
+
+    for extra in [&[][..], &["--routing-candidates", "4"][..]] {
+        let mut args = vec![
+            "compile",
+            input_path,
+            "--target",
+            "heavy_hex_27",
+            "--routing-objective",
+            "max-fidelity",
+        ];
+        args.extend_from_slice(extra);
+        let output = Command::new(QCC_BIN)
+            .args(&args)
+            .output()
+            .expect("compile max-fidelity uncalibrated");
+        assert_ne!(
+            output.status.code(),
+            Some(0),
+            "expected non-zero exit for uncalibrated max-fidelity with args {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.to_lowercase().contains("calibration"),
+            "expected calibration error message, got: {stderr}"
+        );
+    }
+
+    let help = Command::new(QCC_BIN)
+        .args(["compile", "--help"])
+        .output()
+        .expect("compile --help");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("max-fidelity"));
+
+    let _ = fs::remove_file(input_path);
+}

@@ -259,6 +259,8 @@ pub struct LogInfidelityDistanceMatrix {
     distances: Vec<f64>,
     /// Row-major `n * n` hop counts along the optimal path (`u32::MAX` if unreachable).
     hops: Vec<u32>,
+    /// Row-major `n * n` direct physical edge SWAP log-infidelity weight (`f64::INFINITY` if not a usable direct edge).
+    direct_edge_weights: Vec<f64>,
     /// Optional additive crosstalk penalty applied per Hz of `|zz_crosstalk_hz|`.
     crosstalk_penalty_per_hz: f64,
     /// Count of undirected physical edges deemed usable.
@@ -461,6 +463,12 @@ impl LogInfidelityDistanceMatrix {
             }
         }
 
+        let mut direct_edge_weights = vec![f64::INFINITY; n * n];
+        for (ui, vi, w) in &edge_weights {
+            direct_edge_weights[ui * n + vi] = *w;
+            direct_edge_weights[vi * n + ui] = *w;
+        }
+
         // Build CSR arrays in a single pass with zero per-vertex Vec allocations.
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0usize);
@@ -594,6 +602,7 @@ impl LogInfidelityDistanceMatrix {
             num_qubits: n,
             distances,
             hops,
+            direct_edge_weights,
             crosstalk_penalty_per_hz,
             usable_edges,
             unusable_edges,
@@ -652,6 +661,19 @@ impl LogInfidelityDistanceMatrix {
             Some(d)
         } else {
             None
+        }
+    }
+
+    /// Returns the direct physical edge SWAP log-infidelity weight for adjacent edge `(p1, p2)`,
+    /// or `f64::INFINITY` if `(p1, p2)` is not a usable calibrated direct coupling edge.
+    #[inline]
+    pub fn swap_edge_weight(&self, p1: PhysicalQubitId, p2: PhysicalQubitId) -> f64 {
+        let i = p1.index();
+        let j = p2.index();
+        if i < self.num_qubits && j < self.num_qubits {
+            self.direct_edge_weights[i * self.num_qubits + j]
+        } else {
+            f64::INFINITY
         }
     }
 

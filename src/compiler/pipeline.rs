@@ -431,6 +431,9 @@ impl CompilerPipeline {
                     if self.config.threads.is_some() {
                         cfg.threads = self.config.threads;
                     }
+                    if search_config.objective.requires_calibration() {
+                        cfg.fidelity_aware = true;
+                    }
                     let router = SabreBidirectionalRouter::with_config(cfg);
                     let (routed, rep) = router.route_circuit(
                         &translated_circuit,

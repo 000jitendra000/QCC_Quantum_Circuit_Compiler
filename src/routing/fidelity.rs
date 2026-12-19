@@ -46,6 +46,19 @@ pub struct FidelityEstimate {
     pub is_measured_only: bool,
 }
 
+impl FidelityEstimate {
+    /// Returns the gate × readout fidelity product when both are known (used during
+    /// pre-scheduling routing selection under `--routing-objective max-fidelity`),
+    /// without fabricating a decoherence term.
+    #[inline]
+    pub fn gate_and_readout(&self) -> Option<f64> {
+        match (self.gate_fidelity, self.readout_fidelity) {
+            (Some(g), Some(r)) => Some((g * r).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+}
+
 /// Analytical independent-error fidelity estimator implementing ADR-0010.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnalyticalFidelityEstimator;

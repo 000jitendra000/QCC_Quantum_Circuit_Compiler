@@ -638,6 +638,9 @@ impl<'a> MultiCandidateSearchRunner<'a> {
         cand_cfg.verify_equivalence = false;
         // Avoid nested thread-pool creation inside parallel candidate workers.
         cand_cfg.threads = Some(1);
+        if self.config.objective.requires_calibration() {
+            cand_cfg.fidelity_aware = true;
+        }
 
         self.maybe_diversify_candidate_1(&desc, &mut cand_cfg);
 
@@ -778,6 +781,9 @@ impl<'a> MultiCandidateSearchRunner<'a> {
             cand_cfg.validate_target_legality = false;
             cand_cfg.verify_equivalence = false;
             cand_cfg.threads = self.config.threads;
+            if self.config.objective.requires_calibration() {
+                cand_cfg.fidelity_aware = true;
+            }
 
             self.maybe_diversify_candidate_1(&desc, &mut cand_cfg);
 

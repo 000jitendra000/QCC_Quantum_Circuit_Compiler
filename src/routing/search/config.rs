@@ -511,6 +511,19 @@ impl MultiCandidateRoutingConfig {
                     target: target.name.clone(),
                 });
             }
+            if metric.requires_calibration() {
+                let fmat =
+                    crate::routing::placement::distance::LogInfidelityDistanceMatrix::compute(
+                        target,
+                    )
+                    .map_err(|e| RoutingSearchConfigError::InvalidObjective(e.to_string()))?;
+                if fmat.usable_edges() == 0 {
+                    return Err(RoutingSearchConfigError::InvalidObjective(format!(
+                        "target '{}' has zero usable calibrated coupling edges for max-fidelity objective",
+                        target.name
+                    )));
+                }
+            }
         }
 
         Ok(())

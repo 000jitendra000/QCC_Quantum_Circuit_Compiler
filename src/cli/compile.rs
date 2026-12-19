@@ -214,7 +214,7 @@ pub fn print_compile_help() {
     );
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
-        "      --routing-objective <OBJ> Routing objective: 'min-swaps' (default), 'min-depth', 'min-cx', 'min-gates'"
+        "      --routing-objective <OBJ> Routing objective: 'min-swaps' (default), 'min-depth', 'min-cx', 'min-gates', 'max-fidelity'"
     );
     println!("  -h, --help                   Print help information and exit");
 }
@@ -837,13 +837,13 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                 let obj_str = args[i].to_lowercase();
                 match obj_str.as_str() {
                     "min-swaps" | "swaps" | "min-depth" | "depth" | "min-cx" | "cx"
-                    | "min-gates" | "gates" => {
+                    | "min-gates" | "gates" | "max-fidelity" | "fidelity" => {
                         opts.routing_objective = Some(obj_str);
                     }
                     other => {
                         return Err((
                             format!(
-                                "error: unrecognized routing objective '{other}'; expected 'min-swaps', 'min-depth', 'min-cx', or 'min-gates'"
+                                "error: unrecognized routing objective '{other}'; expected 'min-swaps', 'min-depth', 'min-cx', 'min-gates', or 'max-fidelity'"
                             ),
                             CliExitCode::CliError,
                         ));
@@ -1005,6 +1005,7 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                         "min-gates" | "gates" => {
                             RoutingObjective::single(ObjectiveMetric::TotalGateCount)
                         }
+                        "max-fidelity" | "fidelity" => RoutingObjective::maximize_fidelity(),
                         _ => RoutingObjective::minimize_swaps(),
                     };
                     builder = builder.objective(obj);
@@ -1017,6 +1018,13 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                     }
                 };
                 compiler_config.router = RouterChoice::MultiCandidate(Box::new(search_cfg));
+            } else if matches!(
+                opts.routing_objective.as_deref(),
+                Some("max-fidelity") | Some("fidelity")
+            ) {
+                if let RouterChoice::Sabre(ref mut sabre_cfg) = compiler_config.router {
+                    sabre_cfg.fidelity_aware = true;
+                }
             }
             let pipeline = CompilerPipeline::new(compiler_config);
             match pipeline.compile(&circuit, &target) {

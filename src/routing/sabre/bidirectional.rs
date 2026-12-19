@@ -39,8 +39,8 @@ use crate::routing::placement::{
 };
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::routing::sabre::fast::{
-    fast_route_single_pass, materialize_routed_circuit, FastIndexedCircuit, FastTargetCache,
-    RoutedEvent,
+    fast_route_single_pass, fast_route_single_pass_with_fidelity, materialize_routed_circuit,
+    FastIndexedCircuit, FastTargetCache, RoutedEvent,
 };
 use crate::routing::sabre::heuristic::SabreHeuristicConfig;
 use crate::routing::sabre::layout_refinement::{
@@ -50,6 +50,14 @@ use crate::routing::sabre::lookahead::LookaheadConfig;
 use crate::target::legality::TargetLegalityValidator;
 use crate::target::model::Target;
 use crate::verification::layout_equivalence::LayoutEquivalenceChecker;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
 
 /// Configuration options for the SABRE bidirectional router and refinement passes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +88,14 @@ pub struct SabreRouterConfig {
     /// Excluded from candidate option hashing so candidate IDs remain identical across thread counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
+    /// Enables calibration-aware log-infidelity placement and SABRE routing (`max-fidelity`, ADR-0010).
+    ///
+    /// Fails closed if `target.calibration` is absent or has zero usable calibrated edges.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fidelity_aware: bool,
+    /// Optional additive static ZZ crosstalk penalty weight per Hz when `fidelity_aware` is enabled.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub crosstalk_penalty_per_hz: f64,
 }
 
 impl Default for SabreRouterConfig {
@@ -96,6 +112,8 @@ impl Default for SabreRouterConfig {
             cost_weights: RoutingCostWeights::default(),
             random_seed: None,
             threads: None,
+            fidelity_aware: false,
+            crosstalk_penalty_per_hz: 0.0,
         }
     }
 }
@@ -307,6 +325,24 @@ impl SabreBidirectionalRouter {
 
         let mut cache = FastTargetCache::new(target);
 
+        // Fail closed when fidelity-aware routing is requested without valid calibration.
+        let fidelity_matrix = if self.config.fidelity_aware {
+            let fmat = crate::routing::placement::distance::LogInfidelityDistanceMatrix::compute_with_crosstalk(
+                target,
+                self.config.crosstalk_penalty_per_hz,
+            )
+            .map_err(|e| RoutingError::Layout(e.to_string()))?;
+            if fmat.usable_edges() == 0 {
+                return Err(RoutingError::Layout(format!(
+                    "target '{}' has zero usable calibrated coupling edges for max-fidelity routing",
+                    target.name
+                )));
+            }
+            Some(fmat)
+        } else {
+            None
+        };
+
         // 1. Determine base initial layout (reusing cached topology distances)
         let base_initial = match initial_layout {
             Some(layout) => {
@@ -329,14 +365,53 @@ impl SabreBidirectionalRouter {
                     match find_vf2_layout_for_circuit(circuit, target, &vf2_cfg)? {
                         Vf2Outcome::Found(matched) => matched.layout,
                         Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
-                            let placement_res = place_circuit_with_distances_and_threads(
-                                circuit,
-                                &cache.distances,
-                                PlacementStrategy::Weighted,
-                                self.config.threads,
-                            )?;
-                            placement_res.layout
+                            if let Some(ref fmat) = fidelity_matrix {
+                                let ig = crate::routing::placement::InteractionGraph::from_circuit(
+                                    circuit,
+                                );
+                                crate::routing::placement::WeightedPlacer::new()
+                                    .place_with_fidelity(
+                                        &ig,
+                                        &cache.distances,
+                                        fmat,
+                                        target,
+                                        self.config.threads,
+                                    )
+                                    .map_err(|e| RoutingError::Layout(e.to_string()))?
+                                    .layout
+                            } else {
+                                let placement_res = place_circuit_with_distances_and_threads(
+                                    circuit,
+                                    &cache.distances,
+                                    PlacementStrategy::Weighted,
+                                    self.config.threads,
+                                )?;
+                                placement_res.layout
+                            }
                         }
+                    }
+                }
+                PlacementStrategy::Weighted => {
+                    if let Some(ref fmat) = fidelity_matrix {
+                        let ig = crate::routing::placement::InteractionGraph::from_circuit(circuit);
+                        crate::routing::placement::WeightedPlacer::new()
+                            .place_with_fidelity(
+                                &ig,
+                                &cache.distances,
+                                fmat,
+                                target,
+                                self.config.threads,
+                            )
+                            .map_err(|e| RoutingError::Layout(e.to_string()))?
+                            .layout
+                    } else {
+                        let placement_res = place_circuit_with_distances_and_threads(
+                            circuit,
+                            &cache.distances,
+                            PlacementStrategy::Weighted,
+                            self.config.threads,
+                        )?;
+                        placement_res.layout
                     }
                 }
                 strat => {
@@ -367,13 +442,14 @@ impl SabreBidirectionalRouter {
         ) && is_unitary_only
             && is_zero_swap_layout(circuit, &cache.distances, &base_initial);
         if self.config.refinement_rounds <= 1 || vf2_zero_swap_fast_path {
-            let fwd_out = fast_route_single_pass(
+            let fwd_out = fast_route_single_pass_with_fidelity(
                 circuit,
                 &fwd_indexed,
                 &cache,
                 target,
                 &base_initial,
                 &self.config,
+                fidelity_matrix.as_ref(),
             )?;
             let (routed, provenance) = materialize_routed_circuit(
                 circuit,
@@ -434,6 +510,7 @@ impl SabreBidirectionalRouter {
 
         let mut best_result: Option<(Vec<RoutedEvent>, CircuitLayout, RoutingMetrics, usize)> =
             None;
+        let mut best_fidelity_gr: Option<f64> = None;
 
         for round_idx in 1..=self.config.refinement_rounds {
             // Check remaining candidate budget before forward pass
@@ -463,13 +540,14 @@ impl SabreBidirectionalRouter {
             fwd_config.max_swaps = rem_swaps;
             fwd_config.max_iterations = rem_iters;
 
-            let fwd_out = match fast_route_single_pass(
+            let fwd_out = match fast_route_single_pass_with_fidelity(
                 circuit,
                 &fwd_indexed,
                 &cache,
                 target,
                 &current_initial,
                 &fwd_config,
+                fidelity_matrix.as_ref(),
             ) {
                 Ok(res) => res,
                 Err(mut err) => {
@@ -501,13 +579,44 @@ impl SabreBidirectionalRouter {
             let fwd_depth = fwd_out.metrics.circuit_depth;
             let fwd_cost = fwd_out.metrics.weighted_cost;
 
-            // Determine acceptance
+            // Determine acceptance (prefer higher gate*readout fidelity when fidelity_aware)
+            let fwd_fid_gr = if fidelity_matrix.is_some() {
+                materialize_routed_circuit(
+                    circuit,
+                    &fwd_indexed,
+                    &fwd_out.events,
+                    &cache,
+                    &current_initial,
+                )
+                .ok()
+                .and_then(|(c, _)| {
+                    crate::routing::fidelity::AnalyticalFidelityEstimator::estimate(
+                        &c, target, None,
+                    )
+                    .gate_and_readout()
+                })
+            } else {
+                None
+            };
             let is_accepted = match &best_result {
                 None => true,
-                Some((_, _, best_m, _)) => is_refinement_improvement(&fwd_out.metrics, best_m),
+                Some((_, _, best_m, _)) => match (fwd_fid_gr, best_fidelity_gr) {
+                    (Some(nf), Some(bf)) => {
+                        let cmp = nf.total_cmp(&bf);
+                        if cmp.is_ne() {
+                            cmp.is_gt()
+                        } else {
+                            is_refinement_improvement(&fwd_out.metrics, best_m)
+                        }
+                    }
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => is_refinement_improvement(&fwd_out.metrics, best_m),
+                },
             };
 
             if is_accepted {
+                best_fidelity_gr = fwd_fid_gr;
                 best_result = Some((
                     fwd_out.events,
                     fwd_out.layout.clone(),
@@ -560,13 +669,14 @@ impl SabreBidirectionalRouter {
             rev_config.max_iterations = rem_iters;
 
             let rev_start_layout = fwd_out.layout.current().clone();
-            let rev_out = match fast_route_single_pass(
+            let rev_out = match fast_route_single_pass_with_fidelity(
                 &reversed_circuit,
                 &rev_indexed,
                 &cache,
                 target,
                 &rev_start_layout,
                 &rev_config,
+                fidelity_matrix.as_ref(),
             ) {
                 Ok(res) => res,
                 Err(mut err) => {

@@ -424,6 +424,31 @@ pub(crate) fn fast_route_single_pass(
     initial_layout: &LayoutMap,
     config: &SabreRouterConfig,
 ) -> Result<FastPassOutput, RoutingError> {
+    fast_route_single_pass_with_fidelity(
+        circuit,
+        indexed,
+        cache,
+        target,
+        initial_layout,
+        config,
+        None,
+    )
+}
+
+/// Runs one deterministic unidirectional SABRE pass with an optional calibration-aware
+/// [`crate::routing::placement::distance::LogInfidelityDistanceMatrix`] (ADR-0010).
+///
+/// Scoring and deterministic tie-breaking match [`crate::routing::sabre::SabreHeuristic`]
+/// identically.
+pub(crate) fn fast_route_single_pass_with_fidelity(
+    circuit: &Circuit,
+    indexed: &FastIndexedCircuit,
+    cache: &FastTargetCache,
+    target: &Target,
+    initial_layout: &LayoutMap,
+    config: &SabreRouterConfig,
+    fidelity_distances: Option<&crate::routing::placement::distance::LogInfidelityDistanceMatrix>,
+) -> Result<FastPassOutput, RoutingError> {
     let run_start = Instant::now();
     let num_logical = circuit.num_qubits();
     let num_physical = cache.num_physical;
@@ -660,39 +685,78 @@ pub(crate) fn fast_route_single_pass(
 
         let mut best_score: Option<ScoreComponents> = None;
         for &(u, v) in &scratch.cand_list {
-            let mut f_sum = 0usize;
-            for &(p1, p2) in &scratch.front_pairs {
-                let mp1 = apply_virtual_swap(p1, u, v);
-                let mp2 = apply_virtual_swap(p2, u, v);
-                f_sum += cache.distance_or_penalty(mp1, mp2);
-            }
-            let front_cost = if scratch.front_pairs.is_empty() {
-                0.0
-            } else {
-                f_sum as f64 / front_len
-            };
-
-            let mut e_sum = 0usize;
-            for &(p1, p2) in &scratch.lookahead_pairs {
-                let mp1 = apply_virtual_swap(p1, u, v);
-                let mp2 = apply_virtual_swap(p2, u, v);
-                e_sum += cache.distance_or_penalty(mp1, mp2);
-            }
-            let lookahead_cost = if scratch.lookahead_pairs.is_empty() {
-                0.0
-            } else {
-                e_sum as f64 / lookahead_len
-            };
-
-            let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
-            let basic_cost = front_cost + weighted_lookahead_cost;
-            let decay_factor = scratch.decay[u].max(scratch.decay[v]);
-            let total_score = decay_factor * basic_cost;
-
             let cand = CandidateSwap::new(
                 PhysicalQubitId::new(u as u32),
                 PhysicalQubitId::new(v as u32),
             );
+            let (front_cost, lookahead_cost, swap_edge_cost) =
+                if let Some(fmat) = fidelity_distances {
+                    const FID_PENALTY: f64 = 1.0e6;
+                    let fc = if scratch.front_pairs.is_empty() {
+                        0.0
+                    } else {
+                        let mut f_sum = 0.0f64;
+                        for &(p1, p2) in &scratch.front_pairs {
+                            let mp1 = apply_virtual_swap(p1, u, v);
+                            let mp2 = apply_virtual_swap(p2, u, v);
+                            let d = fmat.distance(
+                                PhysicalQubitId::new(mp1 as u32),
+                                PhysicalQubitId::new(mp2 as u32),
+                            );
+                            f_sum += if d.is_finite() { d } else { FID_PENALTY };
+                        }
+                        f_sum / front_len
+                    };
+                    let lc = if scratch.lookahead_pairs.is_empty() {
+                        0.0
+                    } else {
+                        let mut e_sum = 0.0f64;
+                        for &(p1, p2) in &scratch.lookahead_pairs {
+                            let mp1 = apply_virtual_swap(p1, u, v);
+                            let mp2 = apply_virtual_swap(p2, u, v);
+                            let d = fmat.distance(
+                                PhysicalQubitId::new(mp1 as u32),
+                                PhysicalQubitId::new(mp2 as u32),
+                            );
+                            e_sum += if d.is_finite() { d } else { FID_PENALTY };
+                        }
+                        e_sum / lookahead_len
+                    };
+                    let sw = fmat.swap_edge_weight(cand.u, cand.v);
+                    let sw_eff = if sw.is_finite() { sw } else { FID_PENALTY };
+                    (fc, lc, sw_eff)
+                } else {
+                    let mut f_sum = 0usize;
+                    for &(p1, p2) in &scratch.front_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        f_sum += cache.distance_or_penalty(mp1, mp2);
+                    }
+                    let fc = if scratch.front_pairs.is_empty() {
+                        0.0
+                    } else {
+                        f_sum as f64 / front_len
+                    };
+
+                    let mut e_sum = 0usize;
+                    for &(p1, p2) in &scratch.lookahead_pairs {
+                        let mp1 = apply_virtual_swap(p1, u, v);
+                        let mp2 = apply_virtual_swap(p2, u, v);
+                        e_sum += cache.distance_or_penalty(mp1, mp2);
+                    }
+                    let lc = if scratch.lookahead_pairs.is_empty() {
+                        0.0
+                    } else {
+                        e_sum as f64 / lookahead_len
+                    };
+                    (fc, lc, 0.0)
+                };
+
+            let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
+            let basic_cost = front_cost + weighted_lookahead_cost + swap_edge_cost;
+            let decay_factor = scratch.decay[u].max(scratch.decay[v]);
+            let total_score = decay_factor * basic_cost;
+
             let sc = ScoreComponents::new(
                 cand,
                 front_cost,

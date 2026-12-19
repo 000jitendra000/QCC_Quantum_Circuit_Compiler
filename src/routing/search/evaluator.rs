@@ -24,6 +24,11 @@ pub enum MetricEvaluationError {
         /// Diagnostic reason why the duration metric cannot be evaluated.
         reason: String,
     },
+    /// Metric requires target hardware calibration for fidelity estimation, but data is absent or incomplete.
+    FidelityUnavailable {
+        /// Diagnostic reason why the fidelity metric cannot be evaluated.
+        reason: String,
+    },
     /// The metric is not supported by QCC compiler infrastructure.
     UnsupportedMetric {
         /// Metric name.
@@ -43,6 +48,9 @@ impl fmt::Display for MetricEvaluationError {
         match self {
             Self::DurationUnavailable { reason } => {
                 write!(f, "estimated duration unavailable: {reason}")
+            }
+            Self::FidelityUnavailable { reason } => {
+                write!(f, "estimated fidelity unavailable: {reason}")
             }
             Self::UnsupportedMetric { name, reason } => {
                 write!(f, "metric '{name}' is unsupported: {reason}")
@@ -71,6 +79,9 @@ pub struct CandidateMetricsSnapshot {
     pub circuit_depth: usize,
     /// Critical path makespan in nanoseconds, or `None` if uncalibrated/unknown.
     pub estimated_duration_ns: Option<f64>,
+    /// Analytical circuit fidelity estimate $F_{\text{est}} \in [0, 1]$ (ADR-0010), or `None` if unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_fidelity: Option<f64>,
 }
 
 impl CandidateMetricsSnapshot {
@@ -118,6 +129,17 @@ impl CandidateMetricsSnapshot {
             None
         };
 
+        // Extract analytical fidelity if calibrated (prefer full F_est when recorded on metrics,
+        // otherwise gate * readout product for unscheduled routing ranking per ADR-0010).
+        let estimated_fidelity = report.metrics.estimated_fidelity.or_else(|| {
+            target.calibration.as_ref().and_then(|_| {
+                let est = crate::routing::fidelity::AnalyticalFidelityEstimator::estimate(
+                    circuit, target, None,
+                );
+                est.total.or_else(|| est.gate_and_readout())
+            })
+        });
+
         Self {
             swap_count,
             cx_count,
@@ -125,6 +147,7 @@ impl CandidateMetricsSnapshot {
             total_gate_count,
             circuit_depth,
             estimated_duration_ns,
+            estimated_fidelity,
         }
     }
 
@@ -144,6 +167,13 @@ impl CandidateMetricsSnapshot {
                 Some(ns) => Ok(ns),
                 None => Err(MetricEvaluationError::DurationUnavailable {
                     reason: "hardware timing model is missing or circuit contains uncalibrated operations"
+                        .to_string(),
+                }),
+            },
+            ObjectiveMetric::EstimatedFidelity => match self.estimated_fidelity {
+                Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => Ok(1.0 - f),
+                _ => Err(MetricEvaluationError::FidelityUnavailable {
+                    reason: "hardware calibration is missing or circuit contains uncalibrated gates/readouts"
                         .to_string(),
                 }),
             },
