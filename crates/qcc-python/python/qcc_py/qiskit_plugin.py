@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 from qiskit import QuantumCircuit, QuantumRegister
@@ -68,6 +69,10 @@ from ._qcc_py import (
     BatchedCompileResult,
     CompiledCircuitResult,
     compile_circuit_batched,
+)
+from .target_bridge import (
+    calibration_has_data,
+    extract_target_from_qiskit_target,
 )
 
 # O(1) gate name -> compact u16 opcode table (matches crates/qcc-python/src/ffi_buffer.rs).
@@ -178,8 +183,10 @@ def _extract_coupling(
     coupling_map: CouplingMap | Sequence[tuple[int, int]] | None,
     target: Target | None,
     num_logical: int,
+    disabled_qubits: set[int] | None = None,
 ) -> tuple[list[tuple[int, int]], int, bool]:
     """Extract coupling edges, physical qubit count, and directionality fail-closed."""
+    disabled = disabled_qubits or set()
     if target is not None:
         num_physical = int(target.num_qubits)
         if num_physical < num_logical:
@@ -188,9 +195,19 @@ def _extract_coupling(
             )
         cm = target.build_coupling_map()
         if cm is None:
-            edges = [(i, j) for i in range(num_physical) for j in range(i + 1, num_physical)]
+            edges = [
+                (i, j)
+                for i in range(num_physical)
+                if i not in disabled
+                for j in range(i + 1, num_physical)
+                if j not in disabled
+            ]
             return edges, num_physical, False
-        raw_edges = [tuple(map(int, e)) for e in cm.get_edges()]
+        raw_edges = [
+            (int(e[0]), int(e[1]))
+            for e in cm.get_edges()
+            if int(e[0]) not in disabled and int(e[1]) not in disabled and int(e[0]) != int(e[1])
+        ]
         edge_set = set(raw_edges)
         is_undirected = all((v, u) in edge_set for u, v in raw_edges)
         if is_undirected:
@@ -548,6 +565,7 @@ class QccTranspilePass(TransformationPass):
         post_kak_top_k: int = 4,
         basis_mode: str | None = None,
         target_preset: str | None = None,
+        calibration: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.coupling_map = coupling_map
@@ -566,6 +584,7 @@ class QccTranspilePass(TransformationPass):
         self.post_kak_top_k = int(post_kak_top_k)
         self.basis_mode = basis_mode
         self.target_preset = target_preset
+        self.calibration = calibration
         self.last_result: BatchedCompileResult | CompiledCircuitResult | None = None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
@@ -582,8 +601,19 @@ class QccTranspilePass(TransformationPass):
             custom_names,
             global_phase,
         ) = _dag_to_batched_arrays(dag)
+
+        effective_calibration: Mapping[str, Any] | None = self.calibration
+        disabled_qubits: set[int] = set()
+        if effective_calibration is None and self.target is not None:
+            extracted = extract_target_from_qiskit_target(self.target)
+            disabled_qubits = set(extracted.get("disabled_qubits", ()))
+            if calibration_has_data(extracted):
+                effective_calibration = extracted
+        elif effective_calibration is not None:
+            disabled_qubits = set(effective_calibration.get("disabled_qubits", ()))
+
         edges, num_physical, directed = _extract_coupling(
-            self.coupling_map, self.target, num_qubits
+            self.coupling_map, self.target, num_qubits, disabled_qubits=disabled_qubits
         )
         effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode)
 
@@ -615,6 +645,7 @@ class QccTranspilePass(TransformationPass):
                 post_kak_top_k=self.post_kak_top_k,
                 basis_mode=effective_basis_mode,
                 target_preset=self.target_preset,
+                calibration=effective_calibration,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
@@ -684,6 +715,7 @@ def compile_with_qcc(
     post_kak_top_k: int = 4,
     basis_mode: str | None = None,
     target_preset: str | None = None,
+    calibration: Mapping[str, Any] | None = None,
 ) -> QuantumCircuit:
     """Compile a Qiskit QuantumCircuit in-memory using QCC via batched PyO3 FFI."""
     qcc_pass = QccTranspilePass(
@@ -702,6 +734,7 @@ def compile_with_qcc(
         post_kak_top_k=post_kak_top_k,
         basis_mode=basis_mode,
         target_preset=target_preset,
+        calibration=calibration,
     )
     pm = PassManager([qcc_pass])
     return pm.run(circuit)

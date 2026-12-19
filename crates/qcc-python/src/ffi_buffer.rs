@@ -216,6 +216,9 @@ pub struct BatchedCompileResult {
     /// Whether the final physical circuit passed `TargetLegalityValidator`.
     #[pyo3(get)]
     pub is_legal: bool,
+    /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), or `None` if uncalibrated/incomplete.
+    #[pyo3(get)]
+    pub estimated_fidelity: Option<f64>,
     /// Truthful Stage 7 internal verification status label.
     #[pyo3(get)]
     pub verification_status: String,

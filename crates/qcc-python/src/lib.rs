@@ -4,6 +4,7 @@
 //! and hardware `Target` objects directly in memory with zero CLI subprocesses, zero temp
 //! files, and fail-closed validation on unsupported operations or illegal inputs.
 
+mod calibration_bridge;
 mod ffi_buffer;
 
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::time::Instant;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::calibration_bridge::attach_optional_calibration;
 use crate::ffi_buffer::{
     decode_batched_ops, name_to_opcode, opcode_to_name, BatchedCompileResult, DecodedOp, NO_QUBIT,
     OP_BARRIER, OP_CCX, OP_CP, OP_CRZ, OP_CUSTOM, OP_CX, OP_CZ, OP_H, OP_ID, OP_MEASURE, OP_P,
@@ -23,14 +25,17 @@ use qcc::gate_signature::ParameterDomain;
 use qcc::ir::operation::Operation;
 use qcc::ir::parameter::ParameterExpr;
 use qcc::optimizer::{CircuitMetrics, OptimizationLevel};
+use qcc::routing::fidelity::AnalyticalFidelityEstimator;
 use qcc::routing::layout_map::LayoutMap;
 use qcc::routing::search::{
     MultiCandidateRoutingConfig, ObjectiveMetric, RoutingObjective, SeedStrategy,
 };
+use qcc::scheduler::asap::AsapScheduler;
 use qcc::target::{
     grid_target, heavy_hex_127, heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156,
     heavy_hex_156_fractional, heavy_hex_27, heavy_hex_65, heron_line_5_fractional,
-    OperationConnectivity, PhysicalQubitId, Target, TargetBuilder, TargetOperationBuilder,
+    OperationConnectivity, PhysicalQubitId, ResourceModel, Target, TargetBuilder,
+    TargetOperationBuilder,
 };
 use qcc::{
     emit_openqasm, lower_qasm_str, Circuit, CircuitBuilder, CompilationResult, CompilerConfig,
@@ -86,6 +91,9 @@ pub struct CompiledCircuitResult {
     /// Whether the final physical circuit passed `TargetLegalityValidator`.
     #[pyo3(get)]
     pub is_legal: bool,
+    /// Analytical circuit fidelity proxy $F_{\text{est}} \in [0, 1]$ (ADR-0010), or `None` if uncalibrated/incomplete.
+    #[pyo3(get)]
+    pub estimated_fidelity: Option<f64>,
     /// Truthful Stage 7 internal verification status label.
     #[pyo3(get)]
     pub verification_status: String,
@@ -151,10 +159,39 @@ fn parse_routing_objective(objective: &str) -> PyResult<RoutingObjective> {
         "min-depth" | "depth" => Ok(RoutingObjective::minimize_depth()),
         "min-cx" | "cx" => Ok(RoutingObjective::single(ObjectiveMetric::CxCount)),
         "min-gates" | "gates" => Ok(RoutingObjective::single(ObjectiveMetric::TotalGateCount)),
+        "max-fidelity" | "fidelity" => Ok(RoutingObjective::maximize_fidelity()),
         other => Err(PyValueError::new_err(format!(
-            "unsupported routing_objective '{other}'; expected 'min-swaps', 'min-depth', 'min-cx', or 'min-gates'"
+            "unsupported routing_objective '{other}'; expected 'min-swaps', 'min-depth', 'min-cx', 'min-gates', or 'max-fidelity'"
         ))),
     }
+}
+
+fn compute_estimated_fidelity(res: &CompilationResult) -> Option<f64> {
+    if let Some(f) = res.estimated_fidelity {
+        return Some(f);
+    }
+    res.target().calibration.as_ref()?;
+    let sched = res.target().timing.as_ref().and_then(|_| {
+        let owned_target;
+        let sched_target = if res.target().resources.is_some() {
+            res.target()
+        } else {
+            // Local ASAP timing view for the analytical F_est proxy only;
+            // qubit single-occupancy is still enforced by AsapScheduler.
+            let mut t = res.target().clone();
+            let mut rm = ResourceModel::new();
+            for op_id in t.operations.keys() {
+                rm.set_default_requirements(op_id.clone(), vec![]);
+            }
+            t.resources = Some(rm);
+            owned_target = t;
+            &owned_target
+        };
+        AsapScheduler::new()
+            .schedule(res.circuit(), sched_target)
+            .ok()
+    });
+    AnalyticalFidelityEstimator::estimate(res.circuit(), res.target(), sched.as_ref()).total
 }
 
 fn build_uncalibrated_edge_target_with_basis(
@@ -434,6 +471,13 @@ fn build_compiler_config(
                 ))
             })?;
         cfg.router = RouterChoice::MultiCandidate(Box::new(search_cfg));
+    } else if matches!(
+        routing_objective.trim().to_ascii_lowercase().as_str(),
+        "max-fidelity" | "fidelity"
+    ) {
+        if let RouterChoice::Sabre(ref mut sabre) = cfg.router {
+            sabre.fidelity_aware = true;
+        }
     }
 
     Ok(cfg)
@@ -855,6 +899,7 @@ fn extract_compiled_result(
         res.report.verification.status,
         VerificationStatus::VerifiedEquivalent
     );
+    let estimated_fidelity = compute_estimated_fidelity(res);
 
     Ok(CompiledCircuitResult {
         physical_ops,
@@ -871,6 +916,7 @@ fn extract_compiled_result(
         router_swaps_inserted: res.report.metrics.router_swaps_inserted,
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
+        estimated_fidelity,
         verification_status: ver_status,
         is_equivalent,
         compile_time_ms,
@@ -901,6 +947,7 @@ fn extract_compiled_result(
     post_kak_top_k = 4,
     basis_mode = None,
     target_preset = None,
+    calibration = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
@@ -925,6 +972,7 @@ fn compile_circuit(
     post_kak_top_k: usize,
     basis_mode: Option<&str>,
     target_preset: Option<&str>,
+    calibration: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -940,7 +988,7 @@ fn compile_circuit(
         )));
     }
 
-    let target = if let Some(preset) = target_preset {
+    let mut target = if let Some(preset) = target_preset {
         resolve_target_preset(
             preset,
             num_qubits,
@@ -958,6 +1006,7 @@ fn compile_circuit(
             basis_mode,
         )?
     };
+    attach_optional_calibration(&mut target, calibration)?;
     let cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -1090,6 +1139,11 @@ fn compile_circuit(
     let mut router_swaps_inserted = 0usize;
     let mut depth = 0usize;
     let mut all_legal = true;
+    let mut seg_fidelity: Option<f64> = if target.calibration.is_some() {
+        Some(1.0)
+    } else {
+        None
+    };
     let mut all_segments_equiv =
         verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
 
@@ -1164,6 +1218,10 @@ fn compile_circuit(
             router_swaps_inserted += ext.router_swaps_inserted;
             depth += ext.depth;
             all_legal &= ext.is_legal;
+            seg_fidelity = match (seg_fidelity, ext.estimated_fidelity) {
+                (Some(acc), Some(f)) => Some((acc * f).clamp(0.0, 1.0)),
+                _ => None,
+            };
             all_segments_equiv &= ext.is_equivalent;
             if !phase_applied {
                 total_phase = ext.global_phase;
@@ -1214,6 +1272,7 @@ fn compile_circuit(
         router_swaps_inserted,
         depth,
         is_legal: all_legal,
+        estimated_fidelity: seg_fidelity,
         verification_status,
         is_equivalent,
         compile_time_ms,
@@ -1241,6 +1300,7 @@ fn compile_circuit(
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
+    calibration = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_qasm(
@@ -1261,6 +1321,7 @@ fn compile_qasm(
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
+    calibration: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(String, CompiledCircuitResult)> {
     let lower_res = lower_qasm_str(qasm_source, Some("py_qasm"), None);
     if !lower_res.is_ok() {
@@ -1278,7 +1339,7 @@ fn compile_qasm(
         .output
         .ok_or_else(|| PyValueError::new_err("OpenQASM 3 lowering produced no circuit"))?;
 
-    let target_obj = resolve_target_preset(
+    let mut target_obj = resolve_target_preset(
         target,
         circuit.num_qubits(),
         coupling_edges.as_deref(),
@@ -1286,6 +1347,7 @@ fn compile_qasm(
         directed_coupling,
         None,
     )?;
+    attach_optional_calibration(&mut target_obj, calibration)?;
 
     let is_circuit_non_unitary = circuit.graph.nodes().any(|n| {
         matches!(
@@ -1768,6 +1830,7 @@ fn extract_batched_result(
         res.report.verification.status,
         VerificationStatus::VerifiedEquivalent
     );
+    let estimated_fidelity = compute_estimated_fidelity(res);
 
     Ok(BatchedCompileResult {
         op_codes,
@@ -1791,6 +1854,7 @@ fn extract_batched_result(
         router_swaps_inserted: res.report.metrics.router_swaps_inserted,
         depth: res.report.metrics.final_depth,
         is_legal: res.report.legality.is_legal,
+        estimated_fidelity,
         verification_status: ver_status,
         is_equivalent,
         rust_compile_ms,
@@ -1827,6 +1891,7 @@ fn extract_batched_result(
     post_kak_top_k = 4,
     basis_mode = None,
     target_preset = None,
+    calibration = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit_batched(
@@ -1857,6 +1922,7 @@ fn compile_circuit_batched(
     post_kak_top_k: usize,
     basis_mode: Option<&str>,
     target_preset: Option<&str>,
+    calibration: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<BatchedCompileResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -1882,7 +1948,7 @@ fn compile_circuit_batched(
         &custom_names,
     )?;
 
-    let target = if let Some(preset) = target_preset {
+    let mut target = if let Some(preset) = target_preset {
         resolve_target_preset(
             preset,
             num_qubits,
@@ -1900,6 +1966,7 @@ fn compile_circuit_batched(
             basis_mode,
         )?
     };
+    attach_optional_calibration(&mut target, calibration)?;
     let cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -2029,6 +2096,11 @@ fn compile_circuit_batched(
     let mut router_swaps_inserted = 0usize;
     let mut depth = 0usize;
     let mut all_legal = true;
+    let mut seg_fidelity: Option<f64> = if target.calibration.is_some() {
+        Some(1.0)
+    } else {
+        None
+    };
     let mut all_segments_equiv =
         verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
 
@@ -2119,6 +2191,10 @@ fn compile_circuit_batched(
             router_swaps_inserted += ext.router_swaps_inserted;
             depth += ext.depth;
             all_legal &= ext.is_legal;
+            seg_fidelity = match (seg_fidelity, ext.estimated_fidelity) {
+                (Some(acc), Some(f)) => Some((acc * f).clamp(0.0, 1.0)),
+                _ => None,
+            };
             all_segments_equiv &= ext.is_equivalent;
             if !phase_applied {
                 total_phase = ext.global_phase;
@@ -2181,6 +2257,7 @@ fn compile_circuit_batched(
         router_swaps_inserted,
         depth,
         is_legal: all_legal,
+        estimated_fidelity: seg_fidelity,
         verification_status,
         is_equivalent,
         rust_compile_ms,

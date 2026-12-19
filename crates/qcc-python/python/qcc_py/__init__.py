@@ -8,6 +8,10 @@ from ._qcc_py import (
     compile_qasm,
 )
 from .qiskit_plugin import QccRoutingStagePlugin, QccTranspilePass, compile_with_qcc
+from .target_bridge import (
+    extract_target_from_qiskit_backend,
+    extract_target_from_qiskit_target,
+)
 
 __all__ = [
     "BatchedCompileResult",
@@ -18,4 +22,6 @@ __all__ = [
     "compile_circuit_batched",
     "compile_qasm",
     "compile_with_qcc",
+    "extract_target_from_qiskit_backend",
+    "extract_target_from_qiskit_target",
 ]
