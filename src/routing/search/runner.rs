@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::circuit::Circuit;
+use crate::ir::operation::Operation;
+#[cfg(feature = "parallel")]
+use crate::routing::pathfinding::RoutingError;
 use crate::routing::placement::PlacementStrategy;
-use crate::routing::sabre::{SabreBidirectionalRouter, SabreRouterReport};
+use crate::routing::sabre::{SabreBidirectionalRouter, SabreRouterConfig, SabreRouterReport};
 use crate::routing::search::candidate::CandidateDescriptor;
 use crate::routing::search::config::{FallbackPolicy, MultiCandidateRoutingConfig};
 use crate::routing::search::error::RoutingSearchExecutionError;
@@ -381,189 +384,109 @@ impl<'a> MultiCandidateSearchRunner<'a> {
         let mut candidates = Vec::with_capacity(total_requested);
         let mut budget_exhaustion: Option<BudgetExhaustionReason> = None;
 
-        for desc in descriptors {
-            let is_baseline = desc.is_baseline;
+        // Sequential-only guards:
+        // - Fewer than 2 candidates or explicit `--threads 1`
+        // - Below measured crossover threshold (`target.num_qubits() < 12 && total_2q_ops < 32`)
+        // - Cumulative wall-clock / swap / iteration caps require ordered inter-candidate stopping
+        let has_cumulative_budget = self.config.budget.max_total_swaps.is_some()
+            || self.config.budget.max_total_iterations.is_some()
+            || self.config.budget.timeout_ms.is_some();
+        let total_2q_ops = self
+            .circuit
+            .graph
+            .nodes()
+            .filter(|n| matches!(&n.operation, Operation::Gate { qubits, .. } if qubits.len() == 2))
+            .count();
+        #[cfg(feature = "parallel")]
+        let use_parallel = descriptors.len() >= 2
+            && self.config.threads != Some(1)
+            && (self.target.num_qubits() >= 12 || total_2q_ops >= 32)
+            && !has_cumulative_budget;
+        #[cfg(not(feature = "parallel"))]
+        let _ = (total_2q_ops, has_cumulative_budget);
 
-            // 1. Cooperative between-candidate timeout check
-            if let Some(timeout_ms) = self.config.budget.timeout_ms {
-                let elapsed_ms = start_time.elapsed().as_millis() as u64;
-                if elapsed_ms >= timeout_ms {
-                    budget_exhaustion = Some(BudgetExhaustionReason::Timeout {
-                        timeout_ms,
-                        elapsed_ms,
-                    });
-                }
-            }
+        #[cfg(feature = "parallel")]
+        if use_parallel {
+            use rayon::prelude::*;
+            let raw_results =
+                crate::routing::parallel::run_in_thread_pool(self.config.threads, || {
+                    descriptors
+                        .into_par_iter()
+                        .map(|desc| self.execute_single_candidate_parallel(desc))
+                        .collect::<Vec<_>>()
+                });
 
-            // 2. Cumulative swap budget check
-            if budget_exhaustion.is_none() {
-                if let Some(max_swaps) = self.config.budget.max_total_swaps {
-                    if cumulative_swaps >= max_swaps {
-                        budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalSwapsExceeded {
-                            limit: max_swaps,
-                            actual: cumulative_swaps,
+            for (desc, is_baseline, route_res, validation, cand_duration) in raw_results {
+                match route_res {
+                    Ok((routed, rep)) => {
+                        let cand_swaps_inserted = rep.swaps_inserted;
+                        let cand_swaps_executed = rep.total_swaps_executed;
+                        let cand_iters = rep.total_iterations;
+
+                        cumulative_swaps += cand_swaps_executed;
+                        cumulative_iterations += cand_iters;
+
+                        candidates.push(CandidateExecutionRecord {
+                            descriptor: desc,
+                            is_baseline,
+                            status: CandidateExecutionStatus::Success {
+                                routed_circuit: Box::new(routed),
+                                report: Box::new(rep),
+                            },
+                            validation,
+                            duration: cand_duration,
+                            swaps_inserted: cand_swaps_inserted,
+                            total_swaps_executed: cand_swaps_executed,
+                            cumulative_swaps,
+                            total_iterations: cand_iters,
+                            cumulative_iterations,
+                        });
+                    }
+                    Err(err) => {
+                        let (p_swaps, p_iters) = err.partial_work();
+
+                        cumulative_swaps += p_swaps;
+                        cumulative_iterations += p_iters;
+
+                        candidates.push(CandidateExecutionRecord {
+                            descriptor: desc,
+                            is_baseline,
+                            status: CandidateExecutionStatus::Failed {
+                                error: err.to_string(),
+                                partial_swaps: p_swaps,
+                                partial_iterations: p_iters,
+                            },
+                            validation,
+                            duration: cand_duration,
+                            swaps_inserted: 0,
+                            total_swaps_executed: p_swaps,
+                            cumulative_swaps,
+                            total_iterations: p_iters,
+                            cumulative_iterations,
                         });
                     }
                 }
             }
-
-            // 3. Cumulative iteration budget check
-            if budget_exhaustion.is_none() {
-                if let Some(max_iters) = self.config.budget.max_total_iterations {
-                    if cumulative_iterations >= max_iters {
-                        budget_exhaustion =
-                            Some(BudgetExhaustionReason::MaxTotalIterationsExceeded {
-                                limit: max_iters,
-                                actual: cumulative_iterations,
-                            });
-                    }
-                }
-            }
-
-            // If budget was exhausted before this candidate started, record as skipped
-            if let Some(reason) = &budget_exhaustion {
-                candidates.push(CandidateExecutionRecord {
-                    descriptor: desc,
-                    is_baseline,
-                    status: CandidateExecutionStatus::SkippedBudgetExceeded {
-                        reason: reason.clone(),
-                    },
-                    validation: CandidateValidationRecord::unexecuted(format!(
-                        "skipped due to budget exhaustion: {reason:?}"
-                    )),
-                    duration: Duration::ZERO,
-                    swaps_inserted: 0,
-                    total_swaps_executed: 0,
-                    cumulative_swaps,
-                    total_iterations: 0,
-                    cumulative_iterations,
-                });
-                continue;
-            }
-
-            // Prepare specialized SABRE configuration clamped to remaining cumulative budgets
-            let mut cand_cfg = desc.config.clone();
-            if let Some(max_swaps) = self.config.budget.max_total_swaps {
-                let rem_swaps = max_swaps.saturating_sub(cumulative_swaps);
-                cand_cfg.max_swaps = cand_cfg.max_swaps.min(rem_swaps);
-            }
-            if let Some(max_iters) = self.config.budget.max_total_iterations {
-                let rem_iters = max_iters.saturating_sub(cumulative_iterations);
-                cand_cfg.max_iterations = cand_cfg.max_iterations.min(rem_iters);
-            }
-            cand_cfg.validate_target_legality = false;
-            cand_cfg.verify_equivalence = false;
-
-            // If Candidate 1 uses Trivial (Identity) placement and no explicit layout override was provided,
-            // check whether Trivial placement duplicates Weighted placement on this circuit and target.
-            // If it duplicates Weighted, switch to seeded random placement to guarantee initial layout diversity.
-            if desc.identity.candidate_index == 1
-                && cand_cfg.placement_strategy == PlacementStrategy::Identity
-                && desc.explicit_initial_layout.is_none()
-            {
-                if let (Ok(weighted_res), Ok(ident_res)) = (
-                    crate::routing::placement::place_circuit(
-                        self.circuit,
-                        self.target,
-                        PlacementStrategy::Weighted,
-                    ),
-                    crate::routing::placement::place_circuit(
-                        self.circuit,
-                        self.target,
-                        PlacementStrategy::Identity,
-                    ),
-                ) {
-                    if weighted_res.layout == ident_res.layout {
-                        let fallback_seed = cand_cfg.random_seed.unwrap_or(42);
-                        cand_cfg.placement_strategy = PlacementStrategy::Random {
-                            seed: fallback_seed,
-                        };
-                    }
-                }
-            }
-
-            // Execute candidate on isolated copy of circuit & target
-            let cand_start = Instant::now();
-            let router = SabreBidirectionalRouter::with_config(cand_cfg.clone());
-            let route_res = router.route_circuit(
-                self.circuit,
-                self.target,
-                desc.explicit_initial_layout.clone(),
+        } else {
+            self.run_candidates_sequential(
+                descriptors,
+                start_time,
+                &mut cumulative_swaps,
+                &mut cumulative_iterations,
+                &mut candidates,
+                &mut budget_exhaustion,
             );
-            let cand_duration = cand_start.elapsed();
-
-            match route_res {
-                Ok((routed, rep)) => {
-                    let cand_swaps_inserted = rep.swaps_inserted;
-                    let cand_swaps_executed = rep.total_swaps_executed;
-                    let cand_iters = rep.total_iterations;
-
-                    cumulative_swaps += cand_swaps_executed;
-                    cumulative_iterations += cand_iters;
-
-                    // Independent verification of the three mandatory constraints
-                    let validation = self.validate_candidate(&routed, &rep);
-
-                    candidates.push(CandidateExecutionRecord {
-                        descriptor: desc,
-                        is_baseline,
-                        status: CandidateExecutionStatus::Success {
-                            routed_circuit: Box::new(routed),
-                            report: Box::new(rep),
-                        },
-                        validation,
-                        duration: cand_duration,
-                        swaps_inserted: cand_swaps_inserted,
-                        total_swaps_executed: cand_swaps_executed,
-                        cumulative_swaps,
-                        total_iterations: cand_iters,
-                        cumulative_iterations,
-                    });
-                }
-                Err(err) => {
-                    // Extract exact partial work from error
-                    let (p_swaps, p_iters) = err.partial_work();
-
-                    cumulative_swaps += p_swaps;
-                    cumulative_iterations += p_iters;
-
-                    candidates.push(CandidateExecutionRecord {
-                        descriptor: desc,
-                        is_baseline,
-                        status: CandidateExecutionStatus::Failed {
-                            error: err.to_string(),
-                            partial_swaps: p_swaps,
-                            partial_iterations: p_iters,
-                        },
-                        validation: CandidateValidationRecord::failed(err.to_string()),
-                        duration: cand_duration,
-                        swaps_inserted: 0,
-                        total_swaps_executed: p_swaps,
-                        cumulative_swaps,
-                        total_iterations: p_iters,
-                        cumulative_iterations,
-                    });
-                }
-            }
-
-            // Check if limits were breached by this candidate's execution
-            if let Some(max_swaps) = self.config.budget.max_total_swaps {
-                if cumulative_swaps >= max_swaps && budget_exhaustion.is_none() {
-                    budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalSwapsExceeded {
-                        limit: max_swaps,
-                        actual: cumulative_swaps,
-                    });
-                }
-            }
-            if let Some(max_iters) = self.config.budget.max_total_iterations {
-                if cumulative_iterations >= max_iters && budget_exhaustion.is_none() {
-                    budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalIterationsExceeded {
-                        limit: max_iters,
-                        actual: cumulative_iterations,
-                    });
-                }
-            }
         }
+
+        #[cfg(not(feature = "parallel"))]
+        self.run_candidates_sequential(
+            descriptors,
+            start_time,
+            &mut cumulative_swaps,
+            &mut cumulative_iterations,
+            &mut candidates,
+            &mut budget_exhaustion,
+        );
 
         let total_executed = candidates
             .iter()
@@ -691,6 +614,252 @@ impl<'a> MultiCandidateSearchRunner<'a> {
                         total_executed: report.total_executed,
                         report: Box::new(report),
                     })
+                }
+            }
+        }
+    }
+
+    /// Prepares and executes a single candidate on its assigned worker thread without nested parallelism.
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::type_complexity)]
+    fn execute_single_candidate_parallel(
+        &self,
+        desc: CandidateDescriptor,
+    ) -> (
+        CandidateDescriptor,
+        bool,
+        Result<(Circuit, SabreRouterReport), RoutingError>,
+        CandidateValidationRecord,
+        Duration,
+    ) {
+        let is_baseline = desc.is_baseline;
+        let mut cand_cfg = desc.config.clone();
+        cand_cfg.validate_target_legality = false;
+        cand_cfg.verify_equivalence = false;
+        // Avoid nested thread-pool creation inside parallel candidate workers.
+        cand_cfg.threads = Some(1);
+
+        self.maybe_diversify_candidate_1(&desc, &mut cand_cfg);
+
+        let cand_start = Instant::now();
+        let router = SabreBidirectionalRouter::with_config(cand_cfg);
+        let route_res = router.route_circuit(
+            self.circuit,
+            self.target,
+            desc.explicit_initial_layout.clone(),
+        );
+        let cand_duration = cand_start.elapsed();
+
+        let validation = match &route_res {
+            Ok((routed, rep)) => self.validate_candidate(routed, rep),
+            Err(err) => CandidateValidationRecord::failed(err.to_string()),
+        };
+
+        (desc, is_baseline, route_res, validation, cand_duration)
+    }
+
+    fn maybe_diversify_candidate_1(
+        &self,
+        desc: &CandidateDescriptor,
+        cand_cfg: &mut SabreRouterConfig,
+    ) {
+        // If Candidate 1 uses Trivial (Identity) placement and no explicit layout override was provided,
+        // check whether Trivial placement duplicates Weighted placement on this circuit and target.
+        // If it duplicates Weighted, switch to seeded random placement to guarantee initial layout diversity.
+        if desc.identity.candidate_index == 1
+            && cand_cfg.placement_strategy == PlacementStrategy::Identity
+            && desc.explicit_initial_layout.is_none()
+        {
+            let coupling = self.target.combined_coupling_graph();
+            if coupling.num_qubits > 0 {
+                let interactions =
+                    crate::routing::placement::InteractionGraph::from_circuit(self.circuit);
+                let distances =
+                    crate::routing::placement::TopologyDistances::from_coupling_graph(&coupling);
+                if let (Ok(weighted_res), Ok(ident_res)) = (
+                    crate::routing::placement::WeightedPlacer::new().place_with_threads(
+                        &interactions,
+                        &distances,
+                        cand_cfg.threads,
+                    ),
+                    crate::routing::placement::IdentityPlacer::new()
+                        .place(&interactions, &distances),
+                ) {
+                    if weighted_res.layout == ident_res.layout {
+                        let fallback_seed = cand_cfg.random_seed.unwrap_or(42);
+                        cand_cfg.placement_strategy = PlacementStrategy::Random {
+                            seed: fallback_seed,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_candidates_sequential(
+        &self,
+        descriptors: Vec<CandidateDescriptor>,
+        start_time: Instant,
+        cumulative_swaps: &mut usize,
+        cumulative_iterations: &mut usize,
+        candidates: &mut Vec<CandidateExecutionRecord>,
+        budget_exhaustion: &mut Option<BudgetExhaustionReason>,
+    ) {
+        for desc in descriptors {
+            let is_baseline = desc.is_baseline;
+
+            // 1. Cooperative between-candidate timeout check
+            if let Some(timeout_ms) = self.config.budget.timeout_ms {
+                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                if elapsed_ms >= timeout_ms {
+                    *budget_exhaustion = Some(BudgetExhaustionReason::Timeout {
+                        timeout_ms,
+                        elapsed_ms,
+                    });
+                }
+            }
+
+            // 2. Cumulative swap budget check
+            if budget_exhaustion.is_none() {
+                if let Some(max_swaps) = self.config.budget.max_total_swaps {
+                    if *cumulative_swaps >= max_swaps {
+                        *budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalSwapsExceeded {
+                            limit: max_swaps,
+                            actual: *cumulative_swaps,
+                        });
+                    }
+                }
+            }
+
+            // 3. Cumulative iteration budget check
+            if budget_exhaustion.is_none() {
+                if let Some(max_iters) = self.config.budget.max_total_iterations {
+                    if *cumulative_iterations >= max_iters {
+                        *budget_exhaustion =
+                            Some(BudgetExhaustionReason::MaxTotalIterationsExceeded {
+                                limit: max_iters,
+                                actual: *cumulative_iterations,
+                            });
+                    }
+                }
+            }
+
+            // If budget was exhausted before this candidate started, record as skipped
+            if let Some(reason) = budget_exhaustion.as_ref() {
+                candidates.push(CandidateExecutionRecord {
+                    descriptor: desc,
+                    is_baseline,
+                    status: CandidateExecutionStatus::SkippedBudgetExceeded {
+                        reason: reason.clone(),
+                    },
+                    validation: CandidateValidationRecord::unexecuted(format!(
+                        "skipped due to budget exhaustion: {reason:?}"
+                    )),
+                    duration: Duration::ZERO,
+                    swaps_inserted: 0,
+                    total_swaps_executed: 0,
+                    cumulative_swaps: *cumulative_swaps,
+                    total_iterations: 0,
+                    cumulative_iterations: *cumulative_iterations,
+                });
+                continue;
+            }
+
+            // Prepare specialized SABRE configuration clamped to remaining cumulative budgets
+            let mut cand_cfg = desc.config.clone();
+            if let Some(max_swaps) = self.config.budget.max_total_swaps {
+                let rem_swaps = max_swaps.saturating_sub(*cumulative_swaps);
+                cand_cfg.max_swaps = cand_cfg.max_swaps.min(rem_swaps);
+            }
+            if let Some(max_iters) = self.config.budget.max_total_iterations {
+                let rem_iters = max_iters.saturating_sub(*cumulative_iterations);
+                cand_cfg.max_iterations = cand_cfg.max_iterations.min(rem_iters);
+            }
+            cand_cfg.validate_target_legality = false;
+            cand_cfg.verify_equivalence = false;
+            cand_cfg.threads = self.config.threads;
+
+            self.maybe_diversify_candidate_1(&desc, &mut cand_cfg);
+
+            // Execute candidate on isolated copy of circuit & target
+            let cand_start = Instant::now();
+            let router = SabreBidirectionalRouter::with_config(cand_cfg);
+            let route_res = router.route_circuit(
+                self.circuit,
+                self.target,
+                desc.explicit_initial_layout.clone(),
+            );
+            let cand_duration = cand_start.elapsed();
+
+            match route_res {
+                Ok((routed, rep)) => {
+                    let cand_swaps_inserted = rep.swaps_inserted;
+                    let cand_swaps_executed = rep.total_swaps_executed;
+                    let cand_iters = rep.total_iterations;
+
+                    *cumulative_swaps += cand_swaps_executed;
+                    *cumulative_iterations += cand_iters;
+
+                    // Independent verification of the three mandatory constraints
+                    let validation = self.validate_candidate(&routed, &rep);
+
+                    candidates.push(CandidateExecutionRecord {
+                        descriptor: desc,
+                        is_baseline,
+                        status: CandidateExecutionStatus::Success {
+                            routed_circuit: Box::new(routed),
+                            report: Box::new(rep),
+                        },
+                        validation,
+                        duration: cand_duration,
+                        swaps_inserted: cand_swaps_inserted,
+                        total_swaps_executed: cand_swaps_executed,
+                        cumulative_swaps: *cumulative_swaps,
+                        total_iterations: cand_iters,
+                        cumulative_iterations: *cumulative_iterations,
+                    });
+                }
+                Err(err) => {
+                    // Extract exact partial work from error
+                    let (p_swaps, p_iters) = err.partial_work();
+
+                    *cumulative_swaps += p_swaps;
+                    *cumulative_iterations += p_iters;
+
+                    candidates.push(CandidateExecutionRecord {
+                        descriptor: desc,
+                        is_baseline,
+                        status: CandidateExecutionStatus::Failed {
+                            error: err.to_string(),
+                            partial_swaps: p_swaps,
+                            partial_iterations: p_iters,
+                        },
+                        validation: CandidateValidationRecord::failed(err.to_string()),
+                        duration: cand_duration,
+                        swaps_inserted: 0,
+                        total_swaps_executed: p_swaps,
+                        cumulative_swaps: *cumulative_swaps,
+                        total_iterations: p_iters,
+                        cumulative_iterations: *cumulative_iterations,
+                    });
+                }
+            }
+
+            // Check if limits were breached by this candidate's execution
+            if let Some(max_swaps) = self.config.budget.max_total_swaps {
+                if *cumulative_swaps >= max_swaps && budget_exhaustion.is_none() {
+                    *budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalSwapsExceeded {
+                        limit: max_swaps,
+                        actual: *cumulative_swaps,
+                    });
+                }
+            }
+            if let Some(max_iters) = self.config.budget.max_total_iterations {
+                if *cumulative_iterations >= max_iters && budget_exhaustion.is_none() {
+                    *budget_exhaustion = Some(BudgetExhaustionReason::MaxTotalIterationsExceeded {
+                        limit: max_iters,
+                        actual: *cumulative_iterations,
+                    });
                 }
             }
         }

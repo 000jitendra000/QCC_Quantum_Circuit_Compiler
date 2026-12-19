@@ -55,6 +55,20 @@ impl WeightedPlacer {
         interactions: &InteractionGraph,
         distances: &TopologyDistances,
     ) -> Result<PlacementResult, PlacementError> {
+        self.place_with_threads(interactions, distances, None)
+    }
+
+    /// Computes the interaction-weighted placement using the specified optional thread policy.
+    ///
+    /// Small devices (`n < 40` or `< 80` candidate anchors) and `threads == Some(1)` run
+    /// strictly sequentially. Larger sweeps evaluate candidate anchors in parallel when the
+    /// `parallel` feature is enabled while preserving exact `(score, anchor_idx)` tie-breaking.
+    pub fn place_with_threads(
+        &self,
+        interactions: &InteractionGraph,
+        distances: &TopologyDistances,
+        threads: Option<usize>,
+    ) -> Result<PlacementResult, PlacementError> {
         let m = interactions.num_qubits();
         let n = distances.num_qubits();
 
@@ -146,24 +160,171 @@ impl WeightedPlacer {
             candidate_anchors.push((0, 1));
         }
 
+        let (best_score, best_log_to_phys) = {
+            #[cfg(feature = "parallel")]
+            let use_parallel = threads != Some(1) && n >= 40 && candidate_anchors.len() >= 80;
+            #[cfg(not(feature = "parallel"))]
+            let use_parallel = {
+                let _ = threads;
+                false
+            };
+
+            #[cfg(feature = "parallel")]
+            if use_parallel {
+                use rayon::prelude::*;
+                let best = crate::routing::parallel::run_in_thread_pool(threads, || {
+                    candidate_anchors
+                        .par_iter()
+                        .enumerate()
+                        .fold(
+                            || {
+                                (
+                                    None::<(usize, PlacementScore, Vec<usize>)>,
+                                    PlacementScratch::new(m, n),
+                                )
+                            },
+                            |(mut best, mut scratch), (anchor_idx, &(p_a, p_b))| {
+                                let score = self.place_with_anchor_dense(
+                                    &adj,
+                                    &weighted_deg,
+                                    &edges_flat,
+                                    total_interactions,
+                                    total_edges,
+                                    &flat_dist,
+                                    &flat_is_connected,
+                                    &phys_deg,
+                                    penalty,
+                                    m,
+                                    n,
+                                    (q_a.0, q_b.0),
+                                    (p_a, p_b),
+                                    &mut scratch,
+                                );
+
+                                let take = match &best {
+                                    None => true,
+                                    Some((best_idx, best_score, _)) => {
+                                        (score, anchor_idx) < (*best_score, *best_idx)
+                                    }
+                                };
+                                if take {
+                                    let mut layout_vec = best
+                                        .map(|(_, _, v)| v)
+                                        .unwrap_or_else(|| Vec::with_capacity(m));
+                                    layout_vec.clear();
+                                    layout_vec.extend_from_slice(&scratch.log_to_phys);
+                                    best = Some((anchor_idx, score, layout_vec));
+                                }
+                                (best, scratch)
+                            },
+                        )
+                        .map(|(best, _)| best)
+                        .reduce(
+                            || None,
+                            |a, b| match (a, b) {
+                                (None, x) | (x, None) => x,
+                                (Some(la), Some(lb)) => {
+                                    if (lb.1, lb.0) < (la.1, la.0) {
+                                        Some(lb)
+                                    } else {
+                                        Some(la)
+                                    }
+                                }
+                            },
+                        )
+                });
+                let (_, score, layout_vec) = best.expect("candidate anchors list was non-empty");
+                (score, layout_vec)
+            } else {
+                self.select_best_anchor_sequential(
+                    &candidate_anchors,
+                    &adj,
+                    &weighted_deg,
+                    &edges_flat,
+                    total_interactions,
+                    total_edges,
+                    &flat_dist,
+                    &flat_is_connected,
+                    &phys_deg,
+                    penalty,
+                    m,
+                    n,
+                    (q_a.0, q_b.0),
+                )
+            }
+
+            #[cfg(not(feature = "parallel"))]
+            {
+                let _ = use_parallel;
+                self.select_best_anchor_sequential(
+                    &candidate_anchors,
+                    &adj,
+                    &weighted_deg,
+                    &edges_flat,
+                    total_interactions,
+                    total_edges,
+                    &flat_dist,
+                    &flat_is_connected,
+                    &phys_deg,
+                    penalty,
+                    m,
+                    n,
+                    (q_a.0, q_b.0),
+                )
+            }
+        };
+
+        let mappings: Vec<(QubitId, PhysicalQubitId)> = best_log_to_phys
+            .iter()
+            .enumerate()
+            .map(|(q_idx, &p_idx)| (QubitId(q_idx), PhysicalQubitId::new(p_idx as u32)))
+            .collect();
+        let layout = Layout::from_mappings(m, n, mappings)?;
+
+        Ok(PlacementResult {
+            layout,
+            strategy: PlacementStrategy::Weighted,
+            score: best_score,
+            logical_qubits: m,
+            physical_qubits: n,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_best_anchor_sequential(
+        &self,
+        candidate_anchors: &[(usize, usize)],
+        adj: &[Vec<(usize, usize)>],
+        weighted_deg: &[usize],
+        edges_flat: &[(usize, usize, usize)],
+        total_interactions: usize,
+        total_edges: usize,
+        flat_dist: &[usize],
+        flat_is_connected: &[bool],
+        phys_deg: &[usize],
+        penalty: usize,
+        m: usize,
+        n: usize,
+        anchor_q: (usize, usize),
+    ) -> (PlacementScore, Vec<usize>) {
         let mut scratch = PlacementScratch::new(m, n);
         let mut best_score: Option<PlacementScore> = None;
         let mut best_log_to_phys: Vec<usize> = Vec::new();
 
-        for (p_a, p_b) in candidate_anchors {
+        for &(p_a, p_b) in candidate_anchors {
             let score = self.place_with_anchor_dense(
-                &adj,
-                &weighted_deg,
-                &edges_flat,
+                adj,
+                weighted_deg,
+                edges_flat,
                 total_interactions,
                 total_edges,
-                &flat_dist,
-                &flat_is_connected,
-                &phys_deg,
+                flat_dist,
+                flat_is_connected,
+                phys_deg,
                 penalty,
                 m,
                 n,
-                (q_a.0, q_b.0),
+                anchor_q,
                 (p_a, p_b),
                 &mut scratch,
             );
@@ -179,20 +340,10 @@ impl WeightedPlacer {
             }
         }
 
-        let mappings: Vec<(QubitId, PhysicalQubitId)> = best_log_to_phys
-            .iter()
-            .enumerate()
-            .map(|(q_idx, &p_idx)| (QubitId(q_idx), PhysicalQubitId::new(p_idx as u32)))
-            .collect();
-        let layout = Layout::from_mappings(m, n, mappings)?;
-
-        Ok(PlacementResult {
-            layout,
-            strategy: PlacementStrategy::Weighted,
-            score: best_score.expect("candidate anchors list was non-empty"),
-            logical_qubits: m,
-            physical_qubits: n,
-        })
+        (
+            best_score.expect("candidate anchors list was non-empty"),
+            best_log_to_phys,
+        )
     }
 
     /// Constructs a placement greedily using dense array structures and incremental affinity,

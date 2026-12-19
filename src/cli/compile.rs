@@ -87,6 +87,8 @@ pub struct CompileOptions {
     pub routing_candidates: usize,
     /// Optional routing objective specification ("min-swaps", "min-depth", "min-cx", "min-gates").
     pub routing_objective: Option<String>,
+    /// Optional worker thread count for parallel routing and placement (`None` = auto, `Some(1)` = sequential).
+    pub threads: Option<usize>,
 }
 
 impl Default for CompileOptions {
@@ -114,6 +116,7 @@ impl Default for CompileOptions {
             kak_resynthesis: true,
             routing_candidates: 1,
             routing_objective: None,
+            threads: None,
         }
     }
 }
@@ -134,6 +137,9 @@ pub fn print_compile_help() {
     println!("      --measure-syntax <SYN>   Measurement syntax: 'assign' (default) or 'arrow'");
     println!("  -b, --bind <NAME=VAL>        Bind parameter symbol to a numerical value");
     println!("  -O, --opt-level <LEVEL>      Optimization level: '0', '1', '2' (default), '3'");
+    println!(
+        "      --threads <N>            Worker threads for parallel routing/placement ('1' = sequential, default: auto)"
+    );
     println!(
         "      --target <TARGET>        Compile for target topology: 'linear', 'ring', 'grid:<R>x<C>', 'heavy_hex_27', 'heavy_hex_65', 'heavy_hex_127'"
     );
@@ -776,6 +782,27 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                     }
                 }
             }
+            "--threads" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        "error: missing argument for '--threads'".to_string(),
+                        CliExitCode::CliError,
+                    ));
+                }
+                match args[i].parse::<usize>() {
+                    Ok(n) if n >= 1 => opts.threads = Some(n),
+                    _ => {
+                        return Err((
+                            format!(
+                                "error: invalid thread count '{}'; expected integer >= 1",
+                                args[i]
+                            ),
+                            CliExitCode::CliError,
+                        ));
+                    }
+                }
+            }
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err((
                     format!("error: unrecognized option '{flag}'"),
@@ -887,9 +914,11 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.elide_swaps = opts.elide_swaps;
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
+            compiler_config.threads = opts.threads;
             if opts.routing_candidates > 1 {
                 let mut builder = MultiCandidateRoutingConfig::builder()
                     .candidate_count(opts.routing_candidates)
+                    .threads(opts.threads)
                     .seed_strategy(crate::routing::search::SeedStrategy::Derived {
                         base_seed: 42,
                         count: opts.routing_candidates,

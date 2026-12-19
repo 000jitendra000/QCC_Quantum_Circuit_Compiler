@@ -126,6 +126,13 @@ pub struct CompilerConfig {
     pub elide_swaps: bool,
     /// Whether post-routing KAK two-qubit block consolidation and resynthesis is enabled (ADR-0007, default: true in v0.4.0).
     pub kak_resynthesis: bool,
+    /// Optional worker thread count for threshold-gated parallel placement and routing.
+    ///
+    /// - `None` (default): automatic (uses Rayon's default global pool when compiled with `parallel`).
+    /// - `Some(1)`: strictly sequential execution with zero thread-pool overhead.
+    /// - `Some(n)` (`n >= 2`): executes parallel stages inside a scoped pool of `n` threads.
+    /// - `Some(0)`: invalid (rejected during pipeline validation).
+    pub threads: Option<usize>,
     /// Configuration for per-pass diagnostic instrumentation.
     pub diagnostics: PassDiagnosticConfig,
 }
@@ -144,6 +151,7 @@ impl Default for CompilerConfig {
             verify_each_stage: false,
             elide_swaps: true,
             kak_resynthesis: true,
+            threads: None,
             diagnostics: PassDiagnosticConfig::default(),
         }
     }
@@ -264,6 +272,14 @@ impl CompilerConfig {
     /// Configures whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007).
     pub fn with_kak_resynthesis(mut self, enabled: bool) -> Self {
         self.kak_resynthesis = enabled;
+        self
+    }
+
+    /// Configures the optional worker thread count for parallel placement and routing.
+    ///
+    /// Passing `Some(1)` forces sequential execution; `None` selects automatic sizing.
+    pub fn with_threads(mut self, threads: Option<usize>) -> Self {
+        self.threads = threads;
         self
     }
 

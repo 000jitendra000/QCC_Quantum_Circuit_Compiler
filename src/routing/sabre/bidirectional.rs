@@ -33,7 +33,7 @@ use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
 use crate::routing::metrics::RoutingMetrics;
 use crate::routing::pathfinding::RoutingError;
-use crate::routing::placement::{place_circuit_with_distances, PlacementStrategy};
+use crate::routing::placement::{place_circuit_with_distances_and_threads, PlacementStrategy};
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::routing::sabre::fast::{
     fast_route_single_pass, materialize_routed_circuit, FastIndexedCircuit, FastTargetCache,
@@ -72,6 +72,11 @@ pub struct SabreRouterConfig {
     pub cost_weights: RoutingCostWeights,
     /// Optional random seed recorded in routing metrics for deterministic reproducibility.
     pub random_seed: Option<u64>,
+    /// Optional worker thread count for threshold-gated parallel placement (`None` = auto, `Some(1)` = sequential).
+    ///
+    /// Excluded from candidate option hashing so candidate IDs remain identical across thread counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
 }
 
 impl Default for SabreRouterConfig {
@@ -87,6 +92,7 @@ impl Default for SabreRouterConfig {
             validate_target_legality: true,
             cost_weights: RoutingCostWeights::default(),
             random_seed: None,
+            threads: None,
         }
     }
 }
@@ -301,10 +307,11 @@ impl SabreBidirectionalRouter {
                 layout
             }
             None => {
-                let placement_res = place_circuit_with_distances(
+                let placement_res = place_circuit_with_distances_and_threads(
                     circuit,
                     &cache.distances,
                     self.config.placement_strategy,
+                    self.config.threads,
                 )?;
                 placement_res.layout
             }

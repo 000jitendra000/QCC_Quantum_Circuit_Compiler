@@ -2109,3 +2109,101 @@ fn test_cli_compile_grid_and_heavy_hex_presets() {
     let _ = fs::remove_file(manifest_grid);
     let _ = fs::remove_file(manifest_hh27);
 }
+
+#[test]
+fn test_cli_compile_threads_determinism_and_validation() {
+    let input_path = "target/test_cli_threads.qasm";
+    let manifest_1 = "target/test_cli_threads_m1.json";
+    let manifest_4 = "target/test_cli_threads_m4.json";
+    let _ = fs::remove_file(manifest_1);
+    let _ = fs::remove_file(manifest_4);
+
+    let mut qasm = String::from("OPENQASM 3.0;\nqubit[27] q;\n");
+    for i in 0..27 {
+        qasm.push_str(&format!("rz(0.15) q[{i}];\nh q[{i}];\n"));
+    }
+    for i in 0..40 {
+        let a = (i * 5) % 27;
+        let b = (a + 7) % 27;
+        qasm.push_str(&format!("cx q[{a}], q[{b}];\n"));
+    }
+    fs::write(input_path, qasm).expect("write test_cli_threads.qasm");
+
+    // 1. Invalid --threads 0 and missing argument fail with CLI error (exit code 1)
+    let out_zero = Command::new(QCC_BIN)
+        .args(["compile", input_path, "--threads", "0"])
+        .output()
+        .expect("compile --threads 0");
+    assert_eq!(out_zero.status.code(), Some(1));
+
+    let out_missing = Command::new(QCC_BIN)
+        .args(["compile", input_path, "--threads"])
+        .output()
+        .expect("compile --threads missing arg");
+    assert_eq!(out_missing.status.code(), Some(1));
+
+    // 2. --threads 1 and --threads 4 produce byte-identical OpenQASM 3 and layouts
+    let out_1 = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "heavy_hex_27",
+            "--routing-candidates",
+            "4",
+            "--threads",
+            "1",
+            "--emit-manifest",
+            manifest_1,
+        ])
+        .output()
+        .expect("compile --threads 1");
+    assert_eq!(
+        out_1.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out_1.stderr)
+    );
+
+    let out_4 = Command::new(QCC_BIN)
+        .args([
+            "compile",
+            input_path,
+            "--target",
+            "heavy_hex_27",
+            "--routing-candidates",
+            "4",
+            "--threads",
+            "4",
+            "--emit-manifest",
+            manifest_4,
+        ])
+        .output()
+        .expect("compile --threads 4");
+    assert_eq!(
+        out_4.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out_4.stderr)
+    );
+
+    assert_eq!(
+        out_1.stdout, out_4.stdout,
+        "QASM stdout must match byte-for-byte"
+    );
+
+    let m1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_1).unwrap()).unwrap();
+    let m4: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(manifest_4).unwrap()).unwrap();
+    assert_eq!(m1["initial_layout"], m4["initial_layout"]);
+    assert_eq!(m1["final_layout"], m4["final_layout"]);
+    assert_eq!(
+        m1["emitted_circuit"]["sha256"],
+        m4["emitted_circuit"]["sha256"]
+    );
+
+    let _ = fs::remove_file(input_path);
+    let _ = fs::remove_file(manifest_1);
+    let _ = fs::remove_file(manifest_4);
+}

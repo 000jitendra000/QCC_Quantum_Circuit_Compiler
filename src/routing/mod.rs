@@ -9,6 +9,7 @@ pub mod greedy;
 pub mod layout;
 pub mod layout_map;
 pub mod metrics;
+pub mod parallel;
 pub mod pathfinding;
 pub mod placement;
 pub mod provenance;
@@ -22,6 +23,7 @@ pub use greedy::{BaselineRouter, BaselineRouterConfig, BaselineRouterReport};
 pub use layout::CircuitLayout;
 pub use layout_map::{Layout, LayoutError, LayoutMap, LogicalQubitId};
 pub use metrics::RoutingMetrics;
+pub use parallel::run_in_thread_pool;
 pub use pathfinding::{are_physical_neighbors, find_shortest_path, path_length, RoutingError};
 pub use placement::{
     place_best_of, place_circuit, place_circuit_with_coupling, DegreePlacer, IdentityPlacer,

@@ -56,17 +56,24 @@ pub fn place_circuit_with_coupling(
     place_with_graph_and_distances(&interactions, &distances, strategy)
 }
 
-/// Computes an initial physical layout reusing a precomputed [`TopologyDistances`] matrix.
-pub(crate) fn place_circuit_with_distances(
+/// Computes an initial physical layout reusing a precomputed [`TopologyDistances`] matrix
+/// and honoring the optional worker thread count policy.
+pub(crate) fn place_circuit_with_distances_and_threads(
     circuit: &Circuit,
     distances: &TopologyDistances,
     strategy: PlacementStrategy,
+    threads: Option<usize>,
 ) -> Result<PlacementResult, PlacementError> {
     if distances.num_qubits() == 0 {
         return Err(PlacementError::ZeroPhysicalQubits);
     }
     let interactions = InteractionGraph::from_circuit(circuit);
-    place_with_graph_and_distances(&interactions, distances, strategy)
+    match strategy {
+        PlacementStrategy::Weighted => {
+            WeightedPlacer::new().place_with_threads(&interactions, distances, threads)
+        }
+        other => place_with_graph_and_distances(&interactions, distances, other),
+    }
 }
 
 fn place_with_graph_and_distances(

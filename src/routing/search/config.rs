@@ -359,6 +359,13 @@ pub struct MultiCandidateRoutingConfig {
     pub budget: SearchBudget,
     /// Fallback behavior on budget exhaustion or partial candidate failure.
     pub fallback_policy: FallbackPolicy,
+    /// Optional worker thread count for threshold-gated parallel candidate evaluation.
+    ///
+    /// - `None` (default): automatic sizing via Rayon when compiled with `parallel`.
+    /// - `Some(1)`: strictly sequential execution with zero thread-pool overhead.
+    /// - `Some(0)`: invalid (rejected by [`Self::validate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
 }
 
 impl Default for MultiCandidateRoutingConfig {
@@ -371,6 +378,7 @@ impl Default for MultiCandidateRoutingConfig {
             objective: RoutingObjective::default(),
             budget: SearchBudget::default(),
             fallback_policy: FallbackPolicy::default(),
+            threads: None,
         }
     }
 }
@@ -383,6 +391,7 @@ impl MultiCandidateRoutingConfig {
 
     /// Creates a configuration wrapping an existing SABRE router config in single-candidate mode.
     pub fn single_candidate(config: SabreRouterConfig) -> Self {
+        let threads = config.threads;
         Self {
             candidate_count: 1,
             sabre_base_config: config,
@@ -391,6 +400,7 @@ impl MultiCandidateRoutingConfig {
             objective: RoutingObjective::default(),
             budget: SearchBudget::default(),
             fallback_policy: FallbackPolicy::DeterministicBaseline,
+            threads,
         }
     }
 
@@ -426,12 +436,21 @@ impl MultiCandidateRoutingConfig {
             }
             LayoutStrategy::Explicit(_) => {}
         }
+        if self.threads.is_some() {
+            cfg.threads = self.threads;
+        }
         cfg
     }
 
     /// Validates the multi-candidate routing configuration invariants.
     pub fn validate(&self) -> Result<(), RoutingSearchConfigError> {
         self.budget.validate()?;
+
+        if self.threads == Some(0) {
+            return Err(RoutingSearchConfigError::InvalidBudget(
+                "threads must be strictly positive (or None for auto)".to_string(),
+            ));
+        }
 
         if self.candidate_count == 0 {
             return Err(RoutingSearchConfigError::InvalidCandidateCount {
@@ -658,6 +677,12 @@ impl MultiCandidateRoutingConfigBuilder {
     /// Sets the search fallback policy.
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.config.fallback_policy = policy;
+        self
+    }
+
+    /// Sets the optional worker thread count (`None` = auto, `Some(1)` = sequential).
+    pub fn threads(mut self, threads: Option<usize>) -> Self {
+        self.config.threads = threads;
         self
     }
 

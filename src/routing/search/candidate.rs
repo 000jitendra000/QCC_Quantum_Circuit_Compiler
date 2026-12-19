@@ -119,9 +119,14 @@ pub fn derive_canonical_candidate_id(
 }
 
 /// Computes a deterministic SHA-256 hash of a SABRE router configuration.
+///
+/// Execution-only threading controls (`threads`) are excluded so candidate IDs
+/// and hashes remain identical between sequential and parallel runs.
 pub fn compute_sabre_config_hash(config: &SabreRouterConfig) -> String {
+    let mut normalized = config.clone();
+    normalized.threads = None;
     let json =
-        serde_json::to_string(config).unwrap_or_else(|_| "sabre_config_fallback".to_string());
+        serde_json::to_string(&normalized).unwrap_or_else(|_| "sabre_config_fallback".to_string());
     sha256_hex(json.as_bytes())
 }
 

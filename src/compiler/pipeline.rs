@@ -198,6 +198,11 @@ impl CompilerPipeline {
         target
             .validate()
             .map_err(|e| CompilerError::InvalidInput(format!("target model invalid: {e}")))?;
+        if self.config.threads == Some(0) {
+            return Err(CompilerError::InvalidInput(
+                "compiler thread count must be >= 1 (or None for auto)".to_string(),
+            ));
+        }
 
         let num_logical = circuit.num_qubits();
         let num_physical = target.num_qubits();
@@ -355,6 +360,7 @@ impl CompilerPipeline {
             RouterChoice::Sabre(sabre_config) => {
                 let mut cfg = sabre_config.clone();
                 cfg.placement_strategy = self.config.placement_strategy;
+                cfg.threads = self.config.threads;
                 let router = SabreBidirectionalRouter::with_config(cfg);
                 let (routed, rep) = router.route_circuit(
                     &translated_circuit,
@@ -402,6 +408,9 @@ impl CompilerPipeline {
                     // Single-candidate fast path: 100% backward compatible with baseline SABRE
                     let mut cfg = search_config.baseline_sabre_config();
                     cfg.placement_strategy = self.config.placement_strategy;
+                    if self.config.threads.is_some() {
+                        cfg.threads = self.config.threads;
+                    }
                     let router = SabreBidirectionalRouter::with_config(cfg);
                     let (routed, rep) = router.route_circuit(
                         &translated_circuit,
@@ -422,10 +431,23 @@ impl CompilerPipeline {
                     (routed, rep.layout, stage_rep)
                 } else {
                     // Phase 75: Multi-candidate generation engine
+                    let owned_search_cfg;
+                    let effective_search_cfg = if let Some(t) = self.config.threads {
+                        if search_config.threads != Some(t) {
+                            let mut c = (**search_config).clone();
+                            c.threads = Some(t);
+                            owned_search_cfg = c;
+                            &owned_search_cfg
+                        } else {
+                            search_config
+                        }
+                    } else {
+                        search_config
+                    };
                     let runner = MultiCandidateSearchRunner::new(
                         &translated_circuit,
                         &routing_target,
-                        search_config,
+                        effective_search_cfg,
                     );
                     let execution_report = runner.run().map_err(|e| {
                         CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
