@@ -17,13 +17,27 @@ from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import list_stage_plugins
 
 import qcc_py
+import threading
+import time
+
 from qcc_py import (
+    BatchedCompileResult,
     CompiledCircuitResult,
     QccRoutingStagePlugin,
     QccTranspilePass,
     compile_circuit,
+    compile_circuit_batched,
     compile_qasm,
     compile_with_qcc,
+)
+from qcc_py._qcc_py import (
+    OP_BARRIER,
+    OP_CX,
+    OP_H,
+    OP_MEASURE,
+    OP_RESET,
+    OP_RZ,
+    OP_X,
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -406,3 +420,203 @@ def test_large_scale_heavy_hex_27_and_65_in_process():
         print(
             f"\n[WP7b-2] {name} (in_cx={cx_in}): out_cx={res.cx_count}, swaps={res.router_swaps_inserted}, depth={res.depth}, rust_time_ms={res.compile_time_ms:.2f}"
         )
+
+
+# ============================================================================
+# 6. Phase 90: Batched Flat-Buffer FFI, V4-S01 Options & GIL Release Proof
+# ============================================================================
+
+
+def test_batched_matches_legacy_compile_circuit_and_statevector():
+    # Unitary with nonzero global phase via compile_circuit vs compile_circuit_batched
+    ops = [
+        ("h", [0], []),
+        ("rz", [1], [math.pi / 3.0]),
+        ("cx", [0, 2], []),
+        ("rz", [2], [-0.41]),
+        ("cx", [1, 2], []),
+    ]
+    legacy = compile_circuit(
+        3,
+        ops,
+        [(0, 1), (1, 2), (2, 3)],
+        4,
+        global_phase=0.37,
+        kak_resynthesis=True,
+    )
+    batched = compile_circuit_batched(
+        3,
+        [OP_H, OP_RZ, OP_CX, OP_RZ, OP_CX],
+        [0, 1, 2, 4, 5, 7],
+        [0, 1, 0, 2, 2, 1, 2],
+        [0, 0, 1, 1, 2, 2],
+        [math.pi / 3.0, -0.41],
+        [-1, -1, -1, -1, -1],
+        [],
+        [(0, 1), (1, 2), (2, 3)],
+        4,
+        global_phase=0.37,
+        kak_resynthesis=True,
+    )
+    assert isinstance(batched, BatchedCompileResult)
+    assert batched.initial_layout == legacy.initial_layout
+    assert batched.final_layout == legacy.final_layout
+    assert batched.gate_count == legacy.gate_count
+    assert batched.cx_count == legacy.cx_count
+    assert batched.depth == legacy.depth
+    assert batched.router_swaps_inserted == legacy.router_swaps_inserted
+    assert math.isclose(batched.global_phase, legacy.global_phase, abs_tol=1e-12)
+    assert batched.is_legal is True
+    assert batched.is_equivalent is True
+    assert batched.rust_compile_ms >= 0.0
+
+    # End-to-end Qiskit Statevector equivalence via compile_with_qcc (uses batched path)
+    qc = QuantumCircuit(3)
+    qc.h(0)
+    qc.rz(math.pi / 3.0, 1)
+    qc.cx(0, 2)
+    qc.rz(-0.41, 2)
+    qc.cx(1, 2)
+    qc.global_phase = 0.37
+    tqc = compile_with_qcc(qc, coupling_map=CouplingMap.from_line(4, bidirectional=True))
+    _assert_unitary_statevector_equiv(qc, tqc, tol=1e-12)
+
+    # Non-unitary with Barrier + Measure + Reset preserves chronological order
+    m_legacy = compile_circuit(
+        2,
+        [
+            ("h", [0], []),
+            ("cx", [0, 1], []),
+            ("barrier", [0, 1], []),
+            ("measure", [0, 0], []),
+            ("reset", [0], []),
+            ("x", [0], []),
+            ("measure", [0, 1], []),
+        ],
+        [(0, 1)],
+        2,
+        num_clbits=2,
+    )
+    m_batched = compile_circuit_batched(
+        2,
+        [OP_H, OP_CX, OP_BARRIER, OP_MEASURE, OP_RESET, OP_X, OP_MEASURE],
+        [0, 1, 3, 5, 6, 7, 8, 9],
+        [0, 0, 1, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [],
+        [-1, -1, -1, 0, -1, -1, 1],
+        [],
+        [(0, 1)],
+        2,
+        num_clbits=2,
+    )
+    assert m_batched.is_legal is True
+    assert m_batched.verification_status == "skipped_non_unitary"
+    assert m_batched.physical_measures == m_legacy.physical_measures
+    assert OP_BARRIER in m_batched.op_codes
+    assert OP_RESET in m_batched.op_codes
+    assert m_batched.op_codes.count(OP_MEASURE) == 2
+    idx_m0 = m_batched.op_codes.index(OP_MEASURE)
+    idx_rst = m_batched.op_codes.index(OP_RESET)
+    idx_m1 = len(m_batched.op_codes) - 1 - m_batched.op_codes[::-1].index(OP_MEASURE)
+    assert idx_m0 < idx_rst < idx_m1
+
+
+def test_v4_s01_options_threads_vf2_and_score_after_kak():
+    # 1. threads=1 vs threads=4 produce identical outputs on heavy_hex_27
+    qc27 = _build_synthetic_qc(27, 120, 0xBEEF)
+    cm27 = CouplingMap(_heavy_hex_27_edges())
+    cm27.make_symmetric()
+    p1 = QccTranspilePass(coupling_map=cm27, routing_candidates=4, threads=1)
+    p4 = QccTranspilePass(coupling_map=cm27, routing_candidates=4, threads=4)
+    _ = PassManager([p1]).run(qc27)
+    _ = PassManager([p4]).run(qc27)
+    assert p1.last_result is not None and p4.last_result is not None
+    assert p1.last_result.initial_layout == p4.last_result.initial_layout
+    assert p1.last_result.final_layout == p4.last_result.final_layout
+    assert p1.last_result.cx_count == p4.last_result.cx_count
+    assert p1.last_result.depth == p4.last_result.depth
+
+    # 2. use_vf2_layout=True achieves 0 SWAPs on scrambled embeddable chain
+    qc_chain = QuantumCircuit(5)
+    perm = [3, 0, 4, 2, 1]
+    qc_chain.h(perm[0])
+    for a, b in zip(perm, perm[1:]):
+        qc_chain.cx(a, b)
+    p_vf2 = QccTranspilePass(
+        coupling_map=CouplingMap.from_line(6, bidirectional=True),
+        use_vf2_layout=True,
+        vf2_post_layout=True,
+    )
+    t_vf2 = PassManager([p_vf2]).run(qc_chain)
+    assert p_vf2.last_result is not None
+    assert p_vf2.last_result.router_swaps_inserted == 0
+    _assert_unitary_statevector_equiv(qc_chain, t_vf2, tol=1e-12)
+
+    # 3. score_after_kak=True on B=4 produces valid <1e-12 output
+    qc_dense = _build_synthetic_qc(6, 24, 0x777)
+    t_post = compile_with_qcc(
+        qc_dense,
+        coupling_map=CouplingMap.from_line(6, bidirectional=True),
+        routing_candidates=4,
+        score_after_kak=True,
+        post_kak_top_k=4,
+    )
+    _assert_unitary_statevector_equiv(qc_dense, t_post, tol=1e-12)
+
+
+def test_gil_released_during_rust_compilation():
+    from qcc_py.qiskit_plugin import _dag_to_batched_arrays
+    from qiskit.converters import circuit_to_dag
+
+    qc = _build_synthetic_qc(65, 500, 0x55AA)
+    dag = circuit_to_dag(qc)
+    (
+        num_qubits,
+        num_clbits,
+        op_codes,
+        qubit_offsets,
+        qubits,
+        param_offsets,
+        params,
+        clbit_targets,
+        custom_names,
+        global_phase,
+    ) = _dag_to_batched_arrays(dag)
+    edges = _heavy_hex_65_edges()
+
+    stop_flag = threading.Event()
+    ticks = 0
+
+    def heartbeat() -> None:
+        nonlocal ticks
+        while not stop_flag.is_set():
+            ticks += 1
+            time.sleep(0.001)
+
+    t = threading.Thread(target=heartbeat)
+    t.start()
+    try:
+        res = compile_circuit_batched(
+            num_qubits,
+            op_codes,
+            qubit_offsets,
+            qubits,
+            param_offsets,
+            params,
+            clbit_targets,
+            custom_names,
+            edges,
+            65,
+            num_clbits=num_clbits,
+            global_phase=global_phase,
+            routing_candidates=4,
+        )
+    finally:
+        stop_flag.set()
+        t.join(timeout=2.0)
+
+    assert res.is_legal is True
+    assert ticks > 5, (
+        f"Expected Python heartbeat thread to progress during Rust compile (GIL released), got ticks={ticks} (rust_ms={res.rust_compile_ms:.2f})"
+    )

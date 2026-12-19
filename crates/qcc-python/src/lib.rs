@@ -4,11 +4,20 @@
 //! and hardware `Target` objects directly in memory with zero CLI subprocesses, zero temp
 //! files, and fail-closed validation on unsupported operations or illegal inputs.
 
+mod ffi_buffer;
+
 use std::collections::HashMap;
 use std::time::Instant;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+
+use crate::ffi_buffer::{
+    decode_batched_ops, name_to_opcode, opcode_to_name, BatchedCompileResult, DecodedOp, NO_QUBIT,
+    OP_BARRIER, OP_CCX, OP_CP, OP_CRZ, OP_CUSTOM, OP_CX, OP_CZ, OP_H, OP_ID, OP_MEASURE, OP_P,
+    OP_RESET, OP_RX, OP_RY, OP_RZ, OP_RZZ, OP_S, OP_SDG, OP_SWAP, OP_SX, OP_SXDG, OP_T, OP_TDG,
+    OP_U, OP_U1, OP_U3, OP_X, OP_Y, OP_Z,
+};
 
 use qcc::gate_signature::ParameterDomain;
 use qcc::ir::operation::Operation;
@@ -293,6 +302,7 @@ fn apply_non_unitary_routing_policy(cfg: &mut CompilerConfig, has_non_unitary: b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_compiler_config(
     opt_level: u8,
     elide_swaps: bool,
@@ -300,6 +310,11 @@ fn build_compiler_config(
     routing_candidates: usize,
     routing_objective: &str,
     verification_enabled: bool,
+    threads: Option<usize>,
+    use_vf2_layout: bool,
+    vf2_post_layout: bool,
+    score_after_kak: bool,
+    post_kak_top_k: usize,
 ) -> PyResult<CompilerConfig> {
     let level = parse_opt_level(opt_level)?;
     if routing_candidates == 0 {
@@ -307,17 +322,33 @@ fn build_compiler_config(
             "routing_candidates must be at least 1",
         ));
     }
+    if threads == Some(0) {
+        return Err(PyValueError::new_err(
+            "threads must be at least 1 (or None for auto)",
+        ));
+    }
+    if post_kak_top_k == 0 {
+        return Err(PyValueError::new_err("post_kak_top_k must be at least 1"));
+    }
 
     let mut cfg = CompilerConfig::for_level(level);
     cfg.elide_swaps = elide_swaps;
     cfg.optimization.elide_swaps = elide_swaps;
     cfg.kak_resynthesis = kak_resynthesis;
     cfg.verification.enabled = verification_enabled;
+    cfg.threads = threads;
+    cfg.use_vf2_layout = use_vf2_layout;
+    cfg.vf2_post_layout = vf2_post_layout;
+    cfg.score_after_kak = score_after_kak;
+    cfg.post_kak_top_k = post_kak_top_k;
 
     if routing_candidates > 1 {
         let objective = parse_routing_objective(routing_objective)?;
         let search_cfg = MultiCandidateRoutingConfig::builder()
             .candidate_count(routing_candidates)
+            .threads(threads)
+            .score_after_kak(score_after_kak)
+            .post_kak_top_k(post_kak_top_k)
             .seed_strategy(SeedStrategy::Derived {
                 base_seed: 42,
                 count: routing_candidates,
@@ -763,9 +794,15 @@ fn extract_compiled_result(
     num_clbits = 0,
     directed_coupling = false,
     verification_enabled = true,
+    threads = None,
+    use_vf2_layout = false,
+    vf2_post_layout = false,
+    score_after_kak = false,
+    post_kak_top_k = 4,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
+    py: Python<'_>,
     num_qubits: usize,
     ops: Vec<PyOpTuple>,
     coupling_edges: Vec<(usize, usize)>,
@@ -779,6 +816,11 @@ fn compile_circuit(
     num_clbits: usize,
     directed_coupling: bool,
     verification_enabled: bool,
+    threads: Option<usize>,
+    use_vf2_layout: bool,
+    vf2_post_layout: bool,
+    score_after_kak: bool,
+    post_kak_top_k: usize,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -807,6 +849,11 @@ fn compile_circuit(
         routing_candidates,
         routing_objective,
         verification_enabled,
+        threads,
+        use_vf2_layout,
+        vf2_post_layout,
+        score_after_kak,
+        post_kak_top_k,
     )?;
 
     let has_non_unitary_any = ops.iter().any(|(name, _, _)| {
@@ -855,11 +902,14 @@ fn compile_circuit(
             .finish()
             .map_err(|e| PyValueError::new_err(format!("circuit validation failed: {e}")))?;
 
-        let t0 = Instant::now();
-        let result = CompilerPipeline::new(single_cfg)
-            .compile(&circuit, &target)
+        let (result, compile_time_ms) = py
+            .detach(|| {
+                let t0 = Instant::now();
+                let res = CompilerPipeline::new(single_cfg).compile(&circuit, &target);
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                res.map(|r| (r, elapsed))
+            })
             .map_err(|e| PyValueError::new_err(format!("QCC compilation failed: {e}")))?;
-        let compile_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         return extract_compiled_result(&result, compile_time_ms);
     }
@@ -979,8 +1029,8 @@ fn compile_circuit(
                 }
             }
 
-            let res = CompilerPipeline::new(seg_cfg)
-                .compile(&seg_circuit, &target)
+            let res = py
+                .detach(|| CompilerPipeline::new(seg_cfg).compile(&seg_circuit, &target))
                 .map_err(|e| PyValueError::new_err(format!("QCC compilation failed: {e}")))?;
             let ext = extract_compiled_result(&res, 0.0)?;
             if initial_layout.is_none() {
@@ -1064,9 +1114,15 @@ fn compile_circuit(
     routing_candidates = 1,
     routing_objective = "min-swaps",
     verification_enabled = true,
+    threads = None,
+    use_vf2_layout = false,
+    vf2_post_layout = false,
+    score_after_kak = false,
+    post_kak_top_k = 4,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_qasm(
+    py: Python<'_>,
     qasm_source: &str,
     target: &str,
     coupling_edges: Option<Vec<(usize, usize)>>,
@@ -1078,6 +1134,11 @@ fn compile_qasm(
     routing_candidates: usize,
     routing_objective: &str,
     verification_enabled: bool,
+    threads: Option<usize>,
+    use_vf2_layout: bool,
+    vf2_post_layout: bool,
+    score_after_kak: bool,
+    post_kak_top_k: usize,
 ) -> PyResult<(String, CompiledCircuitResult)> {
     let lower_res = lower_qasm_str(qasm_source, Some("py_qasm"), None);
     if !lower_res.is_ok() {
@@ -1116,25 +1177,879 @@ fn compile_qasm(
         routing_candidates,
         routing_objective,
         verification_enabled,
+        threads,
+        use_vf2_layout,
+        vf2_post_layout,
+        score_after_kak,
+        post_kak_top_k,
     )?;
     apply_non_unitary_routing_policy(&mut cfg, is_circuit_non_unitary);
 
-    let t0 = Instant::now();
-    let result = CompilerPipeline::new(cfg)
-        .compile(&circuit, &target_obj)
-        .map_err(|e| PyValueError::new_err(format!("QCC compilation failed: {e}")))?;
-    let compile_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (result, emitted_qasm, compile_time_ms) = py
+        .detach(|| -> Result<(CompilationResult, String, f64), String> {
+            let t0 = Instant::now();
+            let res = CompilerPipeline::new(cfg)
+                .compile(&circuit, &target_obj)
+                .map_err(|e| format!("QCC compilation failed: {e}"))?;
+            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+            let qasm = emit_openqasm(res.circuit())
+                .map_err(|e| format!("OpenQASM 3 emission failed: {e}"))?;
+            Ok((res, qasm, elapsed))
+        })
+        .map_err(PyValueError::new_err)?;
 
-    let emitted_qasm = emit_openqasm(result.circuit())
-        .map_err(|e| PyValueError::new_err(format!("OpenQASM 3 emission failed: {e}")))?;
     let compiled = extract_compiled_result(&result, compile_time_ms)?;
     Ok((emitted_qasm, compiled))
+}
+
+fn append_batched_op(
+    builder: &mut CircuitBuilder,
+    q_handles: &[QubitHandle],
+    c_handles: &[qcc::ClassicalBitHandle],
+    op: &DecodedOp<'_>,
+) -> PyResult<()> {
+    let map_err = |e: qcc::BuilderError| PyValueError::new_err(e.to_string());
+    let qs_usize: Vec<usize> = op.qubits.iter().map(|&q| q as usize).collect();
+    let get_q = |idx: usize, name: &str| -> PyResult<QubitHandle> {
+        q_handles.get(idx).copied().ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "operation '{name}' references qubit index {idx} out of bounds for {} qubit(s)",
+                q_handles.len()
+            ))
+        })
+    };
+
+    let code = if op.op_code == OP_CUSTOM {
+        let raw = op.custom_name.unwrap_or("");
+        name_to_opcode(&raw.trim().to_ascii_lowercase())
+    } else {
+        op.op_code
+    };
+
+    match code {
+        OP_RZ => {
+            expect_arity("rz", &qs_usize, 1, op.params, 1)?;
+            builder
+                .rz(
+                    get_q(qs_usize[0], "rz")?,
+                    ParameterExpr::constant(op.params[0]),
+                )
+                .map_err(map_err)?;
+        }
+        OP_SX => {
+            expect_arity("sx", &qs_usize, 1, op.params, 0)?;
+            builder
+                .custom_gate("sx", &[get_q(qs_usize[0], "sx")?], vec![])
+                .map_err(map_err)?;
+        }
+        OP_SXDG => {
+            expect_arity("sxdg", &qs_usize, 1, op.params, 0)?;
+            let q = get_q(qs_usize[0], "sxdg")?;
+            for _ in 0..3 {
+                builder.custom_gate("sx", &[q], vec![]).map_err(map_err)?;
+            }
+        }
+        OP_RX => {
+            expect_arity("rx", &qs_usize, 1, op.params, 1)?;
+            builder
+                .rx(
+                    get_q(qs_usize[0], "rx")?,
+                    ParameterExpr::constant(op.params[0]),
+                )
+                .map_err(map_err)?;
+        }
+        OP_RY => {
+            expect_arity("ry", &qs_usize, 1, op.params, 1)?;
+            builder
+                .ry(
+                    get_q(qs_usize[0], "ry")?,
+                    ParameterExpr::constant(op.params[0]),
+                )
+                .map_err(map_err)?;
+        }
+        OP_X => {
+            expect_arity("x", &qs_usize, 1, op.params, 0)?;
+            builder.x(get_q(qs_usize[0], "x")?).map_err(map_err)?;
+        }
+        OP_Y => {
+            expect_arity("y", &qs_usize, 1, op.params, 0)?;
+            builder.y(get_q(qs_usize[0], "y")?).map_err(map_err)?;
+        }
+        OP_Z => {
+            expect_arity("z", &qs_usize, 1, op.params, 0)?;
+            builder.z(get_q(qs_usize[0], "z")?).map_err(map_err)?;
+        }
+        OP_H => {
+            expect_arity("h", &qs_usize, 1, op.params, 0)?;
+            builder.h(get_q(qs_usize[0], "h")?).map_err(map_err)?;
+        }
+        OP_S => {
+            expect_arity("s", &qs_usize, 1, op.params, 0)?;
+            builder.s(get_q(qs_usize[0], "s")?).map_err(map_err)?;
+        }
+        OP_SDG => {
+            expect_arity("sdg", &qs_usize, 1, op.params, 0)?;
+            builder.sdg(get_q(qs_usize[0], "sdg")?).map_err(map_err)?;
+        }
+        OP_T => {
+            expect_arity("t", &qs_usize, 1, op.params, 0)?;
+            builder.t(get_q(qs_usize[0], "t")?).map_err(map_err)?;
+        }
+        OP_TDG => {
+            expect_arity("tdg", &qs_usize, 1, op.params, 0)?;
+            builder.tdg(get_q(qs_usize[0], "tdg")?).map_err(map_err)?;
+        }
+        OP_ID => {
+            expect_arity("id", &qs_usize, 1, op.params, 0)?;
+            builder
+                .id_gate(get_q(qs_usize[0], "id")?)
+                .map_err(map_err)?;
+        }
+        OP_P | OP_U1 => {
+            expect_arity("p", &qs_usize, 1, op.params, 1)?;
+            builder
+                .custom_gate(
+                    "u3",
+                    &[get_q(qs_usize[0], "p")?],
+                    vec![
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(op.params[0]),
+                    ],
+                )
+                .map_err(map_err)?;
+        }
+        OP_U | OP_U3 => {
+            expect_arity("u3", &qs_usize, 1, op.params, 3)?;
+            builder
+                .custom_gate(
+                    "u3",
+                    &[get_q(qs_usize[0], "u3")?],
+                    vec![
+                        ParameterExpr::constant(op.params[0]),
+                        ParameterExpr::constant(op.params[1]),
+                        ParameterExpr::constant(op.params[2]),
+                    ],
+                )
+                .map_err(map_err)?;
+        }
+        OP_CX => {
+            expect_arity("cx", &qs_usize, 2, op.params, 0)?;
+            builder
+                .cx(get_q(qs_usize[0], "cx")?, get_q(qs_usize[1], "cx")?)
+                .map_err(map_err)?;
+        }
+        OP_CZ => {
+            expect_arity("cz", &qs_usize, 2, op.params, 0)?;
+            builder
+                .cz(get_q(qs_usize[0], "cz")?, get_q(qs_usize[1], "cz")?)
+                .map_err(map_err)?;
+        }
+        OP_SWAP => {
+            expect_arity("swap", &qs_usize, 2, op.params, 0)?;
+            builder
+                .swap(get_q(qs_usize[0], "swap")?, get_q(qs_usize[1], "swap")?)
+                .map_err(map_err)?;
+        }
+        OP_CP => {
+            expect_arity("cp", &qs_usize, 2, op.params, 1)?;
+            let q0 = get_q(qs_usize[0], "cp")?;
+            let q1 = get_q(qs_usize[1], "cp")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'cp'"));
+            }
+            let half = 0.5 * op.params[0];
+            builder
+                .custom_gate(
+                    "u3",
+                    &[q0],
+                    vec![
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(half),
+                    ],
+                )
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .custom_gate(
+                    "u3",
+                    &[q1],
+                    vec![
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(-half),
+                    ],
+                )
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .custom_gate(
+                    "u3",
+                    &[q1],
+                    vec![
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(0.0),
+                        ParameterExpr::constant(half),
+                    ],
+                )
+                .map_err(map_err)?;
+        }
+        OP_CRZ => {
+            expect_arity("crz", &qs_usize, 2, op.params, 1)?;
+            let q0 = get_q(qs_usize[0], "crz")?;
+            let q1 = get_q(qs_usize[1], "crz")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'crz'"));
+            }
+            let half = 0.5 * op.params[0];
+            builder
+                .rz(q1, ParameterExpr::constant(half))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(-half))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+        }
+        OP_CCX => {
+            expect_arity("ccx", &qs_usize, 3, op.params, 0)?;
+            let qs = resolve_q_handles(q_handles, &qs_usize, "ccx")?;
+            builder.custom_gate("ccx", &qs, vec![]).map_err(map_err)?;
+        }
+        OP_MEASURE => {
+            if qs_usize.len() != 1 || op.clbit < 0 || !op.params.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "operation 'measure' expects 1 qubit, clbit >= 0, and 0 params (got qubits={qs_usize:?}, clbit={}, params={:?})",
+                    op.clbit, op.params
+                )));
+            }
+            let q = get_q(qs_usize[0], "measure")?;
+            let c_idx = op.clbit as usize;
+            let c = c_handles.get(c_idx).copied().ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "operation 'measure' clbit index {c_idx} out of bounds for {} classical bit(s)",
+                    c_handles.len()
+                ))
+            })?;
+            builder.measure(q, c).map_err(map_err)?;
+        }
+        OP_RESET => {
+            expect_arity("reset", &qs_usize, 1, op.params, 0)?;
+            builder
+                .reset(get_q(qs_usize[0], "reset")?)
+                .map_err(map_err)?;
+        }
+        OP_BARRIER => {
+            if !op.params.is_empty() {
+                return Err(PyValueError::new_err(
+                    "operation 'barrier' does not take parameters",
+                ));
+            }
+            let qs = if qs_usize.is_empty() {
+                q_handles.to_vec()
+            } else {
+                resolve_q_handles(q_handles, &qs_usize, "barrier")?
+            };
+            builder.barrier(&qs).map_err(map_err)?;
+        }
+        OP_RZZ => {
+            return Err(PyValueError::new_err(
+                "unsupported QCC gate 'rzz' (native fractional RZZ support is deferred to Stage V4-S02)",
+            ));
+        }
+        other => {
+            let label = op
+                .custom_name
+                .or_else(|| opcode_to_name(other))
+                .unwrap_or("<unknown>");
+            return Err(PyValueError::new_err(format!(
+                "unsupported QCC gate or instruction '{label}' (opcode {other})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_batched_result(
+    res: &CompilationResult,
+    rust_compile_ms: f64,
+) -> PyResult<BatchedCompileResult> {
+    let phys_circuit = res.circuit();
+    let ordered = phys_circuit
+        .graph
+        .ordered_nodes()
+        .map_err(|e| PyValueError::new_err(format!("failed to traverse physical DAG: {e}")))?;
+
+    let empty_env = HashMap::new();
+    let cap = ordered.len();
+    let mut op_codes = Vec::with_capacity(cap);
+    let mut q0 = Vec::with_capacity(cap);
+    let mut q1 = Vec::with_capacity(cap);
+    let mut qubits_extra = Vec::new();
+    let mut extra_offsets = Vec::new();
+    let mut param_offsets = Vec::with_capacity(cap + 1);
+    param_offsets.push(0u32);
+    let mut params = Vec::with_capacity(cap);
+    let mut custom_names = Vec::new();
+    let mut physical_measures = Vec::new();
+    let mut has_extra = false;
+
+    for node in ordered {
+        match &node.operation {
+            Operation::Gate {
+                gate_name,
+                qubits,
+                parameters,
+            } => {
+                let code = name_to_opcode(gate_name);
+                if code == OP_CUSTOM {
+                    custom_names.push(gate_name.clone());
+                }
+                op_codes.push(code);
+                match qubits.len() {
+                    0 => {
+                        q0.push(NO_QUBIT);
+                        q1.push(NO_QUBIT);
+                    }
+                    1 => {
+                        q0.push(qubits[0].0 as u32);
+                        q1.push(NO_QUBIT);
+                    }
+                    2 => {
+                        q0.push(qubits[0].0 as u32);
+                        q1.push(qubits[1].0 as u32);
+                    }
+                    _ => {
+                        if !has_extra {
+                            extra_offsets.resize(op_codes.len(), 0u32);
+                            has_extra = true;
+                        }
+                        q0.push(NO_QUBIT);
+                        q1.push(NO_QUBIT);
+                        for q in qubits {
+                            qubits_extra.push(q.0 as u32);
+                        }
+                    }
+                }
+                if has_extra && extra_offsets.len() < op_codes.len() + 1 {
+                    extra_offsets.push(qubits_extra.len() as u32);
+                }
+                for p in parameters {
+                    let val = p.eval(&empty_env).map_err(|e| {
+                        PyValueError::new_err(format!(
+                            "unbound parameter in physical gate '{gate_name}': {e}"
+                        ))
+                    })?;
+                    params.push(val);
+                }
+                param_offsets.push(params.len() as u32);
+            }
+            Operation::Measure { qubit, destination } => {
+                op_codes.push(OP_MEASURE);
+                q0.push(qubit.0 as u32);
+                q1.push(destination.0 as u32);
+                if has_extra {
+                    extra_offsets.push(qubits_extra.len() as u32);
+                }
+                param_offsets.push(params.len() as u32);
+                physical_measures.push((qubit.0, destination.0));
+            }
+            Operation::Reset { qubit } => {
+                op_codes.push(OP_RESET);
+                q0.push(qubit.0 as u32);
+                q1.push(NO_QUBIT);
+                if has_extra {
+                    extra_offsets.push(qubits_extra.len() as u32);
+                }
+                param_offsets.push(params.len() as u32);
+            }
+            Operation::Barrier { qubits } => {
+                if !has_extra {
+                    extra_offsets.resize(op_codes.len() + 1, 0u32);
+                    has_extra = true;
+                }
+                op_codes.push(OP_BARRIER);
+                q0.push(NO_QUBIT);
+                q1.push(NO_QUBIT);
+                for q in qubits {
+                    qubits_extra.push(q.0 as u32);
+                }
+                extra_offsets.push(qubits_extra.len() as u32);
+                param_offsets.push(params.len() as u32);
+            }
+            Operation::Classical { name, .. } => {
+                return Err(PyValueError::new_err(format!(
+                    "unexpected classical operation '{name}' in compiled physical circuit"
+                )));
+            }
+        }
+    }
+
+    let num_logical = res.report.logical_qubits;
+    let initial_layout_map = res.layout.initial();
+    let final_layout_map = res.layout.final_layout();
+
+    let mut initial_layout = Vec::with_capacity(num_logical);
+    let mut final_layout = Vec::with_capacity(num_logical);
+    for q_idx in 0..num_logical {
+        let q = qcc::QubitId(q_idx);
+        let init_p = initial_layout_map.get_physical(q).ok_or_else(|| {
+            PyValueError::new_err(format!("missing initial layout mapping for q[{q_idx}]"))
+        })?;
+        let final_p = final_layout_map.get_physical(q).ok_or_else(|| {
+            PyValueError::new_err(format!("missing final layout mapping for q[{q_idx}]"))
+        })?;
+        initial_layout.push(init_p.index());
+        final_layout.push(final_p.index());
+    }
+
+    let global_phase = phys_circuit
+        .global_phase()
+        .eval(&empty_env)
+        .map_err(|e| PyValueError::new_err(format!("unbound global phase: {e}")))?;
+
+    let circuit_metrics = CircuitMetrics::compute(phys_circuit);
+    let cx_count = circuit_metrics
+        .gate_histogram
+        .get("cx")
+        .copied()
+        .unwrap_or(0);
+    let ver_status = verification_status_label(&res.report.verification.status).to_string();
+    let is_equivalent = matches!(
+        res.report.verification.status,
+        VerificationStatus::VerifiedEquivalent
+    );
+
+    Ok(BatchedCompileResult {
+        op_codes,
+        q0,
+        q1,
+        qubits_extra,
+        extra_offsets,
+        param_offsets,
+        params,
+        custom_names,
+        physical_measures,
+        num_logical_qubits: num_logical,
+        num_physical_qubits: res.report.physical_qubits,
+        initial_layout,
+        final_layout,
+        global_phase,
+        gate_count: circuit_metrics.gate_count,
+        cx_count,
+        router_swaps_inserted: res.report.metrics.router_swaps_inserted,
+        depth: res.report.metrics.final_depth,
+        is_legal: res.report.legality.is_legal,
+        verification_status: ver_status,
+        is_equivalent,
+        rust_compile_ms,
+    })
+}
+
+/// Compiles a flat-buffer batched logical circuit in memory with the Python GIL released during Rust compilation.
+#[pyfunction]
+#[pyo3(signature = (
+    num_qubits,
+    op_codes,
+    qubit_offsets,
+    qubits,
+    param_offsets,
+    params,
+    clbit_targets,
+    custom_names,
+    coupling_edges,
+    num_physical_qubits,
+    *,
+    opt_level = 2,
+    elide_swaps = true,
+    kak_resynthesis = true,
+    routing_candidates = 1,
+    routing_objective = "min-swaps",
+    global_phase = 0.0,
+    num_clbits = 0,
+    directed_coupling = false,
+    verification_enabled = true,
+    threads = None,
+    use_vf2_layout = false,
+    vf2_post_layout = false,
+    score_after_kak = false,
+    post_kak_top_k = 4,
+))]
+#[allow(clippy::too_many_arguments)]
+fn compile_circuit_batched(
+    py: Python<'_>,
+    num_qubits: usize,
+    op_codes: Vec<u16>,
+    qubit_offsets: Vec<u32>,
+    qubits: Vec<u32>,
+    param_offsets: Vec<u32>,
+    params: Vec<f64>,
+    clbit_targets: Vec<i32>,
+    custom_names: Vec<String>,
+    coupling_edges: Vec<(usize, usize)>,
+    num_physical_qubits: usize,
+    opt_level: u8,
+    elide_swaps: bool,
+    kak_resynthesis: bool,
+    routing_candidates: usize,
+    routing_objective: &str,
+    global_phase: f64,
+    num_clbits: usize,
+    directed_coupling: bool,
+    verification_enabled: bool,
+    threads: Option<usize>,
+    use_vf2_layout: bool,
+    vf2_post_layout: bool,
+    score_after_kak: bool,
+    post_kak_top_k: usize,
+) -> PyResult<BatchedCompileResult> {
+    if num_qubits == 0 {
+        return Err(PyValueError::new_err("num_qubits must be at least 1"));
+    }
+    if num_physical_qubits < num_qubits {
+        return Err(PyValueError::new_err(format!(
+            "num_physical_qubits ({num_physical_qubits}) < num_qubits ({num_qubits})"
+        )));
+    }
+    if !global_phase.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "global_phase must be finite, got {global_phase}"
+        )));
+    }
+
+    let decoded = decode_batched_ops(
+        &op_codes,
+        &qubit_offsets,
+        &qubits,
+        &param_offsets,
+        &params,
+        &clbit_targets,
+        &custom_names,
+    )?;
+
+    let target = build_uncalibrated_edge_target(
+        "ffi_target",
+        num_physical_qubits,
+        &coupling_edges,
+        directed_coupling,
+    )?;
+    let cfg = build_compiler_config(
+        opt_level,
+        elide_swaps,
+        kak_resynthesis,
+        routing_candidates,
+        routing_objective,
+        verification_enabled,
+        threads,
+        use_vf2_layout,
+        vf2_post_layout,
+        score_after_kak,
+        post_kak_top_k,
+    )?;
+
+    let has_non_unitary_any = decoded
+        .iter()
+        .any(|op| matches!(op.op_code, OP_MEASURE | OP_RESET));
+    let has_barrier = decoded.iter().any(|op| op.op_code == OP_BARRIER);
+
+    if !has_barrier {
+        let mut single_cfg = cfg;
+        apply_non_unitary_routing_policy(&mut single_cfg, has_non_unitary_any);
+        let mut builder = CircuitBuilder::new("ffi_batched");
+        let q_reg = builder
+            .add_quantum_register("q", num_qubits)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let q_handles: Vec<QubitHandle> = (0..num_qubits)
+            .map(|i| q_reg.q(i))
+            .collect::<Result<_, _>>()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let c_handles: Vec<qcc::ClassicalBitHandle> = if num_clbits > 0 {
+            let c_reg = builder
+                .add_classical_register("c", num_clbits)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            (0..num_clbits)
+                .map(|i| c_reg.c(i))
+                .collect::<Result<_, _>>()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        if global_phase != 0.0 {
+            builder.set_global_phase(ParameterExpr::constant(global_phase));
+        }
+        for op in &decoded {
+            append_batched_op(&mut builder, &q_handles, &c_handles, op)?;
+        }
+        let circuit: Circuit = builder
+            .finish()
+            .map_err(|e| PyValueError::new_err(format!("circuit validation failed: {e}")))?;
+
+        let (result, compile_time_ms) = py
+            .detach(|| {
+                let t0 = Instant::now();
+                let res = CompilerPipeline::new(single_cfg).compile(&circuit, &target);
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                res.map(|r| (r, elapsed))
+            })
+            .map_err(|e| PyValueError::new_err(format!("QCC compilation failed: {e}")))?;
+
+        return extract_batched_result(&result, compile_time_ms);
+    }
+
+    // Barrier-segmented compilation with explicit layout chaining.
+    let mut segments: Vec<Vec<&DecodedOp<'_>>> = vec![Vec::new()];
+    let mut barriers: Vec<Vec<usize>> = Vec::new();
+    let mut has_non_unitary = false;
+
+    for op in &decoded {
+        if op.op_code == OP_BARRIER {
+            if !op.params.is_empty() {
+                return Err(PyValueError::new_err(
+                    "operation 'barrier' does not take parameters",
+                ));
+            }
+            let b_qs = if op.qubits.is_empty() {
+                (0..num_qubits).collect()
+            } else {
+                let mut seen = Vec::with_capacity(op.qubits.len());
+                for &q_u32 in op.qubits {
+                    let q = q_u32 as usize;
+                    if q >= num_qubits {
+                        return Err(PyValueError::new_err(format!(
+                            "operation 'barrier' qubit index {q} out of bounds for {num_qubits} qubit(s)"
+                        )));
+                    }
+                    if seen.contains(&q) {
+                        return Err(PyValueError::new_err(format!(
+                            "duplicate operand qubit {q} in 'barrier'"
+                        )));
+                    }
+                    seen.push(q);
+                }
+                seen
+            };
+            barriers.push(b_qs);
+            segments.push(Vec::new());
+        } else {
+            if matches!(op.op_code, OP_MEASURE | OP_RESET) {
+                has_non_unitary = true;
+            }
+            segments
+                .last_mut()
+                .expect("at least one segment exists")
+                .push(op);
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut out_op_codes = Vec::new();
+    let mut out_q0 = Vec::new();
+    let mut out_q1 = Vec::new();
+    let mut out_qubits_extra = Vec::new();
+    let mut out_extra_offsets = vec![0u32];
+    let mut out_param_offsets = vec![0u32];
+    let mut out_params = Vec::new();
+    let mut out_custom_names = Vec::new();
+    let mut physical_measures = Vec::new();
+    let mut initial_layout: Option<Vec<usize>> = None;
+    let mut current_layout: Option<Vec<usize>> = None;
+    let mut total_phase = global_phase;
+    let mut phase_applied = false;
+    let mut gate_count = 0usize;
+    let mut cx_count = 0usize;
+    let mut router_swaps_inserted = 0usize;
+    let mut depth = 0usize;
+    let mut all_legal = true;
+    let mut all_segments_equiv =
+        verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
+
+    for (seg_idx, seg_ops) in segments.iter().enumerate() {
+        if !seg_ops.is_empty() {
+            let mut builder = CircuitBuilder::new(format!("ffi_bseg_{seg_idx}"));
+            let q_reg = builder
+                .add_quantum_register("q", num_qubits)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let q_handles: Vec<QubitHandle> = (0..num_qubits)
+                .map(|i| q_reg.q(i))
+                .collect::<Result<_, _>>()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let c_handles: Vec<qcc::ClassicalBitHandle> = if num_clbits > 0 {
+                let c_reg = builder
+                    .add_classical_register("c", num_clbits)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                (0..num_clbits)
+                    .map(|i| c_reg.c(i))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+            } else {
+                Vec::new()
+            };
+            if !phase_applied && global_phase != 0.0 {
+                builder.set_global_phase(ParameterExpr::constant(global_phase));
+            }
+            let mut seg_non_unitary = false;
+            for op in seg_ops {
+                if matches!(op.op_code, OP_MEASURE | OP_RESET) {
+                    seg_non_unitary = true;
+                }
+                append_batched_op(&mut builder, &q_handles, &c_handles, op)?;
+            }
+            let seg_circuit = builder
+                .finish()
+                .map_err(|e| PyValueError::new_err(format!("circuit validation failed: {e}")))?;
+
+            let mut seg_cfg = cfg.clone();
+            apply_non_unitary_routing_policy(&mut seg_cfg, seg_non_unitary);
+            if let Some(prev) = &current_layout {
+                let phys_ids: Vec<PhysicalQubitId> = prev
+                    .iter()
+                    .map(|&p| PhysicalQubitId::new(p as u32))
+                    .collect();
+                let lmap = LayoutMap::from_slice(num_physical_qubits, &phys_ids)
+                    .map_err(|e| PyValueError::new_err(format!("layout chaining failed: {e}")))?;
+                seg_cfg = seg_cfg.with_initial_layout(lmap);
+                if let RouterChoice::MultiCandidate(_) = seg_cfg.router {
+                    seg_cfg.router = RouterChoice::default();
+                }
+            }
+
+            let res = py
+                .detach(|| CompilerPipeline::new(seg_cfg).compile(&seg_circuit, &target))
+                .map_err(|e| PyValueError::new_err(format!("QCC compilation failed: {e}")))?;
+            let ext = extract_batched_result(&res, 0.0)?;
+            if initial_layout.is_none() {
+                initial_layout = Some(ext.initial_layout.clone());
+            }
+            current_layout = Some(ext.final_layout);
+
+            let p_base = out_params.len() as u32;
+            let e_base = out_qubits_extra.len() as u32;
+            out_op_codes.extend(ext.op_codes.iter().copied());
+            out_q0.extend(ext.q0);
+            out_q1.extend(ext.q1);
+            out_qubits_extra.extend(ext.qubits_extra);
+            if ext.extra_offsets.is_empty() {
+                for _ in 0..ext.op_codes.len() {
+                    out_extra_offsets.push(e_base);
+                }
+            } else {
+                for &off in &ext.extra_offsets[1..] {
+                    out_extra_offsets.push(e_base + off);
+                }
+            }
+            out_params.extend(ext.params);
+            for &off in &ext.param_offsets[1..] {
+                out_param_offsets.push(p_base + off);
+            }
+            out_custom_names.extend(ext.custom_names);
+            physical_measures.extend(ext.physical_measures);
+            gate_count += ext.gate_count;
+            cx_count += ext.cx_count;
+            router_swaps_inserted += ext.router_swaps_inserted;
+            depth += ext.depth;
+            all_legal &= ext.is_legal;
+            all_segments_equiv &= ext.is_equivalent;
+            if !phase_applied {
+                total_phase = ext.global_phase;
+                phase_applied = true;
+            } else {
+                total_phase += ext.global_phase;
+            }
+        }
+
+        if seg_idx < barriers.len() {
+            let layout_ref = current_layout.get_or_insert_with(|| (0..num_qubits).collect());
+            if initial_layout.is_none() {
+                initial_layout = Some(layout_ref.clone());
+            }
+            out_op_codes.push(OP_BARRIER);
+            out_q0.push(NO_QUBIT);
+            out_q1.push(NO_QUBIT);
+            for &q in &barriers[seg_idx] {
+                out_qubits_extra.push(layout_ref[q] as u32);
+            }
+            out_extra_offsets.push(out_qubits_extra.len() as u32);
+            out_param_offsets.push(out_params.len() as u32);
+        }
+    }
+
+    let rust_compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let init_l = initial_layout.unwrap_or_else(|| (0..num_qubits).collect());
+    let final_l = current_layout.unwrap_or_else(|| init_l.clone());
+    let (verification_status, is_equivalent) = if !verification_enabled {
+        ("disabled".to_string(), false)
+    } else if has_non_unitary {
+        ("skipped_non_unitary".to_string(), false)
+    } else if num_physical_qubits > 16 {
+        ("skipped_exceeds_qubit_limit".to_string(), false)
+    } else if all_segments_equiv {
+        ("verified_equivalent".to_string(), true)
+    } else {
+        ("verified_not_equivalent".to_string(), false)
+    };
+
+    Ok(BatchedCompileResult {
+        op_codes: out_op_codes,
+        q0: out_q0,
+        q1: out_q1,
+        qubits_extra: out_qubits_extra,
+        extra_offsets: out_extra_offsets,
+        param_offsets: out_param_offsets,
+        params: out_params,
+        custom_names: out_custom_names,
+        physical_measures,
+        num_logical_qubits: num_qubits,
+        num_physical_qubits,
+        initial_layout: init_l,
+        final_layout: final_l,
+        global_phase: total_phase,
+        gate_count,
+        cx_count,
+        router_swaps_inserted,
+        depth,
+        is_legal: all_legal,
+        verification_status,
+        is_equivalent,
+        rust_compile_ms,
+    })
 }
 
 #[pymodule]
 fn _qcc_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledCircuitResult>()?;
+    m.add_class::<BatchedCompileResult>()?;
     m.add_function(wrap_pyfunction!(compile_circuit, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_circuit_batched, m)?)?;
     m.add_function(wrap_pyfunction!(compile_qasm, m)?)?;
+    m.add("OP_RZ", OP_RZ)?;
+    m.add("OP_SX", OP_SX)?;
+    m.add("OP_SXDG", OP_SXDG)?;
+    m.add("OP_RX", OP_RX)?;
+    m.add("OP_RY", OP_RY)?;
+    m.add("OP_X", OP_X)?;
+    m.add("OP_Y", OP_Y)?;
+    m.add("OP_Z", OP_Z)?;
+    m.add("OP_H", OP_H)?;
+    m.add("OP_S", OP_S)?;
+    m.add("OP_SDG", OP_SDG)?;
+    m.add("OP_T", OP_T)?;
+    m.add("OP_TDG", OP_TDG)?;
+    m.add("OP_U", OP_U)?;
+    m.add("OP_U3", OP_U3)?;
+    m.add("OP_P", OP_P)?;
+    m.add("OP_U1", OP_U1)?;
+    m.add("OP_CX", OP_CX)?;
+    m.add("OP_CZ", OP_CZ)?;
+    m.add("OP_SWAP", OP_SWAP)?;
+    m.add("OP_RZZ", OP_RZZ)?;
+    m.add("OP_CP", OP_CP)?;
+    m.add("OP_CRZ", OP_CRZ)?;
+    m.add("OP_CCX", OP_CCX)?;
+    m.add("OP_ID", OP_ID)?;
+    m.add("OP_MEASURE", OP_MEASURE)?;
+    m.add("OP_RESET", OP_RESET)?;
+    m.add("OP_BARRIER", OP_BARRIER)?;
+    m.add("OP_CUSTOM", OP_CUSTOM)?;
     Ok(())
 }

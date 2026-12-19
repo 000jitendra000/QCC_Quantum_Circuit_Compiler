@@ -34,38 +34,128 @@ from qiskit.transpiler import CouplingMap, Layout, PassManager, Target, Transfor
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.preset_passmanagers.plugin import PassManagerStagePlugin
 
-from ._qcc_py import CompiledCircuitResult, compile_circuit
-
-_SUPPORTED_QISKIT_GATES = frozenset(
-    {
-        "id",
-        "i",
-        "x",
-        "y",
-        "z",
-        "h",
-        "s",
-        "sdg",
-        "t",
-        "tdg",
-        "sx",
-        "sxdg",
-        "rx",
-        "ry",
-        "rz",
-        "p",
-        "u1",
-        "u",
-        "u3",
-        "cx",
-        "cz",
-        "swap",
-        "cp",
-        "crz",
-        "ccx",
-        "toffoli",
-    }
+from ._qcc_py import (
+    OP_BARRIER,
+    OP_CCX,
+    OP_CP,
+    OP_CRZ,
+    OP_CUSTOM,
+    OP_CX,
+    OP_CZ,
+    OP_H,
+    OP_ID,
+    OP_MEASURE,
+    OP_P,
+    OP_RESET,
+    OP_RX,
+    OP_RY,
+    OP_RZ,
+    OP_S,
+    OP_SDG,
+    OP_SWAP,
+    OP_SX,
+    OP_SXDG,
+    OP_T,
+    OP_TDG,
+    OP_U,
+    OP_U1,
+    OP_U3,
+    OP_X,
+    OP_Y,
+    OP_Z,
+    BatchedCompileResult,
+    CompiledCircuitResult,
+    compile_circuit_batched,
 )
+
+# O(1) gate name -> compact u16 opcode table (matches crates/qcc-python/src/ffi_buffer.rs).
+# Note: 'rzz' is intentionally omitted here until Stage V4-S02 enables native fractional RZZ.
+_GATE_NAME_TO_OPCODE: dict[str, int] = {
+    "rz": OP_RZ,
+    "sx": OP_SX,
+    "sxdg": OP_SXDG,
+    "rx": OP_RX,
+    "ry": OP_RY,
+    "x": OP_X,
+    "y": OP_Y,
+    "z": OP_Z,
+    "h": OP_H,
+    "s": OP_S,
+    "sdg": OP_SDG,
+    "t": OP_T,
+    "tdg": OP_TDG,
+    "u": OP_U,
+    "u3": OP_U3,
+    "p": OP_P,
+    "u1": OP_U1,
+    "cx": OP_CX,
+    "cz": OP_CZ,
+    "swap": OP_SWAP,
+    "cp": OP_CP,
+    "crz": OP_CRZ,
+    "ccx": OP_CCX,
+    "toffoli": OP_CCX,
+    "id": OP_ID,
+    "i": OP_ID,
+}
+
+# Pre-allocated immutable singleton Qiskit gate instances to avoid per-gate construction.
+_SINGLETON_SX = SXGate()
+_SINGLETON_SXDG = SXdgGate()
+_SINGLETON_X = XGate()
+_SINGLETON_Y = YGate()
+_SINGLETON_Z = ZGate()
+_SINGLETON_H = HGate()
+_SINGLETON_S = SGate()
+_SINGLETON_SDG = SdgGate()
+_SINGLETON_T = TGate()
+_SINGLETON_TDG = TdgGate()
+_SINGLETON_ID = IGate()
+_SINGLETON_CX = CXGate()
+_SINGLETON_CZ = CZGate()
+_SINGLETON_SWAP = SwapGate()
+_SINGLETON_CCX = CCXGate()
+_SINGLETON_MEASURE = Measure()
+_SINGLETON_RESET = Reset()
+
+_OPCODE_TO_SINGLETON: dict[int, Any] = {
+    OP_SX: _SINGLETON_SX,
+    OP_SXDG: _SINGLETON_SXDG,
+    OP_X: _SINGLETON_X,
+    OP_Y: _SINGLETON_Y,
+    OP_Z: _SINGLETON_Z,
+    OP_H: _SINGLETON_H,
+    OP_S: _SINGLETON_S,
+    OP_SDG: _SINGLETON_SDG,
+    OP_T: _SINGLETON_T,
+    OP_TDG: _SINGLETON_TDG,
+    OP_ID: _SINGLETON_ID,
+    OP_CX: _SINGLETON_CX,
+    OP_CZ: _SINGLETON_CZ,
+    OP_SWAP: _SINGLETON_SWAP,
+    OP_CCX: _SINGLETON_CCX,
+    OP_RESET: _SINGLETON_RESET,
+}
+
+_CUSTOM_NAME_TO_SINGLETON: dict[str, Any] = {
+    "sx": _SINGLETON_SX,
+    "sxdg": _SINGLETON_SXDG,
+    "x": _SINGLETON_X,
+    "y": _SINGLETON_Y,
+    "z": _SINGLETON_Z,
+    "h": _SINGLETON_H,
+    "s": _SINGLETON_S,
+    "sdg": _SINGLETON_SDG,
+    "t": _SINGLETON_T,
+    "tdg": _SINGLETON_TDG,
+    "id": _SINGLETON_ID,
+    "i": _SINGLETON_ID,
+    "cx": _SINGLETON_CX,
+    "cz": _SINGLETON_CZ,
+    "swap": _SINGLETON_SWAP,
+    "ccx": _SINGLETON_CCX,
+    "toffoli": _SINGLETON_CCX,
+}
 
 
 def _extract_coupling(
@@ -117,12 +207,25 @@ def _extract_coupling(
     return edges, num_physical, False
 
 
-def _dag_to_qcc_ops(
+def _dag_to_batched_arrays(
     dag: DAGCircuit,
-) -> tuple[int, int, list[tuple[str, list[int], list[float]]], float]:
-    """Convert a Qiskit DAGCircuit to chronological QCC structured ops tuples (fail-closed)."""
-    num_qubits = len(dag.qubits)
-    num_clbits = len(dag.clbits)
+) -> tuple[
+    int,
+    int,
+    list[int],
+    list[int],
+    list[int],
+    list[int],
+    list[float],
+    list[int],
+    list[str],
+    float,
+]:
+    """Convert a Qiskit DAGCircuit directly into flat batched opcode buffers (fail-closed)."""
+    dag_qubits = dag.qubits
+    dag_clbits = dag.clbits
+    num_qubits = len(dag_qubits)
+    num_clbits = len(dag_clbits)
     if num_qubits == 0:
         raise TranspilerError("QccTranspilePass requires at least 1 qubit")
 
@@ -135,122 +238,175 @@ def _dag_to_qcc_ops(
     if not math.isfinite(global_phase):
         raise TranspilerError(f"Non-finite global_phase: {global_phase}")
 
-    ops: list[tuple[str, list[int], list[float]]] = []
+    # Build integer lookup tables once per circuit (avoids expensive per-operand `find_bit`).
+    qubit_index = {q: i for i, q in enumerate(dag_qubits)}
+    clbit_index = {c: i for i, c in enumerate(dag_clbits)}
+
+    op_codes: list[int] = []
+    qubit_offsets: list[int] = [0]
+    qubits: list[int] = []
+    param_offsets: list[int] = [0]
+    params: list[float] = []
+    clbit_targets: list[int] = []
+    custom_names: list[str] = []
+
+    append_op = op_codes.append
+    append_qoff = qubit_offsets.append
+    append_q = qubits.append
+    extend_q = qubits.extend
+    append_poff = param_offsets.append
+    append_p = params.append
+    append_c = clbit_targets.append
+    gate_lookup = _GATE_NAME_TO_OPCODE.get
+    isfinite = math.isfinite
+
+    q_len = 0
+    p_len = 0
+
     for node in dag.topological_op_nodes():
         op = node.op
+        raw_name = op.name
+        code = gate_lookup(raw_name)
+
+        if code is not None:
+            if node.cargs:
+                if getattr(op, "condition", None) is not None:
+                    raise TranspilerError(
+                        f"Classically conditioned operation '{raw_name}' is unsupported by QCC"
+                    )
+                raise TranspilerError(
+                    f"Unitary gate '{raw_name}' cannot carry classical bit operands"
+                )
+            if getattr(op, "condition", None) is not None:
+                raise TranspilerError(
+                    f"Classically conditioned operation '{raw_name}' is unsupported by QCC"
+                )
+
+            qargs = node.qargs
+            n_q = len(qargs)
+            if n_q == 1:
+                append_q(qubit_index[qargs[0]])
+            elif n_q == 2:
+                append_q(qubit_index[qargs[0]])
+                append_q(qubit_index[qargs[1]])
+            else:
+                extend_q(qubit_index[q] for q in qargs)
+            q_len += n_q
+
+            op_params = op.params
+            if op_params:
+                for p in op_params:
+                    try:
+                        fval = float(p)
+                    except (TypeError, ValueError) as exc:
+                        raise TranspilerError(
+                            f"Unbound symbolic or non-numeric parameter '{p}' on gate '{raw_name}'"
+                        ) from exc
+                    if not isfinite(fval):
+                        raise TranspilerError(
+                            f"Non-finite parameter value '{fval}' on gate '{raw_name}'"
+                        )
+                    append_p(fval)
+                p_len += len(op_params)
+
+            append_op(code)
+            append_qoff(q_len)
+            append_poff(p_len)
+            append_c(-1)
+            continue
+
+        # Slow path: Measure, Reset, Barrier, case-variants, ControlFlowOp, or unsupported ops.
         if isinstance(op, ControlFlowOp) or hasattr(op, "blocks"):
             raise TranspilerError(
-                f"Dynamic control-flow operation '{op.name}' is unsupported by QCC"
+                f"Dynamic control-flow operation '{raw_name}' is unsupported by QCC"
             )
         if getattr(op, "condition", None) is not None:
             raise TranspilerError(
-                f"Classically conditioned operation '{op.name}' is unsupported by QCC"
+                f"Classically conditioned operation '{raw_name}' is unsupported by QCC"
             )
 
-        name = str(op.name).lower()
-        q_indices = [int(dag.find_bit(q).index) for q in node.qargs]
-        c_indices = [int(dag.find_bit(c).index) for c in node.cargs]
-
-        if isinstance(op, Measure) or name == "measure":
-            if len(q_indices) != 1 or len(c_indices) != 1:
+        lname = str(raw_name).lower()
+        if isinstance(op, Measure) or lname == "measure":
+            if len(node.qargs) != 1 or len(node.cargs) != 1:
                 raise TranspilerError(
-                    f"Unsupported multi-bit measure arity: qargs={q_indices}, cargs={c_indices}"
+                    f"Unsupported multi-bit measure arity: qargs={len(node.qargs)}, cargs={len(node.cargs)}"
                 )
-            ops.append(("measure", [q_indices[0], c_indices[0]], []))
+            append_q(qubit_index[node.qargs[0]])
+            q_len += 1
+            append_op(OP_MEASURE)
+            append_qoff(q_len)
+            append_poff(p_len)
+            append_c(clbit_index[node.cargs[0]])
             continue
 
-        if isinstance(op, Reset) or name == "reset":
-            for q_idx in q_indices:
-                ops.append(("reset", [q_idx], []))
+        if isinstance(op, Reset) or lname == "reset":
+            for q in node.qargs:
+                append_q(qubit_index[q])
+                q_len += 1
+                append_op(OP_RESET)
+                append_qoff(q_len)
+                append_poff(p_len)
+                append_c(-1)
             continue
 
-        if isinstance(op, Barrier) or name == "barrier":
-            ops.append(("barrier", q_indices, []))
+        if isinstance(op, Barrier) or lname == "barrier":
+            for q in node.qargs:
+                append_q(qubit_index[q])
+            q_len += len(node.qargs)
+            append_op(OP_BARRIER)
+            append_qoff(q_len)
+            append_poff(p_len)
+            append_c(-1)
             continue
 
-        if name not in _SUPPORTED_QISKIT_GATES:
+        lowered_code = gate_lookup(lname)
+        if lowered_code is None:
             raise TranspilerError(
-                f"Unsupported gate or instruction '{op.name}' cannot be lowered by QCC"
+                f"Unsupported gate or instruction '{raw_name}' cannot be lowered by QCC"
             )
-        if c_indices:
-            raise TranspilerError(f"Unitary gate '{op.name}' cannot carry classical bit operands")
-
-        params: list[float] = []
+        if node.cargs:
+            raise TranspilerError(
+                f"Unitary gate '{raw_name}' cannot carry classical bit operands"
+            )
+        for q in node.qargs:
+            append_q(qubit_index[q])
+        q_len += len(node.qargs)
         for p in getattr(op, "params", ()):
             try:
                 fval = float(p)
             except (TypeError, ValueError) as exc:
                 raise TranspilerError(
-                    f"Unbound symbolic or non-numeric parameter '{p}' on gate '{op.name}'"
+                    f"Unbound symbolic or non-numeric parameter '{p}' on gate '{raw_name}'"
                 ) from exc
-            if not math.isfinite(fval):
-                raise TranspilerError(
-                    f"Non-finite parameter value '{fval}' on gate '{op.name}'"
-                )
-            params.append(fval)
+            if not isfinite(fval):
+                raise TranspilerError(f"Non-finite parameter value '{fval}' on gate '{raw_name}'")
+            append_p(fval)
+            p_len += 1
+        append_op(lowered_code)
+        append_qoff(q_len)
+        append_poff(p_len)
+        append_c(-1)
 
-        ops.append((name, q_indices, params))
-
-    return num_qubits, num_clbits, ops, global_phase
-
-
-def _instantiate_qiskit_op(name: str, qubits: list[int], params: list[float]) -> Any:
-    """Instantiate a Qiskit Gate/Instruction matching QCC's physical operation tuple."""
-    lname = name.lower()
-    if lname == "rz":
-        return RZGate(params[0])
-    if lname == "sx":
-        return SXGate()
-    if lname == "cx":
-        return CXGate()
-    if lname == "rx":
-        return RXGate(params[0])
-    if lname == "ry":
-        return RYGate(params[0])
-    if lname in ("u", "u3"):
-        return UGate(params[0], params[1], params[2])
-    if lname in ("p", "u1"):
-        return PhaseGate(params[0])
-    if lname in ("id", "i"):
-        return IGate()
-    if lname == "x":
-        return XGate()
-    if lname == "y":
-        return YGate()
-    if lname == "z":
-        return ZGate()
-    if lname == "h":
-        return HGate()
-    if lname == "s":
-        return SGate()
-    if lname == "sdg":
-        return SdgGate()
-    if lname == "t":
-        return TGate()
-    if lname == "tdg":
-        return TdgGate()
-    if lname == "sxdg":
-        return SXdgGate()
-    if lname == "cz":
-        return CZGate()
-    if lname == "swap":
-        return SwapGate()
-    if lname in ("ccx", "toffoli"):
-        return CCXGate()
-    if lname == "reset":
-        return Reset()
-    if lname == "barrier":
-        return Barrier(len(qubits))
-    raise TranspilerError(f"Unexpected physical operation '{name}' emitted by QCC")
+    return (
+        num_qubits,
+        num_clbits,
+        op_codes,
+        qubit_offsets,
+        qubits,
+        param_offsets,
+        params,
+        clbit_targets,
+        custom_names,
+        global_phase,
+    )
 
 
-def _qcc_result_to_dag(compiled: CompiledCircuitResult, orig_dag: DAGCircuit) -> DAGCircuit:
-    """Reconstruct a Qiskit physical DAGCircuit from a QCC CompiledCircuitResult."""
+def _batched_result_to_dag(compiled: BatchedCompileResult, orig_dag: DAGCircuit) -> DAGCircuit:
+    """Reconstruct a Qiskit physical DAGCircuit from compact flat arrays using singleton gates."""
     phys_dag = DAGCircuit()
     phys_qreg = QuantumRegister(compiled.num_physical_qubits, "q")
     phys_dag.add_qreg(phys_qreg)
 
-    # Preserve classical register structure from original DAG so bit indices align identically.
     registered_clbits = set()
     for creg in orig_dag.cregs.values():
         phys_dag.add_creg(creg)
@@ -259,26 +415,96 @@ def _qcc_result_to_dag(compiled: CompiledCircuitResult, orig_dag: DAGCircuit) ->
     if extra_clbits:
         phys_dag.add_clbits(extra_clbits)
 
-    phys_qubits = list(phys_dag.qubits)
-    phys_clbits = list(phys_dag.clbits)
+    phys_qubits = tuple(phys_dag.qubits)
+    phys_clbits = tuple(phys_dag.clbits)
+    apply_op = phys_dag.apply_operation_back
 
-    for name, qubits, params in compiled.physical_ops:
-        lname = name.lower()
-        if lname == "measure":
-            q_idx, c_idx = qubits[0], qubits[1]
-            phys_dag.apply_operation_back(
-                Measure(), qargs=[phys_qubits[q_idx]], cargs=[phys_clbits[c_idx]]
+    op_codes = compiled.op_codes
+    q0_arr = compiled.q0
+    q1_arr = compiled.q1
+    extra_q = compiled.qubits_extra
+    extra_offs = compiled.extra_offsets
+    param_offs = compiled.param_offsets
+    params = compiled.params
+    custom_names = compiled.custom_names
+    custom_cursor = 0
+
+    sx_gate = _SINGLETON_SX
+    cx_gate = _SINGLETON_CX
+    meas_gate = _SINGLETON_MEASURE
+    rz_cls = RZGate
+    rx_cls = RXGate
+    ry_cls = RYGate
+    u_cls = UGate
+    p_cls = PhaseGate
+    singleton_map = _OPCODE_TO_SINGLETON
+    empty_cargs: tuple[Any, ...] = ()
+
+    n = len(op_codes)
+    for i in range(n):
+        code = op_codes[i]
+        # Hot path: native {rz, cx, sx} accounts for >99% of emitted physical ops.
+        if code == OP_RZ:
+            po = param_offs[i]
+            apply_op(rz_cls(params[po]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_CX:
+            apply_op(cx_gate, (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]), empty_cargs)
+        elif code == OP_SX:
+            apply_op(sx_gate, (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_MEASURE:
+            apply_op(meas_gate, (phys_qubits[q0_arr[i]],), (phys_clbits[q1_arr[i]],))
+        elif code == OP_BARRIER:
+            es, ee = extra_offs[i], extra_offs[i + 1]
+            b_qubits = tuple(phys_qubits[extra_q[k]] for k in range(es, ee))
+            apply_op(Barrier(len(b_qubits)), b_qubits, empty_cargs)
+        elif code == OP_RX:
+            apply_op(rx_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_RY:
+            apply_op(ry_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_U or code == OP_U3:
+            po = param_offs[i]
+            apply_op(
+                u_cls(params[po], params[po + 1], params[po + 2]),
+                (phys_qubits[q0_arr[i]],),
+                empty_cargs,
             )
-            continue
-        inst = _instantiate_qiskit_op(lname, qubits, params)
-        phys_dag.apply_operation_back(inst, qargs=[phys_qubits[i] for i in qubits], cargs=[])
+        elif code == OP_P or code == OP_U1:
+            apply_op(p_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_CUSTOM:
+            name = custom_names[custom_cursor].lower()
+            custom_cursor += 1
+            inst = _CUSTOM_NAME_TO_SINGLETON.get(name)
+            if inst is None:
+                raise TranspilerError(f"Unexpected custom physical operation '{name}' emitted by QCC")
+            qa = q0_arr[i]
+            qb = q1_arr[i]
+            if qb != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa], phys_qubits[qb]), empty_cargs)
+            elif qa != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa],), empty_cargs)
+            else:
+                es, ee = extra_offs[i], extra_offs[i + 1]
+                apply_op(inst, tuple(phys_qubits[extra_q[k]] for k in range(es, ee)), empty_cargs)
+        else:
+            inst = singleton_map.get(code)
+            if inst is None:
+                raise TranspilerError(f"Unexpected physical opcode {code} emitted by QCC")
+            qa = q0_arr[i]
+            qb = q1_arr[i]
+            if qb != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa], phys_qubits[qb]), empty_cargs)
+            elif qa != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa],), empty_cargs)
+            else:
+                es, ee = extra_offs[i], extra_offs[i + 1]
+                apply_op(inst, tuple(phys_qubits[extra_q[k]] for k in range(es, ee)), empty_cargs)
 
     phys_dag.global_phase = compiled.global_phase
     return phys_dag
 
 
 class QccTranspilePass(TransformationPass):
-    """Qiskit TransformationPass invoking QCC in-memory via PyO3."""
+    """Qiskit TransformationPass invoking QCC in-memory via batched PyO3 FFI."""
 
     def __init__(
         self,
@@ -292,6 +518,11 @@ class QccTranspilePass(TransformationPass):
         routing_objective: str = "min-swaps",
         verification_enabled: bool = True,
         routing_stage_mode: bool = False,
+        threads: int | None = None,
+        use_vf2_layout: bool = False,
+        vf2_post_layout: bool = False,
+        score_after_kak: bool = False,
+        post_kak_top_k: int = 4,
     ) -> None:
         super().__init__()
         self.coupling_map = coupling_map
@@ -303,19 +534,41 @@ class QccTranspilePass(TransformationPass):
         self.routing_objective = str(routing_objective)
         self.verification_enabled = bool(verification_enabled)
         self.routing_stage_mode = bool(routing_stage_mode)
-        self.last_result: CompiledCircuitResult | None = None
+        self.threads = None if threads is None else int(threads)
+        self.use_vf2_layout = bool(use_vf2_layout)
+        self.vf2_post_layout = bool(vf2_post_layout)
+        self.score_after_kak = bool(score_after_kak)
+        self.post_kak_top_k = int(post_kak_top_k)
+        self.last_result: BatchedCompileResult | CompiledCircuitResult | None = None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
-        """Compile `dag` with QCC and populate Qiskit TranspileLayout property_set keys."""
-        num_qubits, num_clbits, ops, global_phase = _dag_to_qcc_ops(dag)
+        """Compile `dag` with QCC via batched FFI and populate Qiskit TranspileLayout keys."""
+        (
+            num_qubits,
+            num_clbits,
+            op_codes,
+            qubit_offsets,
+            qubits,
+            param_offsets,
+            params,
+            clbit_targets,
+            custom_names,
+            global_phase,
+        ) = _dag_to_batched_arrays(dag)
         edges, num_physical, directed = _extract_coupling(
             self.coupling_map, self.target, num_qubits
         )
 
         try:
-            compiled = compile_circuit(
+            compiled = compile_circuit_batched(
                 num_qubits,
-                ops,
+                op_codes,
+                qubit_offsets,
+                qubits,
+                param_offsets,
+                params,
+                clbit_targets,
+                custom_names,
                 edges,
                 num_physical,
                 opt_level=self.opt_level,
@@ -327,12 +580,17 @@ class QccTranspilePass(TransformationPass):
                 num_clbits=num_clbits,
                 directed_coupling=directed,
                 verification_enabled=self.verification_enabled,
+                threads=self.threads,
+                use_vf2_layout=self.use_vf2_layout,
+                vf2_post_layout=self.vf2_post_layout,
+                score_after_kak=self.score_after_kak,
+                post_kak_top_k=self.post_kak_top_k,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
 
         self.last_result = compiled
-        phys_dag = _qcc_result_to_dag(compiled, dag)
+        phys_dag = _batched_result_to_dag(compiled, dag)
         phys_qubits = list(phys_dag.qubits)
 
         l_init = list(compiled.initial_layout)
@@ -342,9 +600,6 @@ class QccTranspilePass(TransformationPass):
 
         existing_layout = self.property_set.get("layout") if self.routing_stage_mode else None
         if self.routing_stage_mode and existing_layout is not None and num_qubits == num_physical:
-            # In a staged pass manager routing step, the incoming DAG already sits on physical wires
-            # `0..num_physical` placed by Qiskit's layout stage. Compose QCC's initial permutation
-            # into `property_set["layout"]` and preserve full physical final routing permutation.
             existing_virt_bits = existing_layout.get_virtual_bits()
             self.property_set["layout"] = Layout(
                 {virt: l_init[int(phys_idx)] for virt, phys_idx in existing_virt_bits.items()}
@@ -392,8 +647,13 @@ def compile_with_qcc(
     routing_candidates: int = 1,
     routing_objective: str = "min-swaps",
     verification_enabled: bool = True,
+    threads: int | None = None,
+    use_vf2_layout: bool = False,
+    vf2_post_layout: bool = False,
+    score_after_kak: bool = False,
+    post_kak_top_k: int = 4,
 ) -> QuantumCircuit:
-    """Compile a Qiskit QuantumCircuit in-memory using QCC via PyO3."""
+    """Compile a Qiskit QuantumCircuit in-memory using QCC via batched PyO3 FFI."""
     qcc_pass = QccTranspilePass(
         coupling_map=coupling_map,
         target=target,
@@ -403,6 +663,11 @@ def compile_with_qcc(
         routing_candidates=routing_candidates,
         routing_objective=routing_objective,
         verification_enabled=verification_enabled,
+        threads=threads,
+        use_vf2_layout=use_vf2_layout,
+        vf2_post_layout=vf2_post_layout,
+        score_after_kak=score_after_kak,
+        post_kak_top_k=post_kak_top_k,
     )
     pm = PassManager([qcc_pass])
     return pm.run(circuit)
