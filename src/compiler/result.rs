@@ -50,6 +50,25 @@ pub struct OptimizationStageReport {
     pub iterations: usize,
 }
 
+/// Post-KAK evaluation telemetry for a single top-K routing candidate under `--score-after-kak`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostKakCandidateScore {
+    /// Canonical candidate identifier.
+    pub candidate_id: String,
+    /// 0-based rank in the pre-KAK eligible ordering (deterministic tie-break).
+    pub pre_kak_rank_index: usize,
+    /// Whether the post-KAK physical circuit passed `TargetLegalityValidator`.
+    pub is_legal: bool,
+    /// Two-qubit gate count after Stage 4 + Stage 4.5 KAK consolidation.
+    pub post_kak_2q_count: usize,
+    /// Physical DAG depth after Stage 4 + Stage 4.5 KAK consolidation.
+    pub post_kak_depth: usize,
+    /// Total physical operation count after Stage 4 + Stage 4.5 KAK consolidation.
+    pub post_kak_total_gates: usize,
+    /// `true` if this candidate won post-KAK selection.
+    pub selected: bool,
+}
+
 /// Routing stage summary and metrics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutingStageReport {
@@ -65,6 +84,9 @@ pub struct RoutingStageReport {
     pub routed_operations: usize,
     /// Comprehensive routing quality metrics.
     pub metrics: RoutingMetrics,
+    /// Optional top-K post-KAK candidate evaluations recorded when `--score-after-kak` is enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_kak_candidates: Vec<PostKakCandidateScore>,
 }
 
 /// Post-routing target-specific translation and direction correction report.

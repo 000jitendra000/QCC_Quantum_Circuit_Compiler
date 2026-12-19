@@ -342,6 +342,10 @@ pub enum FallbackPolicy {
     Abort,
 }
 
+fn default_post_kak_top_k() -> usize {
+    4
+}
+
 /// Comprehensive configuration for multi-candidate routing search (Phase 74).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiCandidateRoutingConfig {
@@ -359,6 +363,12 @@ pub struct MultiCandidateRoutingConfig {
     pub budget: SearchBudget,
     /// Fallback behavior on budget exhaustion or partial candidate failure.
     pub fallback_policy: FallbackPolicy,
+    /// Whether to re-rank the top-K eligible candidates after Stage 4/4.5 KAK consolidation (default: false).
+    #[serde(default)]
+    pub score_after_kak: bool,
+    /// Number of eligible pre-KAK candidates evaluated when `score_after_kak` is enabled (default: 4, must be >= 1).
+    #[serde(default = "default_post_kak_top_k")]
+    pub post_kak_top_k: usize,
     /// Optional worker thread count for threshold-gated parallel candidate evaluation.
     ///
     /// - `None` (default): automatic sizing via Rayon when compiled with `parallel`.
@@ -378,6 +388,8 @@ impl Default for MultiCandidateRoutingConfig {
             objective: RoutingObjective::default(),
             budget: SearchBudget::default(),
             fallback_policy: FallbackPolicy::default(),
+            score_after_kak: false,
+            post_kak_top_k: default_post_kak_top_k(),
             threads: None,
         }
     }
@@ -400,6 +412,8 @@ impl MultiCandidateRoutingConfig {
             objective: RoutingObjective::default(),
             budget: SearchBudget::default(),
             fallback_policy: FallbackPolicy::DeterministicBaseline,
+            score_after_kak: false,
+            post_kak_top_k: default_post_kak_top_k(),
             threads,
         }
     }
@@ -449,6 +463,12 @@ impl MultiCandidateRoutingConfig {
         if self.threads == Some(0) {
             return Err(RoutingSearchConfigError::InvalidBudget(
                 "threads must be strictly positive (or None for auto)".to_string(),
+            ));
+        }
+
+        if self.post_kak_top_k == 0 {
+            return Err(RoutingSearchConfigError::InvalidBudget(
+                "post_kak_top_k must be strictly positive".to_string(),
             ));
         }
 
@@ -677,6 +697,18 @@ impl MultiCandidateRoutingConfigBuilder {
     /// Sets the search fallback policy.
     pub fn fallback_policy(mut self, policy: FallbackPolicy) -> Self {
         self.config.fallback_policy = policy;
+        self
+    }
+
+    /// Sets whether top-K eligible candidates are re-scored after Stage 4/4.5 KAK consolidation.
+    pub fn score_after_kak(mut self, enabled: bool) -> Self {
+        self.config.score_after_kak = enabled;
+        self
+    }
+
+    /// Sets how many eligible pre-KAK candidates are evaluated when `score_after_kak` is enabled.
+    pub fn post_kak_top_k(mut self, top_k: usize) -> Self {
+        self.config.post_kak_top_k = top_k;
         self
     }
 

@@ -71,6 +71,6 @@ pub use pass_diagnostic::{
 pub use pipeline::{CompilerError, CompilerPipeline};
 pub use result::{
     CompilationReport, CompilationResult, CompilerConfigSummary, PipelineMetricsSummary,
-    PostRoutingTranslationReport, RoutingStageReport, SchedulingStageReport,
+    PostKakCandidateScore, PostRoutingTranslationReport, RoutingStageReport, SchedulingStageReport,
     VerificationStageReport, VerificationStatus,
 };

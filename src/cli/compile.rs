@@ -87,6 +87,10 @@ pub struct CompileOptions {
     pub use_vf2_layout: bool,
     /// Whether to run post-routing `VF2PostLayout` subgraph remapping before legality validation (default: false).
     pub vf2_post_layout: bool,
+    /// Whether to re-score top-K routing candidates after Stage 4/4.5 KAK consolidation (default: false).
+    pub score_after_kak: bool,
+    /// Number of pre-KAK eligible candidates evaluated when `score_after_kak` is enabled (default: 4).
+    pub post_kak_top_k: usize,
     /// Number of routing candidates to explore (default: 1).
     pub routing_candidates: usize,
     /// Optional routing objective specification ("min-swaps", "min-depth", "min-cx", "min-gates").
@@ -120,6 +124,8 @@ impl Default for CompileOptions {
             kak_resynthesis: true,
             use_vf2_layout: false,
             vf2_post_layout: false,
+            score_after_kak: false,
+            post_kak_top_k: 4,
             routing_candidates: 1,
             routing_objective: None,
             threads: None,
@@ -198,6 +204,13 @@ pub fn print_compile_help() {
     );
     println!(
         "      --no-vf2-post-layout     Disable post-routing VF2PostLayout remapping (default)"
+    );
+    println!(
+        "      --score-after-kak        Re-score top-K multi-candidate routes after KAK resynthesis"
+    );
+    println!("      --no-score-after-kak     Use pre-KAK routing ranking only (default)");
+    println!(
+        "      --post-kak-top-k <K>     Number of eligible candidates evaluated after KAK (default: 4)"
     );
     println!("      --routing-candidates <N> Number of routing candidates to explore (default: 1)");
     println!(
@@ -752,6 +765,33 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
             "--no-vf2-post-layout" => {
                 opts.vf2_post_layout = false;
             }
+            "--score-after-kak" => {
+                opts.score_after_kak = true;
+            }
+            "--no-score-after-kak" => {
+                opts.score_after_kak = false;
+            }
+            "--post-kak-top-k" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        "error: missing argument for '--post-kak-top-k'".to_string(),
+                        CliExitCode::CliError,
+                    ));
+                }
+                match args[i].parse::<usize>() {
+                    Ok(k) if k >= 1 => opts.post_kak_top_k = k,
+                    _ => {
+                        return Err((
+                            format!(
+                                "error: invalid --post-kak-top-k '{}'; expected integer >= 1",
+                                args[i]
+                            ),
+                            CliExitCode::CliError,
+                        ));
+                    }
+                }
+            }
             "-O" | "--opt-level" => {
                 i += 1;
                 if i >= args.len() {
@@ -944,10 +984,14 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
             compiler_config.use_vf2_layout = opts.use_vf2_layout;
             compiler_config.vf2_post_layout = opts.vf2_post_layout;
+            compiler_config.score_after_kak = opts.score_after_kak;
+            compiler_config.post_kak_top_k = opts.post_kak_top_k;
             compiler_config.threads = opts.threads;
             if opts.routing_candidates > 1 {
                 let mut builder = MultiCandidateRoutingConfig::builder()
                     .candidate_count(opts.routing_candidates)
+                    .score_after_kak(opts.score_after_kak)
+                    .post_kak_top_k(opts.post_kak_top_k)
                     .threads(opts.threads)
                     .seed_strategy(crate::routing::search::SeedStrategy::Derived {
                         base_seed: 42,

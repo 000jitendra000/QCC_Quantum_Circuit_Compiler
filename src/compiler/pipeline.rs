@@ -15,16 +15,18 @@ use crate::compiler::pass_diagnostic::{
 };
 use crate::compiler::result::{
     CompilationReport, CompilationResult, CompilerConfigSummary, LegalityStageReport,
-    OptimizationStageReport, PipelineMetricsSummary, PostRoutingTranslationReport,
-    RoutingStageReport, SchedulingStageReport, VerificationStageReport, VerificationStatus,
+    OptimizationStageReport, PipelineMetricsSummary, PostKakCandidateScore,
+    PostRoutingTranslationReport, RoutingStageReport, SchedulingStageReport,
+    VerificationStageReport, VerificationStatus,
 };
 use crate::ir::circuit::Circuit;
+use crate::ir::operation::Operation;
 use crate::opt::context::PassContext;
 use crate::opt::pass::{CompilerPass, PassId};
 use crate::optimizer::config::OptimizationLevel;
 use crate::optimizer::passes::{
-    elide_logical_swaps, KakResynthesisConfig, KakResynthesisPass, OneQubitFusionPass,
-    RotationMergePass,
+    elide_logical_swaps, KakResynthesisConfig, KakResynthesisPass, KakResynthesisStats,
+    OneQubitFusionPass, RotationMergePass,
 };
 use crate::optimizer::pipeline::{is_unitary_eligible, OptimizerError, OptimizerPipeline};
 use crate::optimizer::report::CircuitMetrics;
@@ -205,6 +207,11 @@ impl CompilerPipeline {
                 "compiler thread count must be >= 1 (or None for auto)".to_string(),
             ));
         }
+        if self.config.post_kak_top_k == 0 {
+            return Err(CompilerError::InvalidInput(
+                "post_kak_top_k must be >= 1".to_string(),
+            ));
+        }
 
         let num_logical = circuit.num_qubits();
         let num_physical = target.num_qubits();
@@ -366,6 +373,7 @@ impl CompilerPipeline {
             self.config.placement_strategy
         };
 
+        let mut precomputed_lowered: Option<LoweredCandidate> = None;
         let (routed_circuit, mut circuit_layout, routing_report) = match &self.config.router {
             RouterChoice::Sabre(sabre_config) => {
                 let mut cfg = sabre_config.clone();
@@ -385,6 +393,7 @@ impl CompilerPipeline {
                     original_operations: rep.original_operations,
                     routed_operations: rep.routed_operations,
                     metrics: rep.metrics,
+                    post_kak_candidates: Vec::new(),
                 };
 
                 (routed, rep.layout, stage_rep)
@@ -406,6 +415,7 @@ impl CompilerPipeline {
                     original_operations: rep.original_operations,
                     routed_operations: rep.routed_operations,
                     metrics: rep.metrics,
+                    post_kak_candidates: Vec::new(),
                 };
 
                 (routed, rep.layout, stage_rep)
@@ -436,6 +446,7 @@ impl CompilerPipeline {
                         original_operations: rep.original_operations,
                         routed_operations: rep.routed_operations,
                         metrics: rep.metrics,
+                        post_kak_candidates: Vec::new(),
                     };
 
                     (routed, rep.layout, stage_rep)
@@ -463,33 +474,220 @@ impl CompilerPipeline {
                         CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
                     })?;
 
-                    let selection =
-                        execution_report
-                            .select_provisional_candidate()
-                            .map_err(|e| {
-                                CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
-                            })?;
+                    let want_post_kak = (self.config.score_after_kak
+                        || effective_search_cfg.score_after_kak)
+                        && self.config.kak_resynthesis;
 
-                    let stage_rep = RoutingStageReport {
-                        router_name: format!(
-                            "SabreBidirectionalRouter [MultiCandidate Provisional: {}]",
-                            selection.candidate_id
-                        ),
-                        placement_strategy: format!(
-                            "{:?}",
-                            selection.descriptor.identity.placement_strategy
-                        ),
-                        swaps_inserted: selection.sabre_report.swaps_inserted,
-                        original_operations: selection.sabre_report.original_operations,
-                        routed_operations: selection.sabre_report.routed_operations,
-                        metrics: selection.sabre_report.metrics.clone(),
-                    };
+                    if want_post_kak {
+                        let top_k = if self.config.score_after_kak {
+                            self.config.post_kak_top_k
+                        } else {
+                            effective_search_cfg.post_kak_top_k
+                        };
 
-                    (
-                        selection.routed_circuit.clone(),
-                        selection.sabre_report.layout.clone(),
-                        stage_rep,
-                    )
+                        let eligible_ids: Vec<String> = execution_report
+                            .ranking
+                            .as_ref()
+                            .map(|r| {
+                                r.candidates
+                                    .iter()
+                                    .filter(|c| c.eligibility.is_eligible())
+                                    .map(|c| c.candidate_id.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let mut work: Vec<PostKakWorkItem> = Vec::new();
+                        for (pre_rank, cid) in eligible_ids.into_iter().take(top_k).enumerate() {
+                            if let Some(rec) = execution_report
+                                .candidates
+                                .iter()
+                                .find(|c| c.descriptor.identity.id == cid)
+                            {
+                                if let crate::routing::search::CandidateExecutionStatus::Success {
+                                    routed_circuit,
+                                    report,
+                                } = &rec.status
+                                {
+                                    work.push(PostKakWorkItem {
+                                        pre_rank,
+                                        candidate_id: cid,
+                                        circuit: (**routed_circuit).clone(),
+                                        layout: report.layout.clone(),
+                                        placement_strategy: format!(
+                                            "{:?}",
+                                            rec.descriptor.identity.placement_strategy
+                                        ),
+                                        swaps_inserted: report.swaps_inserted,
+                                        original_operations: report.original_operations,
+                                        routed_operations: report.routed_operations,
+                                        metrics: report.metrics.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        if work.is_empty() {
+                            return Err(CompilerError::Routing(RoutingError::TargetLegality(
+                                "no eligible candidates available for post-KAK scoring".to_string(),
+                            )));
+                        }
+
+                        let total_2q_ops = translated_circuit
+                            .graph
+                            .nodes()
+                            .filter(|n| {
+                                matches!(
+                                    &n.operation,
+                                    Operation::Gate { qubits, .. } if qubits.len() == 2
+                                )
+                            })
+                            .count();
+                        let diag_enabled = self.config.diagnostics.enabled;
+                        let evaluated_results: Vec<Result<LoweredCandidate, CompilerError>> = {
+                            #[cfg(feature = "parallel")]
+                            let use_parallel = work.len() >= 2
+                                && self.config.threads != Some(1)
+                                && (target.num_qubits() >= 12 || total_2q_ops >= 32);
+                            #[cfg(not(feature = "parallel"))]
+                            let _ = total_2q_ops;
+
+                            #[cfg(feature = "parallel")]
+                            if use_parallel {
+                                use rayon::prelude::*;
+                                let circuits: Vec<Circuit> =
+                                    work.iter().map(|w| w.circuit.clone()).collect();
+                                crate::routing::parallel::run_in_thread_pool(
+                                    self.config.threads,
+                                    || {
+                                        circuits
+                                            .into_par_iter()
+                                            .map(|c| {
+                                                self.lower_and_resynthesize_candidate(
+                                                    c,
+                                                    target,
+                                                    diag_enabled,
+                                                    opt_context.diagnostic_reports(),
+                                                )
+                                            })
+                                            .collect()
+                                    },
+                                )
+                            } else {
+                                work.iter()
+                                    .map(|w| {
+                                        self.lower_and_resynthesize_candidate(
+                                            w.circuit.clone(),
+                                            target,
+                                            diag_enabled,
+                                            opt_context.diagnostic_reports(),
+                                        )
+                                    })
+                                    .collect()
+                            }
+
+                            #[cfg(not(feature = "parallel"))]
+                            {
+                                work.iter()
+                                    .map(|w| {
+                                        self.lower_and_resynthesize_candidate(
+                                            w.circuit.clone(),
+                                            target,
+                                            diag_enabled,
+                                            opt_context.diagnostic_reports(),
+                                        )
+                                    })
+                                    .collect()
+                            }
+                        };
+
+                        let mut lowered_vec: Vec<LoweredCandidate> =
+                            Vec::with_capacity(evaluated_results.len());
+                        for res in evaluated_results {
+                            lowered_vec.push(res?);
+                        }
+
+                        // Select strictly best target-legal candidate by lexicographic
+                        // (post_kak_2q_count, post_kak_depth, post_kak_total_gates, pre_kak_rank_index).
+                        let winner_idx = lowered_vec
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| l.legality_report.is_valid())
+                            .min_by_key(|(idx, l)| {
+                                (
+                                    l.post_kak_2q_count,
+                                    l.post_kak_depth,
+                                    l.post_kak_total_gates,
+                                    work[*idx].pre_rank,
+                                )
+                            })
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(0);
+
+                        let mut post_kak_candidates = Vec::with_capacity(work.len());
+                        for (idx, w) in work.iter().enumerate() {
+                            let l = &lowered_vec[idx];
+                            post_kak_candidates.push(PostKakCandidateScore {
+                                candidate_id: w.candidate_id.clone(),
+                                pre_kak_rank_index: w.pre_rank,
+                                is_legal: l.legality_report.is_valid(),
+                                post_kak_2q_count: l.post_kak_2q_count,
+                                post_kak_depth: l.post_kak_depth,
+                                post_kak_total_gates: l.post_kak_total_gates,
+                                selected: idx == winner_idx,
+                            });
+                        }
+
+                        let winning_meta = work.swap_remove(winner_idx);
+                        let winning_lowered = lowered_vec.swap_remove(winner_idx);
+
+                        let stage_rep = RoutingStageReport {
+                            router_name: format!(
+                                "SabreBidirectionalRouter [MultiCandidate PostKAK: {}]",
+                                winning_meta.candidate_id
+                            ),
+                            placement_strategy: winning_meta.placement_strategy,
+                            swaps_inserted: winning_meta.swaps_inserted,
+                            original_operations: winning_meta.original_operations,
+                            routed_operations: winning_meta.routed_operations,
+                            metrics: winning_meta.metrics,
+                            post_kak_candidates,
+                        };
+
+                        precomputed_lowered = Some(winning_lowered);
+                        (winning_meta.circuit, winning_meta.layout, stage_rep)
+                    } else {
+                        let selection =
+                            execution_report
+                                .select_provisional_candidate()
+                                .map_err(|e| {
+                                    CompilerError::Routing(RoutingError::TargetLegality(
+                                        e.to_string(),
+                                    ))
+                                })?;
+
+                        let stage_rep = RoutingStageReport {
+                            router_name: format!(
+                                "SabreBidirectionalRouter [MultiCandidate Provisional: {}]",
+                                selection.candidate_id
+                            ),
+                            placement_strategy: format!(
+                                "{:?}",
+                                selection.descriptor.identity.placement_strategy
+                            ),
+                            swaps_inserted: selection.sabre_report.swaps_inserted,
+                            original_operations: selection.sabre_report.original_operations,
+                            routed_operations: selection.sabre_report.routed_operations,
+                            metrics: selection.sabre_report.metrics.clone(),
+                            post_kak_candidates: Vec::new(),
+                        };
+
+                        (
+                            selection.routed_circuit.clone(),
+                            selection.sabre_report.layout.clone(),
+                            stage_rep,
+                        )
+                    }
                 }
             }
         };
@@ -509,103 +707,35 @@ impl CompilerPipeline {
         let routed_gate_count = routed_circuit.num_operations();
 
         // --------------------------------------------------------------------
-        // 4. Final Target-Specific Translation (Post-Routing)
+        // 4. Final Target-Specific Translation (Post-Routing) & 4.5 KAK
         // --------------------------------------------------------------------
-        // Correct any direction-sensitive physical entangling gates (e.g. reverse CX
-        // along directed coupling edges using Hadamard conjugation) and lower any
-        // non-native single-qubit operations in-place on the same physical operands.
-        let mut final_phys_circuit = routed_circuit;
-        let (directions_examined, directions_corrected) =
-            if self.config.translation.enable_direction_correction {
-                let corrector = TwoQubitDirectionCorrector::new(target.clone());
-                corrector.correct_circuit_in_place_if_needed(&mut final_phys_circuit)?
-            } else {
-                (0, 0)
-            };
-
-        let post_trans_report = if self.config.translation.enable_final_lowering {
-            let phys_engine = BasisTranslationEngine::new(target.clone())
-                .with_max_depth(self.config.translation.max_depth)
-                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
-            phys_engine.translate_circuit_in_place_if_needed(&mut final_phys_circuit)?
-        } else {
-            None
-        };
-        cleanup_consecutive_rotations(&mut final_phys_circuit)?;
-
-        if self.config.verify_each_stage {
-            final_phys_circuit.validate().map_err(|e| {
-                CompilerError::InvalidInput(format!(
-                    "graph invalid after post-routing translation: {e}"
-                ))
-            })?;
-        }
-
-        // --------------------------------------------------------------------
-        // 4.5 Post-Routing KAK Two-Qubit Block Consolidation (ADR-0007)
-        // --------------------------------------------------------------------
-        let kak_diag = if self.config.kak_resynthesis {
-            let kak_start = if self.config.diagnostics.enabled {
-                Some(Instant::now())
-            } else {
-                None
-            };
-            let circuit_before_kak = if self.config.diagnostics.enabled {
-                Some(final_phys_circuit.clone())
-            } else {
-                None
-            };
-
-            let kak_cfg = KakResynthesisConfig {
-                symbol_env: self.config.optimization.symbol_env.clone(),
-                ..Default::default()
-            };
-            let kak_stats = KakResynthesisPass::with_config(kak_cfg)
-                .run(&mut final_phys_circuit, target)
-                .map_err(|reason| CompilerError::Optimization {
-                    source: Box::new(OptimizerError::PassExecution {
-                        pass_id: PassId::new("kak_resynthesis"),
-                        reason,
-                    }),
-                    diagnostics: opt_context.diagnostic_reports().to_vec(),
-                })?;
-
-            cleanup_native_single_qubit_chains(
-                &mut final_phys_circuit,
-                target,
-                &self.config.optimization.symbol_env,
-            )?;
-            cleanup_consecutive_rotations(&mut final_phys_circuit)?;
-
-            if self.config.verify_each_stage {
-                final_phys_circuit.validate().map_err(|e| {
-                    CompilerError::InvalidInput(format!(
-                        "graph invalid after Stage 4.5 KAK resynthesis: {e}"
-                    ))
-                })?;
-            }
-
-            let duration_ms = kak_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
-            if self.config.diagnostics.enabled {
+        // When `--score-after-kak` already ran Stages 4 & 4.5 for the winning candidate,
+        // consume its lowered physical circuit directly (zero duplicate work).
+        let (
+            mut final_phys_circuit,
+            directions_examined,
+            directions_corrected,
+            post_trans_report,
+            kak_diag,
+        ) = if let Some(lowered) = precomputed_lowered {
+            let diag = if self.config.diagnostics.enabled {
                 let mut pass_config = BTreeMap::new();
                 pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(true));
-                pass_config.insert(
-                    "blocks_examined".to_string(),
-                    serde_json::json!(kak_stats.blocks_examined),
-                );
-                pass_config.insert(
-                    "blocks_resynthesized".to_string(),
-                    serde_json::json!(kak_stats.blocks_resynthesized),
-                );
-                pass_config.insert(
-                    "cx_before".to_string(),
-                    serde_json::json!(kak_stats.cx_before),
-                );
-                pass_config.insert(
-                    "cx_after".to_string(),
-                    serde_json::json!(kak_stats.cx_after),
-                );
-                let before_ref = circuit_before_kak
+                pass_config.insert("score_after_kak".to_string(), serde_json::json!(true));
+                if let Some(stats) = lowered.kak_stats.as_ref() {
+                    pass_config.insert(
+                        "blocks_examined".to_string(),
+                        serde_json::json!(stats.blocks_examined),
+                    );
+                    pass_config.insert(
+                        "blocks_resynthesized".to_string(),
+                        serde_json::json!(stats.blocks_resynthesized),
+                    );
+                    pass_config.insert("cx_before".to_string(), serde_json::json!(stats.cx_before));
+                    pass_config.insert("cx_after".to_string(), serde_json::json!(stats.cx_after));
+                }
+                let before_ref = lowered
+                    .circuit_before_kak
                     .as_ref()
                     .expect("captured when diagnostics enabled");
                 Some(build_ran_pass_report(
@@ -614,28 +744,145 @@ impl CompilerPipeline {
                     0,
                     pass_config,
                     before_ref,
-                    &final_phys_circuit,
-                    duration_ms,
+                    &lowered.circuit,
+                    lowered.kak_duration_ms,
                     vec![],
                     PassVerification::not_run(),
                     &self.config.diagnostics,
                 ))
             } else {
                 None
-            }
-        } else if self.config.diagnostics.enabled {
-            let mut pass_config = BTreeMap::new();
-            pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(false));
-            Some(build_skipped_pass_report(
-                "kak_resynthesis",
-                "KAK Two-Qubit Block Resynthesis",
-                0,
-                pass_config,
-                Some(&final_phys_circuit),
-                &self.config.diagnostics,
-            ))
+            };
+            (
+                lowered.circuit,
+                lowered.directions_examined,
+                lowered.directions_corrected,
+                lowered.post_trans_report,
+                diag,
+            )
         } else {
-            None
+            let mut phys = routed_circuit;
+            let (dir_exam, dir_corr) = if self.config.translation.enable_direction_correction {
+                let corrector = TwoQubitDirectionCorrector::new(target.clone());
+                corrector.correct_circuit_in_place_if_needed(&mut phys)?
+            } else {
+                (0, 0)
+            };
+
+            let post_rep = if self.config.translation.enable_final_lowering {
+                let phys_engine = BasisTranslationEngine::new(target.clone())
+                    .with_max_depth(self.config.translation.max_depth)
+                    .with_verify_equivalence(self.config.translation.verify_local_equivalence);
+                phys_engine.translate_circuit_in_place_if_needed(&mut phys)?
+            } else {
+                None
+            };
+            cleanup_consecutive_rotations(&mut phys)?;
+
+            if self.config.verify_each_stage {
+                phys.validate().map_err(|e| {
+                    CompilerError::InvalidInput(format!(
+                        "graph invalid after post-routing translation: {e}"
+                    ))
+                })?;
+            }
+
+            // 4.5 Post-Routing KAK Two-Qubit Block Consolidation (ADR-0007)
+            let diag = if self.config.kak_resynthesis {
+                let kak_start = if self.config.diagnostics.enabled {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                let circuit_before_kak = if self.config.diagnostics.enabled {
+                    Some(phys.clone())
+                } else {
+                    None
+                };
+
+                let kak_cfg = KakResynthesisConfig {
+                    symbol_env: self.config.optimization.symbol_env.clone(),
+                    ..Default::default()
+                };
+                let kak_stats = KakResynthesisPass::with_config(kak_cfg)
+                    .run(&mut phys, target)
+                    .map_err(|reason| CompilerError::Optimization {
+                        source: Box::new(OptimizerError::PassExecution {
+                            pass_id: PassId::new("kak_resynthesis"),
+                            reason,
+                        }),
+                        diagnostics: opt_context.diagnostic_reports().to_vec(),
+                    })?;
+
+                cleanup_native_single_qubit_chains(
+                    &mut phys,
+                    target,
+                    &self.config.optimization.symbol_env,
+                )?;
+                cleanup_consecutive_rotations(&mut phys)?;
+
+                if self.config.verify_each_stage {
+                    phys.validate().map_err(|e| {
+                        CompilerError::InvalidInput(format!(
+                            "graph invalid after Stage 4.5 KAK resynthesis: {e}"
+                        ))
+                    })?;
+                }
+
+                let duration_ms = kak_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
+                if self.config.diagnostics.enabled {
+                    let mut pass_config = BTreeMap::new();
+                    pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(true));
+                    pass_config.insert(
+                        "blocks_examined".to_string(),
+                        serde_json::json!(kak_stats.blocks_examined),
+                    );
+                    pass_config.insert(
+                        "blocks_resynthesized".to_string(),
+                        serde_json::json!(kak_stats.blocks_resynthesized),
+                    );
+                    pass_config.insert(
+                        "cx_before".to_string(),
+                        serde_json::json!(kak_stats.cx_before),
+                    );
+                    pass_config.insert(
+                        "cx_after".to_string(),
+                        serde_json::json!(kak_stats.cx_after),
+                    );
+                    let before_ref = circuit_before_kak
+                        .as_ref()
+                        .expect("captured when diagnostics enabled");
+                    Some(build_ran_pass_report(
+                        "kak_resynthesis",
+                        "KAK Two-Qubit Block Resynthesis",
+                        0,
+                        pass_config,
+                        before_ref,
+                        &phys,
+                        duration_ms,
+                        vec![],
+                        PassVerification::not_run(),
+                        &self.config.diagnostics,
+                    ))
+                } else {
+                    None
+                }
+            } else if self.config.diagnostics.enabled {
+                let mut pass_config = BTreeMap::new();
+                pass_config.insert("kak_resynthesis".to_string(), serde_json::json!(false));
+                Some(build_skipped_pass_report(
+                    "kak_resynthesis",
+                    "KAK Two-Qubit Block Resynthesis",
+                    0,
+                    pass_config,
+                    Some(&phys),
+                    &self.config.diagnostics,
+                ))
+            } else {
+                None
+            };
+
+            (phys, dir_exam, dir_corr, post_rep, diag)
         };
 
         // --------------------------------------------------------------------
@@ -1018,6 +1265,118 @@ impl CompilerPipeline {
             pass_diagnostics,
         })
     }
+
+    /// Runs Stage 4 lowering + Stage 4.5 KAK consolidation + compact native-1Q fusion +
+    /// Stage 5 legality validation on an isolated candidate physical circuit.
+    fn lower_and_resynthesize_candidate(
+        &self,
+        mut phys: Circuit,
+        target: &Target,
+        capture_diagnostics: bool,
+        opt_diagnostics: &[PassDiagnosticReport],
+    ) -> Result<LoweredCandidate, CompilerError> {
+        let (directions_examined, directions_corrected) =
+            if self.config.translation.enable_direction_correction {
+                let corrector = TwoQubitDirectionCorrector::new(target.clone());
+                corrector.correct_circuit_in_place_if_needed(&mut phys)?
+            } else {
+                (0, 0)
+            };
+
+        let post_trans_report = if self.config.translation.enable_final_lowering {
+            let phys_engine = BasisTranslationEngine::new(target.clone())
+                .with_max_depth(self.config.translation.max_depth)
+                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
+            phys_engine.translate_circuit_in_place_if_needed(&mut phys)?
+        } else {
+            None
+        };
+        cleanup_consecutive_rotations(&mut phys)?;
+
+        let kak_start = if capture_diagnostics {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let circuit_before_kak = if capture_diagnostics {
+            Some(phys.clone())
+        } else {
+            None
+        };
+
+        let kak_cfg = KakResynthesisConfig {
+            symbol_env: self.config.optimization.symbol_env.clone(),
+            ..Default::default()
+        };
+        let kak_stats = KakResynthesisPass::with_config(kak_cfg)
+            .run(&mut phys, target)
+            .map_err(|reason| CompilerError::Optimization {
+                source: Box::new(OptimizerError::PassExecution {
+                    pass_id: PassId::new("kak_resynthesis"),
+                    reason,
+                }),
+                diagnostics: opt_diagnostics.to_vec(),
+            })?;
+
+        cleanup_native_single_qubit_chains(
+            &mut phys,
+            target,
+            &self.config.optimization.symbol_env,
+        )?;
+        cleanup_consecutive_rotations(&mut phys)?;
+
+        let kak_duration_ms = kak_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
+        let legality_report =
+            TargetLegalityValidator::new(target.clone()).validate_circuit(&phys)?;
+
+        let post_kak_2q_count = phys
+            .graph
+            .nodes()
+            .filter(|n| matches!(&n.operation, Operation::Gate { qubits, .. } if qubits.len() == 2))
+            .count();
+        let post_kak_depth = CircuitMetrics::compute(&phys).circuit_depth;
+        let post_kak_total_gates = phys.num_operations();
+
+        Ok(LoweredCandidate {
+            circuit: phys,
+            directions_examined,
+            directions_corrected,
+            post_trans_report,
+            kak_stats: Some(kak_stats),
+            circuit_before_kak,
+            kak_duration_ms,
+            legality_report,
+            post_kak_2q_count,
+            post_kak_depth,
+            post_kak_total_gates,
+        })
+    }
+}
+
+struct PostKakWorkItem {
+    pre_rank: usize,
+    candidate_id: String,
+    circuit: Circuit,
+    layout: crate::routing::layout::CircuitLayout,
+    placement_strategy: String,
+    swaps_inserted: usize,
+    original_operations: usize,
+    routed_operations: usize,
+    metrics: crate::routing::metrics::RoutingMetrics,
+}
+
+struct LoweredCandidate {
+    circuit: Circuit,
+    directions_examined: usize,
+    directions_corrected: usize,
+    post_trans_report: Option<crate::translation::TranslationReport>,
+    kak_stats: Option<KakResynthesisStats>,
+    circuit_before_kak: Option<Circuit>,
+    kak_duration_ms: Option<f64>,
+    legality_report: crate::target::legality::TargetLegalityReport,
+    post_kak_2q_count: usize,
+    post_kak_depth: usize,
+    post_kak_total_gates: usize,
 }
 
 /// Helper deriving a pre-routing basis target with relaxed AllToAll connectivity.

@@ -17,3 +17,6 @@ mod qft_showcase;
 
 #[path = "compiler/acceptance.rs"]
 mod acceptance;
+
+#[path = "compiler/post_kak_scoring.rs"]
+mod post_kak_scoring;

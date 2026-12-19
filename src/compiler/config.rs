@@ -132,6 +132,10 @@ pub struct CompilerConfig {
     pub vf2_post_layout: bool,
     /// Recursive DFS call limit for bounded VF2 subgraph isomorphism queries (default: `50_000`).
     pub vf2_call_limit: usize,
+    /// Whether multi-candidate routing scores the top-K candidates *after* Stage 4/4.5 KAK consolidation (default: false).
+    pub score_after_kak: bool,
+    /// Number of pre-KAK eligible candidates evaluated when `score_after_kak` is enabled (default: `4`, must be `>= 1`).
+    pub post_kak_top_k: usize,
     /// Optional worker thread count for threshold-gated parallel placement and routing.
     ///
     /// - `None` (default): automatic (uses Rayon's default global pool when compiled with `parallel`).
@@ -160,6 +164,8 @@ impl Default for CompilerConfig {
             use_vf2_layout: false,
             vf2_post_layout: false,
             vf2_call_limit: DEFAULT_VF2_CALL_LIMIT,
+            score_after_kak: false,
+            post_kak_top_k: 4,
             threads: None,
             diagnostics: PassDiagnosticConfig::default(),
         }
@@ -299,6 +305,18 @@ impl CompilerConfig {
     /// Configures the recursive DFS call limit for bounded VF2 queries.
     pub fn with_vf2_call_limit(mut self, call_limit: usize) -> Self {
         self.vf2_call_limit = call_limit;
+        self
+    }
+
+    /// Configures whether multi-candidate routing re-ranks the top-K candidates after KAK resynthesis.
+    pub fn with_score_after_kak(mut self, enabled: bool) -> Self {
+        self.score_after_kak = enabled;
+        self
+    }
+
+    /// Configures how many pre-KAK eligible candidates are evaluated when `score_after_kak` is enabled.
+    pub fn with_post_kak_top_k(mut self, top_k: usize) -> Self {
+        self.post_kak_top_k = top_k;
         self
     }
 
