@@ -34,8 +34,11 @@ pub use layout_map::{Layout, LayoutError, LayoutMap, LogicalQubitId};
 pub use metrics::RoutingMetrics;
 pub use modular::{
     slice_circuit, slice_circuit_with_pair_capacity, solve_hungarian, solve_hungarian_f64,
-    CircuitSlice, HqaConfig, HqaCostModel, HqaPartitioner, InterCoreTransfer, ModularPartitionPlan,
-    ModularRoutingError, SliceAssignment,
+    verify_modular_equivalence, verify_modular_routing_invariants, CircuitSlice, FgpRoeeConfig,
+    FgpRoeePartitioner, HqaConfig, HqaCostModel, HqaPartitioner, InterCoreLinkTransfer,
+    InterCoreTransfer, ModularPartitionPlan, ModularPartitionerChoice, ModularRoutedCircuit,
+    ModularRouter, ModularRoutingConfig, ModularRoutingError, ModularRoutingReport,
+    SliceAssignment,
 };
 pub use parallel::run_in_thread_pool;
 pub use pathfinding::{are_physical_neighbors, find_shortest_path, path_length, RoutingError};

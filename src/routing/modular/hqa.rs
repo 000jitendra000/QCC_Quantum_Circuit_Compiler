@@ -113,21 +113,21 @@ impl HqaConfig {
 }
 
 /// Precomputed all-pairs distances over the modular core graph.
-struct CoreDistances {
-    core_ids: Vec<CoreId>,
-    capacities: Vec<usize>,
+pub(crate) struct CoreDistances {
+    pub(crate) core_ids: Vec<CoreId>,
+    pub(crate) capacities: Vec<usize>,
     /// Fixed-point `i64` migration cost used inside the exact Hungarian solver.
-    cost_i64: Vec<Vec<i64>>,
+    pub(crate) cost_i64: Vec<Vec<i64>>,
     /// Hop count along the selected shortest path (`cost_model`-dependent).
-    hops: Vec<Vec<usize>>,
+    pub(crate) hops: Vec<Vec<usize>>,
     /// Total latency in nanoseconds along the selected shortest path (`None` if unknown).
-    latency_ns: Vec<Vec<Option<f64>>>,
+    pub(crate) latency_ns: Vec<Vec<Option<f64>>>,
     /// Unit scale factor converting 1 logical cost unit (1 hop or 1 ns) to `i64` fixed-point.
-    unit_scale: f64,
+    pub(crate) unit_scale: f64,
 }
 
 impl CoreDistances {
-    fn build(
+    pub(crate) fn build(
         modular: &ModularTopology,
         cost_model: HqaCostModel,
     ) -> Result<Self, ModularRoutingError> {
@@ -269,22 +269,22 @@ impl CoreDistances {
     }
 
     #[inline]
-    fn num_cores(&self) -> usize {
+    pub(crate) fn num_cores(&self) -> usize {
         self.core_ids.len()
     }
 
     #[inline]
-    fn total_compute_capacity(&self) -> usize {
+    pub(crate) fn total_compute_capacity(&self) -> usize {
         self.capacities.iter().sum()
     }
 
     #[inline]
-    fn total_pair_capacity(&self) -> usize {
+    pub(crate) fn total_pair_capacity(&self) -> usize {
         self.capacities.iter().map(|&c| c / 2).sum()
     }
 
     #[inline]
-    fn max_core_capacity(&self) -> usize {
+    pub(crate) fn max_core_capacity(&self) -> usize {
         self.capacities.iter().copied().max().unwrap_or(0)
     }
 }
@@ -454,7 +454,7 @@ impl HqaPartitioner {
 }
 
 /// Computes an affinity-ordered initial placement respecting compute capacities.
-fn build_initial_assignment(
+pub(crate) fn build_initial_assignment(
     num_logical: usize,
     slices: &[CircuitSlice],
     dists: &CoreDistances,
@@ -573,7 +573,7 @@ fn lookahead_cost_i64(
 
 /// Runs exact Hungarian assignment for a single slice while guaranteeing feasibility,
 /// capacity compliance, and 2Q co-location.
-fn assign_slice(
+pub(crate) fn assign_slice(
     slice_idx: usize,
     slices: &[CircuitSlice],
     prev_owner: &[usize],

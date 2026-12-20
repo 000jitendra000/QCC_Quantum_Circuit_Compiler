@@ -5,6 +5,8 @@
 //! deterministic (`Vec` / `BTreeMap` / `BTreeSet`), and honor the Explicit Unknown Principle
 //! (`Option<f64>` link latencies are never coerced to `0.0`).
 
+pub mod co_router;
+pub mod fgp_roee;
 pub mod hqa;
 pub mod hungarian;
 pub mod slicer;
@@ -14,6 +16,12 @@ use thiserror::Error;
 use crate::target::error::TargetError;
 use crate::target::modular::{CoreId, LinkId};
 
+pub use co_router::{
+    verify_modular_equivalence, verify_modular_routing_invariants, InterCoreLinkTransfer,
+    ModularPartitionerChoice, ModularRoutedCircuit, ModularRouter, ModularRoutingConfig,
+    ModularRoutingReport,
+};
+pub use fgp_roee::{FgpRoeeConfig, FgpRoeePartitioner};
 pub use hqa::{HqaConfig, HqaCostModel, HqaPartitioner};
 pub use hungarian::{solve_hungarian, solve_hungarian_f64};
 pub use slicer::{
