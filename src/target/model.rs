@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH;
 use crate::target::calibration::{Provenance, TargetCalibration};
 use crate::target::connectivity::{CouplingGraph, Directionality};
 use crate::target::error::TargetError;
@@ -15,6 +16,52 @@ use crate::target::operation::{PhysicalQubitId, TargetOpId, TargetOperationDescr
 use crate::target::resources::{ResourceConflict, ResourceModel, ResourceRequirement};
 use crate::target::synthesis_basis::SingleQubitBasis;
 use crate::target::timing::{OperationDuration, TimingModel};
+
+/// Explicit dynamic circuit execution capabilities declared by a hardware [`Target`].
+///
+/// Following the fail-closed discipline (`ADR-0012`), static-only targets leave
+/// [`Target::dynamic_capabilities`] as `None` (all dynamic control-flow constructs disabled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DynamicCapabilities {
+    /// Whether mid-circuit measurements are permitted.
+    #[serde(default)]
+    pub mid_circuit_measurement: bool,
+    /// Whether mid-circuit resets are permitted.
+    #[serde(default)]
+    pub reset: bool,
+    /// Whether structured `if` / `else` branches are supported.
+    #[serde(default)]
+    pub if_else: bool,
+    /// Whether structured `while` loops are supported.
+    #[serde(default)]
+    pub while_loop: bool,
+    /// Whether structured `switch` / `case` branches are supported.
+    #[serde(default)]
+    pub switch_case: bool,
+    /// Maximum permitted nesting depth for dynamic control-flow regions (`1..=MAX_CONTROL_FLOW_DEPTH`).
+    #[serde(default)]
+    pub max_nesting_depth: usize,
+}
+
+impl DynamicCapabilities {
+    /// Returns capabilities enabling all dynamic constructs up to [`MAX_CONTROL_FLOW_DEPTH`].
+    pub const fn all_enabled() -> Self {
+        Self {
+            mid_circuit_measurement: true,
+            reset: true,
+            if_else: true,
+            while_loop: true,
+            switch_case: true,
+            max_nesting_depth: MAX_CONTROL_FLOW_DEPTH,
+        }
+    }
+
+    /// Returns `true` if at least one structured control-flow construct is enabled.
+    #[inline]
+    pub const fn supports_control_flow(&self) -> bool {
+        self.if_else || self.while_loop || self.switch_case
+    }
+}
 
 /// Authoritative provider-neutral description of a quantum hardware device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +84,9 @@ pub struct Target {
     /// Optional hardware resource and concurrency model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceModel>,
+    /// Optional dynamic circuit execution capabilities (`None` = static-only, fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_capabilities: Option<DynamicCapabilities>,
 }
 
 impl Target {
@@ -50,7 +100,42 @@ impl Target {
             provenance: None,
             timing: None,
             resources: None,
+            dynamic_capabilities: None,
         }
+    }
+
+    /// Sets explicit dynamic circuit capabilities on this target.
+    pub fn with_dynamic_capabilities(mut self, capabilities: DynamicCapabilities) -> Self {
+        self.dynamic_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Returns declared dynamic capabilities, if any.
+    #[inline]
+    pub fn dynamic_capabilities(&self) -> Option<&DynamicCapabilities> {
+        self.dynamic_capabilities.as_ref()
+    }
+
+    /// Returns `true` if the target supports any structured dynamic control-flow construct.
+    #[inline]
+    pub fn supports_control_flow(&self) -> bool {
+        self.dynamic_capabilities
+            .as_ref()
+            .is_some_and(DynamicCapabilities::supports_control_flow)
+    }
+
+    /// Returns `true` if the target supports mid-circuit measurement.
+    #[inline]
+    pub fn supports_mid_circuit_measurement(&self) -> bool {
+        self.dynamic_capabilities
+            .as_ref()
+            .is_some_and(|c| c.mid_circuit_measurement)
+    }
+
+    /// Returns `true` if the target supports mid-circuit reset.
+    #[inline]
+    pub fn supports_dynamic_reset(&self) -> bool {
+        self.dynamic_capabilities.as_ref().is_some_and(|c| c.reset)
     }
 
     /// Returns a new fluent builder for constructing a [`Target`].
@@ -310,6 +395,7 @@ pub struct TargetBuilder {
     provenance: Option<Provenance>,
     timing: Option<TimingModel>,
     resources: Option<ResourceModel>,
+    dynamic_capabilities: Option<DynamicCapabilities>,
 }
 
 impl TargetBuilder {
@@ -323,6 +409,7 @@ impl TargetBuilder {
             provenance: None,
             timing: None,
             resources: None,
+            dynamic_capabilities: None,
         }
     }
 
@@ -356,6 +443,12 @@ impl TargetBuilder {
         self
     }
 
+    /// Sets explicit dynamic circuit execution capabilities.
+    pub fn dynamic_capabilities(mut self, capabilities: DynamicCapabilities) -> Self {
+        self.dynamic_capabilities = Some(capabilities);
+        self
+    }
+
     /// Builds and validates the [`Target`].
     pub fn build(self) -> Result<Target, TargetError> {
         let target = Target {
@@ -366,6 +459,7 @@ impl TargetBuilder {
             provenance: self.provenance,
             timing: self.timing,
             resources: self.resources,
+            dynamic_capabilities: self.dynamic_capabilities,
         };
         target.validate()?;
         Ok(target)

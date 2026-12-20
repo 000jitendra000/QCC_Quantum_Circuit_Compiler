@@ -21,6 +21,12 @@ pub enum AstStatement {
     Barrier(AstBarrier),
     /// Explicit circuit global phase directive (`gphase(expr);`).
     GlobalPhase(AstGlobalPhase),
+    /// Dynamic conditional branch (`if (cond) { ... } [else { ... }]`).
+    IfElse(AstIfElse),
+    /// Dynamic condition-controlled loop (`while (cond) { ... }`).
+    WhileLoop(AstWhileLoop),
+    /// Dynamic multi-way switch statement (`switch (reg) { case k { ... } [default { ... }] }`).
+    SwitchCase(AstSwitchCase),
     /// An unsupported construct preserved for diagnostics and error recovery.
     Unsupported(AstUnsupported),
 }
@@ -35,6 +41,9 @@ impl AstStatement {
             Self::Reset(s) => s.span(),
             Self::Barrier(s) => s.span(),
             Self::GlobalPhase(s) => s.span(),
+            Self::IfElse(s) => s.span(),
+            Self::WhileLoop(s) => s.span(),
+            Self::SwitchCase(s) => s.span(),
             Self::Unsupported(s) => s.span(),
         }
     }
@@ -79,6 +88,156 @@ impl AstStatement {
     #[inline]
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported(_))
+    }
+
+    /// Returns `true` if this statement is a dynamic `if`/`else` branch.
+    #[inline]
+    pub fn is_if_else(&self) -> bool {
+        matches!(self, Self::IfElse(_))
+    }
+
+    /// Returns `true` if this statement is a dynamic `while` loop.
+    #[inline]
+    pub fn is_while_loop(&self) -> bool {
+        matches!(self, Self::WhileLoop(_))
+    }
+
+    /// Returns `true` if this statement is a dynamic `switch`/`case` branch.
+    #[inline]
+    pub fn is_switch_case(&self) -> bool {
+        matches!(self, Self::SwitchCase(_))
+    }
+}
+
+/// Classical boolean predicate AST node for `if` and `while` conditions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AstCondition {
+    /// Bare classical bit truth test (`c[i]` or scalar `c`).
+    BitRef(AstBitRef),
+    /// Equality comparison against a boolean/integer literal (`c[i] == true` / `c[i] == 1`).
+    BitEquals {
+        /// Referenced classical bit.
+        bit: AstBitRef,
+        /// Expected boolean truth value.
+        expected: bool,
+        /// Source span of the comparison.
+        span: SourceSpan,
+    },
+    /// Little-endian unsigned register equality (`c == k`).
+    RegisterEquals {
+        /// Referenced classical register name.
+        register: String,
+        /// Expected unsigned integer value.
+        value: u64,
+        /// Source span of the comparison.
+        span: SourceSpan,
+    },
+    /// Little-endian unsigned register inequality (`c != k`).
+    RegisterNotEquals {
+        /// Referenced classical register name.
+        register: String,
+        /// Excluded unsigned integer value.
+        value: u64,
+        /// Source span of the comparison.
+        span: SourceSpan,
+    },
+    /// Logical negation (`!cond`).
+    Not(Box<AstCondition>, SourceSpan),
+    /// Logical conjunction (`lhs && rhs`).
+    And(Box<AstCondition>, Box<AstCondition>, SourceSpan),
+    /// Logical disjunction (`lhs || rhs`).
+    Or(Box<AstCondition>, Box<AstCondition>, SourceSpan),
+    /// Logical exclusive-OR (`lhs ^ rhs`).
+    Xor(Box<AstCondition>, Box<AstCondition>, SourceSpan),
+}
+
+impl AstCondition {
+    /// Returns the source span covering this condition expression.
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::BitRef(b) => b.span,
+            Self::BitEquals { span, .. }
+            | Self::RegisterEquals { span, .. }
+            | Self::RegisterNotEquals { span, .. }
+            | Self::Not(_, span)
+            | Self::And(_, _, span)
+            | Self::Or(_, _, span)
+            | Self::Xor(_, _, span) => *span,
+        }
+    }
+}
+
+/// One labeled arm inside an [`AstSwitchCase`] statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AstSwitchCaseArm {
+    /// Non-empty list of unsigned integer case labels matching this arm.
+    pub labels: Vec<u64>,
+    /// Ordered statements in this arm body.
+    pub body: Vec<AstStatement>,
+    /// Source span of this case arm.
+    pub span: SourceSpan,
+}
+
+/// Dynamic conditional statement (`if (cond) <body|stmt> [else <body|stmt>]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AstIfElse {
+    /// Runtime classical condition.
+    pub condition: AstCondition,
+    /// Statements executed when `condition` evaluates to `true`.
+    pub then_body: Vec<AstStatement>,
+    /// Optional statements executed when `condition` evaluates to `false`.
+    pub else_body: Option<Vec<AstStatement>>,
+    /// Source span covering the full `if`/`else` statement.
+    pub span: SourceSpan,
+}
+
+impl AstIfElse {
+    /// Returns the source span of this `if`/`else` statement.
+    #[inline]
+    pub fn span(&self) -> SourceSpan {
+        self.span
+    }
+}
+
+/// Dynamic loop statement (`while (cond) { ... }`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AstWhileLoop {
+    /// Runtime loop continuation condition.
+    pub condition: AstCondition,
+    /// Statements executed while `condition` evaluates to `true`.
+    pub body: Vec<AstStatement>,
+    /// Source span covering the full `while` statement.
+    pub span: SourceSpan,
+}
+
+impl AstWhileLoop {
+    /// Returns the source span of this `while` statement.
+    #[inline]
+    pub fn span(&self) -> SourceSpan {
+        self.span
+    }
+}
+
+/// Dynamic multi-way branch statement (`switch (reg) { case k1, k2 { ... } [default { ... }] }`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AstSwitchCase {
+    /// Name of the switched classical register (LSB-first unsigned value).
+    pub register: String,
+    /// Source span of the register identifier.
+    pub register_span: SourceSpan,
+    /// Ordered labeled case arms.
+    pub cases: Vec<AstSwitchCaseArm>,
+    /// Optional fallback `default` arm statements.
+    pub default_body: Option<Vec<AstStatement>>,
+    /// Source span covering the full `switch` statement.
+    pub span: SourceSpan,
+}
+
+impl AstSwitchCase {
+    /// Returns the source span of this `switch` statement.
+    #[inline]
+    pub fn span(&self) -> SourceSpan {
+        self.span
     }
 }
 

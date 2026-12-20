@@ -20,8 +20,9 @@ pub use declaration::{AstRegisterDecl, AstRegisterKind};
 pub use expression::{AstExprKind, AstExpression};
 pub use program::{AstInclude, AstProgram, AstVersion};
 pub use statement::{
-    AstBarrier, AstBitRef, AstGateCall, AstGlobalPhase, AstMeasure, AstQubitRef, AstReset,
-    AstStatement, AstUnsupported,
+    AstBarrier, AstBitRef, AstCondition, AstGateCall, AstGlobalPhase, AstIfElse, AstMeasure,
+    AstQubitRef, AstReset, AstStatement, AstSwitchCase, AstSwitchCaseArm, AstUnsupported,
+    AstWhileLoop,
 };
 
 use std::fmt::Write;
@@ -98,6 +99,40 @@ fn format_statement(out: &mut String, stmt: &AstStatement, indent: usize) {
         AstStatement::GlobalPhase(gp) => {
             let _ = writeln!(out, "{pad}GlobalPhase [{}]", gp.span);
             let _ = writeln!(out, "{pad}  Angle: {} [{}]", gp.angle, gp.angle.span);
+        }
+        AstStatement::IfElse(stmt) => {
+            let _ = writeln!(out, "{pad}IfElse [{}]", stmt.span);
+            let _ = writeln!(out, "{pad}  Then:");
+            for s in &stmt.then_body {
+                format_statement(out, s, indent + 4);
+            }
+            if let Some(else_body) = &stmt.else_body {
+                let _ = writeln!(out, "{pad}  Else:");
+                for s in else_body {
+                    format_statement(out, s, indent + 4);
+                }
+            }
+        }
+        AstStatement::WhileLoop(stmt) => {
+            let _ = writeln!(out, "{pad}WhileLoop [{}]", stmt.span);
+            for s in &stmt.body {
+                format_statement(out, s, indent + 2);
+            }
+        }
+        AstStatement::SwitchCase(stmt) => {
+            let _ = writeln!(out, "{pad}SwitchCase: {} [{}]", stmt.register, stmt.span);
+            for arm in &stmt.cases {
+                let _ = writeln!(out, "{pad}  Case {:?} [{}]", arm.labels, arm.span);
+                for s in &arm.body {
+                    format_statement(out, s, indent + 4);
+                }
+            }
+            if let Some(default_body) = &stmt.default_body {
+                let _ = writeln!(out, "{pad}  Default:");
+                for s in default_body {
+                    format_statement(out, s, indent + 4);
+                }
+            }
         }
         AstStatement::Unsupported(u) => {
             let _ = writeln!(

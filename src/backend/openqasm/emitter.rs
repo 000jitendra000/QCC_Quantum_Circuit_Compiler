@@ -4,9 +4,11 @@ use crate::backend::openqasm::errors::OpenQasmError;
 use crate::backend::openqasm::format::{
     format_bit_ref, format_parameter_expr, format_qubit_ref, is_valid_identifier, is_zero_parameter,
 };
-use crate::ir::circuit::Circuit;
+use crate::ir::circuit::{Circuit, ClassicalRegister};
+use crate::ir::control_flow::{ClassicalCondition, ControlFlowOp};
 use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
+use crate::ir::wire::ClassicalBitId;
 
 /// Policy controlling how circuit-level global phase is exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -119,19 +121,10 @@ impl OpenQasmEmitter {
         // 4. Deterministic topological traversal order
         let order = circuit.graph.deterministic_topological_order()?;
 
-        // 5. Scan for standard gate usage and optional `rzz` preamble definition
+        // 5. Scan for standard gate usage and optional `rzz` preamble definition (recursively)
         let mut has_gates = false;
         let mut has_rzz = false;
-        for &op_id in &order {
-            if let Some(node) = circuit.graph.get_node(op_id) {
-                if let Operation::Gate { gate_name, .. } = &node.operation {
-                    has_gates = true;
-                    if gate_name.eq_ignore_ascii_case("rzz") {
-                        has_rzz = true;
-                    }
-                }
-            }
-        }
+        Self::scan_gate_usage(circuit, &order, &mut has_gates, &mut has_rzz);
 
         let emit_stdgates = match self.options.include_stdgates {
             Some(explicit) => explicit,
@@ -203,7 +196,127 @@ impl OpenQasmEmitter {
         }
 
         // Operation Emission
-        for &op_id in &order {
+        self.emit_operations(circuit, &order, 0, &mut out)?;
+
+        Ok(out)
+    }
+
+    fn scan_gate_usage(
+        circuit: &Circuit,
+        order: &[OperationId],
+        has_gates: &mut bool,
+        has_rzz: &mut bool,
+    ) {
+        for &op_id in order {
+            if let Some(node) = circuit.graph.get_node(op_id) {
+                match &node.operation {
+                    Operation::Gate { gate_name, .. } => {
+                        *has_gates = true;
+                        if gate_name.eq_ignore_ascii_case("rzz") {
+                            *has_rzz = true;
+                        }
+                    }
+                    Operation::ControlFlow { op, .. } => {
+                        for body in op.immediate_bodies() {
+                            if let Ok(sub_order) = body.graph.deterministic_topological_order() {
+                                Self::scan_gate_usage(body, &sub_order, has_gates, has_rzz);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn match_classical_register<'a>(
+        bits: &[ClassicalBitId],
+        registers: &'a [ClassicalRegister],
+    ) -> Option<&'a ClassicalRegister> {
+        registers.iter().find(|reg| {
+            reg.size == bits.len()
+                && bits
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| b.0 == reg.start_bit + i)
+        })
+    }
+
+    fn format_condition(
+        cond: &ClassicalCondition,
+        registers: &[ClassicalRegister],
+    ) -> Result<String, OpenQasmError> {
+        match cond {
+            ClassicalCondition::BitEquals { bit, expected } => {
+                let b = format_bit_ref(*bit, registers)?;
+                Ok(format!("{b} == {expected}"))
+            }
+            ClassicalCondition::RegisterEquals { bits, value } => {
+                if let Some(reg) = Self::match_classical_register(bits, registers) {
+                    if !is_valid_identifier(&reg.name) {
+                        return Err(OpenQasmError::InvalidIdentifier {
+                            identifier: reg.name.clone(),
+                        });
+                    }
+                    Ok(format!("{} == {value}", reg.name))
+                } else {
+                    let mut parts = Vec::with_capacity(bits.len());
+                    for (i, &bit) in bits.iter().enumerate() {
+                        let b = format_bit_ref(bit, registers)?;
+                        let expected = ((value >> i) & 1) == 1;
+                        parts.push(format!("{b} == {expected}"));
+                    }
+                    Ok(parts.join(" && "))
+                }
+            }
+            ClassicalCondition::RegisterNotEquals { bits, value } => {
+                if let Some(reg) = Self::match_classical_register(bits, registers) {
+                    if !is_valid_identifier(&reg.name) {
+                        return Err(OpenQasmError::InvalidIdentifier {
+                            identifier: reg.name.clone(),
+                        });
+                    }
+                    Ok(format!("{} != {value}", reg.name))
+                } else {
+                    let mut parts = Vec::with_capacity(bits.len());
+                    for (i, &bit) in bits.iter().enumerate() {
+                        let b = format_bit_ref(bit, registers)?;
+                        let expected = ((value >> i) & 1) == 1;
+                        parts.push(format!("{b} == {expected}"));
+                    }
+                    Ok(format!("!({})", parts.join(" && ")))
+                }
+            }
+            ClassicalCondition::Not(inner) => {
+                Ok(format!("!({})", Self::format_condition(inner, registers)?))
+            }
+            ClassicalCondition::And(a, b) => Ok(format!(
+                "({} && {})",
+                Self::format_condition(a, registers)?,
+                Self::format_condition(b, registers)?
+            )),
+            ClassicalCondition::Or(a, b) => Ok(format!(
+                "({} || {})",
+                Self::format_condition(a, registers)?,
+                Self::format_condition(b, registers)?
+            )),
+            ClassicalCondition::Xor(a, b) => Ok(format!(
+                "({} ^ {})",
+                Self::format_condition(a, registers)?,
+                Self::format_condition(b, registers)?
+            )),
+        }
+    }
+
+    fn emit_operations(
+        &self,
+        circuit: &Circuit,
+        order: &[OperationId],
+        indent: usize,
+        out: &mut String,
+    ) -> Result<(), OpenQasmError> {
+        let pad = "  ".repeat(indent);
+        for &op_id in order {
             let node = circuit.graph.get_node(op_id).ok_or(OpenQasmError::Ir(
                 crate::ir::error::IrError::UnknownOperation { id: op_id },
             ))?;
@@ -230,14 +343,14 @@ impl OpenQasmEmitter {
                     let q_str = q_refs.join(", ");
 
                     if parameters.is_empty() {
-                        out.push_str(&format!("{lower_name} {q_str};\n"));
+                        out.push_str(&format!("{pad}{lower_name} {q_str};\n"));
                     } else {
                         let p_strs = parameters
                             .iter()
                             .map(format_parameter_expr)
                             .collect::<Result<Vec<_>, _>>()?;
                         let p_str = p_strs.join(", ");
-                        out.push_str(&format!("{lower_name}({p_str}) {q_str};\n"));
+                        out.push_str(&format!("{pad}{lower_name}({p_str}) {q_str};\n"));
                     }
                 }
                 Operation::Measure { qubit, destination } => {
@@ -245,27 +358,27 @@ impl OpenQasmEmitter {
                     let c_ref = format_bit_ref(*destination, &circuit.classical_registers)?;
                     match self.options.measurement_syntax {
                         MeasurementSyntax::Assignment => {
-                            out.push_str(&format!("{c_ref} = measure {q_ref};\n"));
+                            out.push_str(&format!("{pad}{c_ref} = measure {q_ref};\n"));
                         }
                         MeasurementSyntax::Arrow => {
-                            out.push_str(&format!("measure {q_ref} -> {c_ref};\n"));
+                            out.push_str(&format!("{pad}measure {q_ref} -> {c_ref};\n"));
                         }
                     }
                 }
                 Operation::Reset { qubit } => {
                     let q_ref = format_qubit_ref(*qubit, &circuit.quantum_registers)?;
-                    out.push_str(&format!("reset {q_ref};\n"));
+                    out.push_str(&format!("{pad}reset {q_ref};\n"));
                 }
                 Operation::Barrier { qubits } => {
                     if qubits.is_empty() {
-                        out.push_str("barrier;\n");
+                        out.push_str(&format!("{pad}barrier;\n"));
                     } else {
                         let q_refs = qubits
                             .iter()
                             .map(|q| format_qubit_ref(*q, &circuit.quantum_registers))
                             .collect::<Result<Vec<_>, _>>()?;
                         let q_str = q_refs.join(", ");
-                        out.push_str(&format!("barrier {q_str};\n"));
+                        out.push_str(&format!("{pad}barrier {q_str};\n"));
                     }
                 }
                 Operation::Classical { name, .. } => {
@@ -286,19 +399,86 @@ impl OpenQasmEmitter {
                         ),
                     });
                 }
-                Operation::ControlFlow { op, .. } => {
-                    return Err(OpenQasmError::UnsupportedOperation {
-                        op_id: Some(op_id),
-                        operation: "control_flow".to_string(),
-                        reason: format!(
-                            "dynamic control_flow operation '{op}' cannot be emitted in static OpenQASM 3 output until Phase 111"
-                        ),
-                    });
-                }
+                Operation::ControlFlow { op, .. } => match op.as_ref() {
+                    ControlFlowOp::IfElse {
+                        condition,
+                        then_body,
+                        else_body,
+                    } => {
+                        let cond_str =
+                            Self::format_condition(condition, &circuit.classical_registers)?;
+                        let then_order = then_body.graph.deterministic_topological_order()?;
+                        out.push_str(&format!("{pad}if ({cond_str}) {{\n"));
+                        self.emit_operations(then_body, &then_order, indent + 1, out)?;
+                        if let Some(eb) = else_body {
+                            let else_order = eb.graph.deterministic_topological_order()?;
+                            out.push_str(&format!("{pad}}} else {{\n"));
+                            self.emit_operations(eb, &else_order, indent + 1, out)?;
+                        }
+                        out.push_str(&format!("{pad}}}\n"));
+                    }
+                    ControlFlowOp::WhileLoop {
+                        condition, body, ..
+                    } => {
+                        let cond_str =
+                            Self::format_condition(condition, &circuit.classical_registers)?;
+                        let body_order = body.graph.deterministic_topological_order()?;
+                        out.push_str(&format!("{pad}while ({cond_str}) {{\n"));
+                        self.emit_operations(body, &body_order, indent + 1, out)?;
+                        out.push_str(&format!("{pad}}}\n"));
+                    }
+                    ControlFlowOp::SwitchCase {
+                        register,
+                        cases,
+                        default_body,
+                    } => {
+                        let reg_name = if let Some(reg) = Self::match_classical_register(
+                            &register.bits,
+                            &circuit.classical_registers,
+                        ) {
+                            reg.name.as_str()
+                        } else {
+                            return Err(OpenQasmError::UnsupportedOperation {
+                                op_id: Some(op_id),
+                                operation: "switch".to_string(),
+                                reason: format!(
+                                    "switch register '{}' does not match any contiguous declared classical register",
+                                    register.name
+                                ),
+                            });
+                        };
+                        if !is_valid_identifier(reg_name) {
+                            return Err(OpenQasmError::InvalidIdentifier {
+                                identifier: reg_name.to_string(),
+                            });
+                        }
+                        out.push_str(&format!("{pad}switch ({reg_name}) {{\n"));
+                        let arm_pad = "  ".repeat(indent + 1);
+                        for arm in cases {
+                            let labels_str = arm
+                                .labels
+                                .iter()
+                                .map(u64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let arm_order = arm.body.graph.deterministic_topological_order()?;
+                            out.push_str(&format!("{arm_pad}case {labels_str} {{\n"));
+                            self.emit_operations(&arm.body, &arm_order, indent + 2, out)?;
+                            out.push_str(&format!("{arm_pad}}}\n"));
+                        }
+                        if let Some(db) = default_body {
+                            let db_order = db.graph.deterministic_topological_order()?;
+                            out.push_str(&format!("{arm_pad}default {{\n"));
+                            self.emit_operations(db, &db_order, indent + 2, out)?;
+                            out.push_str(&format!("{arm_pad}}}\n"));
+                        }
+                        out.push_str(&format!("{pad}}}\n"));
+                    }
+                },
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
     fn validate_gate(

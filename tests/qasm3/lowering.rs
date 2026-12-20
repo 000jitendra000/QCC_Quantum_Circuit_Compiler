@@ -923,7 +923,6 @@ c[1] = measure q[2];
 #[test]
 fn test_negative_unsupported_syntax_rejected_fail_closed() {
     let cases = [
-        ("while (c == 0) { h q[0]; }", "E0005"),
         ("for i in [0:2] { h q[i]; }", "E0005"),
         ("def my_func() { return; }", "E0005"),
         ("gate custom q { h q; }", "E0005"),

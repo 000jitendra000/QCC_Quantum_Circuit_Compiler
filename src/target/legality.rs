@@ -157,25 +157,9 @@ impl TargetLegalityValidator {
         &self,
         circuit: &Circuit,
     ) -> Result<TargetLegalityReport, TargetLegalityError> {
-        let order = circuit
-            .graph
-            .deterministic_topological_order()
-            .map_err(|e| {
-                TargetLegalityError::DagError(format!("failed to order DAG nodes: {e}"))
-            })?;
-
         let mut operations_examined = 0;
         let mut violations = Vec::new();
-
-        for id in order {
-            let Some(node) = circuit.graph.get_node(id) else {
-                continue;
-            };
-            operations_examined += 1;
-            if let Err(violation) = self.validate_node(node) {
-                violations.push(*violation);
-            }
-        }
+        self.check_circuit_recursive(circuit, 0, &mut operations_examined, &mut violations)?;
 
         let is_legal = violations.is_empty();
         Ok(TargetLegalityReport {
@@ -185,6 +169,109 @@ impl TargetLegalityValidator {
             is_legal,
             violations,
         })
+    }
+
+    fn check_circuit_recursive(
+        &self,
+        circuit: &Circuit,
+        depth: usize,
+        operations_examined: &mut usize,
+        violations: &mut Vec<TargetViolation>,
+    ) -> Result<(), TargetLegalityError> {
+        let order = circuit
+            .graph
+            .deterministic_topological_order()
+            .map_err(|e| {
+                TargetLegalityError::DagError(format!("failed to order DAG nodes: {e}"))
+            })?;
+
+        for id in order {
+            let Some(node) = circuit.graph.get_node(id) else {
+                continue;
+            };
+            *operations_examined += 1;
+            if let crate::ir::operation::Operation::ControlFlow { op, qubits } = &node.operation {
+                self.validate_control_flow_node(
+                    node.id,
+                    node.sequence_number,
+                    op,
+                    qubits,
+                    depth + 1,
+                    operations_examined,
+                    violations,
+                )?;
+            } else if let Err(violation) = self.validate_node(node) {
+                violations.push(*violation);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_control_flow_node(
+        &self,
+        id: OperationId,
+        seq: u64,
+        op: &crate::ir::control_flow::ControlFlowOp,
+        qubits: &[crate::ir::wire::QubitId],
+        next_depth: usize,
+        operations_examined: &mut usize,
+        violations: &mut Vec<TargetViolation>,
+    ) -> Result<(), TargetLegalityError> {
+        let operands: Vec<PhysicalQubitId> =
+            qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)).collect();
+        let Some(caps) = self.target.dynamic_capabilities.as_ref() else {
+            let err = LegalityError::UnsupportedOperation("control_flow".to_string());
+            violations.push(*self.make_violation(id, seq, "control_flow", operands, err));
+            return Ok(());
+        };
+
+        let construct_name = match op {
+            crate::ir::control_flow::ControlFlowOp::IfElse { .. } => {
+                if !caps.if_else {
+                    Some("control_flow.if_else")
+                } else {
+                    None
+                }
+            }
+            crate::ir::control_flow::ControlFlowOp::WhileLoop { .. } => {
+                if !caps.while_loop {
+                    Some("control_flow.while_loop")
+                } else {
+                    None
+                }
+            }
+            crate::ir::control_flow::ControlFlowOp::SwitchCase { .. } => {
+                if !caps.switch_case {
+                    Some("control_flow.switch_case")
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(name) = construct_name {
+            let err = LegalityError::UnsupportedOperation(name.to_string());
+            violations.push(*self.make_violation(id, seq, name, operands, err));
+            return Ok(());
+        }
+
+        if next_depth > caps.max_nesting_depth {
+            let err = LegalityError::UnsupportedOperation("control_flow.max_nesting_depth".into());
+            violations.push(*self.make_violation(
+                id,
+                seq,
+                "control_flow.max_nesting_depth",
+                operands,
+                err,
+            ));
+            return Ok(());
+        }
+
+        for body in op.immediate_bodies() {
+            self.check_circuit_recursive(body, next_depth, operations_examined, violations)?;
+        }
+        Ok(())
     }
 
     /// Validates a circuit, returning `Ok(report)` if legal or `Err(TargetLegalityError)` if any violation exists.
@@ -283,10 +370,26 @@ impl TargetLegalityValidator {
             return Ok(());
         }
 
-        // 2b. Fail closed on dynamic control_flow regions until Phase 111 adds Target dynamic capability.
-        if matches!(op, crate::ir::operation::Operation::ControlFlow { .. }) {
-            let err = LegalityError::UnsupportedOperation("control_flow".to_string());
-            return Err(self.make_violation(id, seq, "control_flow", operands, err));
+        // 2b. Validate dynamic control_flow regions against target dynamic capabilities.
+        if let crate::ir::operation::Operation::ControlFlow { op: cf_op, .. } = op {
+            let mut nested_violations = Vec::new();
+            let mut nested_examined = 0usize;
+            if let Err(e) = self.validate_control_flow_node(
+                id,
+                seq,
+                cf_op,
+                op.qubits(),
+                1,
+                &mut nested_examined,
+                &mut nested_violations,
+            ) {
+                let err = LegalityError::UnsupportedOperation(format!("control_flow: {e}"));
+                return Err(self.make_violation(id, seq, "control_flow", operands, err));
+            }
+            if let Some(first) = nested_violations.into_iter().next() {
+                return Err(Box::new(first));
+            }
+            return Ok(());
         }
 
         // 3. Validate against target operation descriptor

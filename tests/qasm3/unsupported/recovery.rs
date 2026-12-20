@@ -8,7 +8,7 @@ fn test_mixed_program_statement_order_and_non_omission() {
 qubit[3] q;
 bit[3] c;
 x q[0];
-while (c[0] == 0) {
+for i in [0:1] {
     y q[1];
 }
 h q[2];
@@ -23,11 +23,11 @@ cz q[0], q[1];
     assert!(!parse_res.is_ok());
     assert!(parse_res.output.is_none());
 
-    // 2. Must contain E0005 (while) and E0003 (ccx)
+    // 2. Must contain E0005 (for) and E0003 (ccx)
     let error_codes: Vec<Option<&str>> = parse_res.errors().map(|d| d.code.as_deref()).collect();
     assert!(
         error_codes.contains(&Some("E0005")),
-        "Expected E0005 for while loop"
+        "Expected E0005 for for loop"
     );
     assert!(
         error_codes.contains(&Some("E0003")),
@@ -47,15 +47,15 @@ cz q[0], q[1];
     assert!(stmts[1].is_register_decl());
     // [2]: x q[0];
     assert!(stmts[2].is_gate_call());
-    // [3]: while (...) { ... }
+    // [3]: for (...) { ... }
     match &stmts[3] {
         AstStatement::Unsupported(unsupp) => {
             assert_eq!(unsupp.kind, "loop");
-            assert!(unsupp.raw.contains("while"));
+            assert!(unsupp.raw.contains("for"));
         }
         other => panic!("expected Unsupported at [3], got {other:?}"),
     }
-    // [4]: h q[2]; (proves while loop recovery didn't omit subsequent statements)
+    // [4]: h q[2]; (proves for loop recovery didn't omit subsequent statements)
     match &stmts[4] {
         AstStatement::GateCall(call) => assert_eq!(call.name, "h"),
         other => panic!("expected GateCall(h) at [4], got {other:?}"),
@@ -79,7 +79,7 @@ cz q[0], q[1];
 fn test_semantic_analyzer_fails_closed_on_unsupported_ast_nodes() {
     let src = r#"OPENQASM 3.0;
 qubit[2] q;
-if (q[0] == 1) {
+for i in [0:1] {
     x q[1];
 }
 "#;
@@ -98,7 +98,7 @@ if (q[0] == 1) {
     let errs = result.unwrap_err();
     assert!(
         errs.iter().any(|d| d.code.as_deref() == Some("E0005")),
-        "SemanticAnalyzer must report E0005 for Unsupported conditional"
+        "SemanticAnalyzer must report E0005 for Unsupported loop"
     );
 }
 
@@ -106,6 +106,7 @@ if (q[0] == 1) {
 fn test_nested_braces_in_unsupported_block() {
     let src = r#"OPENQASM 3.0;
 qubit[2] q;
+bit[2] c;
 while (c[0] == 0) {
     if (c[1] == 1) {
         y q[0];
@@ -117,33 +118,16 @@ x q[1];
     let frontend = OpenQasmFrontend::new();
 
     let parse_res = frontend.parse(&buffer);
-    assert!(!parse_res.is_ok());
-    assert!(parse_res.output.is_none());
-
-    let (program, diags) = frontend.parse_recovering(&buffer);
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code.as_deref(), Some("E0005"));
-
-    let stmts = program.statements();
-    assert_eq!(
-        stmts.len(),
-        3,
-        "qubit decl, while block, and subsequent x gate must be preserved"
+    assert!(
+        parse_res.is_ok(),
+        "nested while/if must parse cleanly: {:?}",
+        parse_res.diagnostics
     );
-
-    match &stmts[1] {
-        AstStatement::Unsupported(unsupp) => {
-            assert_eq!(unsupp.kind, "loop");
-            assert!(unsupp.raw.contains("while"));
-            assert!(unsupp.raw.contains("y q[0];"));
-        }
-        other => panic!("expected Unsupported at [1], got {other:?}"),
-    }
-
-    match &stmts[2] {
-        AstStatement::GateCall(call) => assert_eq!(call.name, "x"),
-        other => panic!("expected GateCall(x) at [2], got {other:?}"),
-    }
+    let program = parse_res.output.expect("program");
+    let stmts = program.statements();
+    assert_eq!(stmts.len(), 4);
+    assert!(matches!(&stmts[2], AstStatement::WhileLoop(_)));
+    assert!(matches!(&stmts[3], AstStatement::GateCall(call) if call.name == "x"));
 }
 
 #[test]
@@ -161,8 +145,7 @@ while (c[0] == 0) {
     assert!(parse_res.output.is_none());
 
     let diags: Vec<_> = parse_res.errors().collect();
-    // Must contain E0005 for while loop and E0001 for unclosed '{'
-    assert!(diags.iter().any(|d| d.code.as_deref() == Some("E0005")));
+    // Must contain E0001 for unclosed '{'
     assert!(diags.iter().any(|d| d.code.as_deref() == Some("E0001")));
 }
 
@@ -205,7 +188,7 @@ x q[0];
 }
 
 #[test]
-fn test_malformed_unsupported_statement_semicolon_termination() {
+fn test_malformed_control_flow_statement_semicolon_termination() {
     let src = r#"OPENQASM 3.0;
 qubit[2] q;
 while (c == 0);
@@ -217,14 +200,7 @@ x q[0];
 
     let parse_res = frontend.parse(&buffer);
     assert!(!parse_res.is_ok());
-
-    let (program, diags) = frontend.parse_recovering(&buffer);
-    assert_eq!(diags.len(), 2);
-
-    let stmts = program.statements();
-    assert_eq!(stmts.len(), 4); // qubit, while;, if;, x
-    match &stmts[3] {
-        AstStatement::GateCall(call) => assert_eq!(call.name, "x"),
-        other => panic!("expected GateCall(x) at [3], got {other:?}"),
-    }
+    assert!(parse_res
+        .errors()
+        .any(|d| d.code.as_deref() == Some("E0001")));
 }

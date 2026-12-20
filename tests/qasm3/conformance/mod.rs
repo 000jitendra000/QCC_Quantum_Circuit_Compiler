@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use qcc::backend::openqasm::emit_openqasm;
-use qcc::frontend::adapter::OpenQasmFrontend;
+use qcc::frontend::adapter::{Frontend, OpenQasmFrontend};
 use qcc::frontend::ast::AstStatement;
 use qcc::frontend::lowering::lower_qasm_str;
 use qcc::frontend::source::SourceBuffer;
@@ -172,8 +172,12 @@ fn assert_unsupported(subpath: &str, expected_code: &str) {
 }
 
 #[test]
-fn test_conformance_unsupported_if_else() {
-    assert_unsupported("unsupported/unsupported_if_else.qasm", "E0005");
+fn test_conformance_dynamic_if_else_parses() {
+    let src = read_fixture("unsupported/unsupported_if_else.qasm");
+    let buffer = SourceBuffer::new("unsupported_if_else.qasm", &src);
+    let frontend = OpenQasmFrontend::new();
+    let res = frontend.parse(&buffer);
+    assert!(res.is_ok(), "if/else now supported in Phase 111: {:?}", res.diagnostics);
 }
 
 #[test]
@@ -182,8 +186,12 @@ fn test_conformance_unsupported_for_loop() {
 }
 
 #[test]
-fn test_conformance_unsupported_while_loop() {
-    assert_unsupported("unsupported/unsupported_while_loop.qasm", "E0005");
+fn test_conformance_dynamic_while_loop_parses() {
+    let src = read_fixture("unsupported/unsupported_while_loop.qasm");
+    let buffer = SourceBuffer::new("unsupported_while_loop.qasm", &src);
+    let frontend = OpenQasmFrontend::new();
+    let res = frontend.parse(&buffer);
+    assert!(res.is_ok(), "while now supported in Phase 111: {:?}", res.diagnostics);
 }
 
 #[test]

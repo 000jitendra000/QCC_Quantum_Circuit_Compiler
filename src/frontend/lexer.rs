@@ -549,6 +549,20 @@ impl<'a> Lexer<'a> {
                 if self.cursor + 1 < self.bytes.len() && self.bytes[self.cursor + 1] == b'=' {
                     (TokenKind::NotEquals, 2)
                 } else {
+                    (TokenKind::Bang, 1)
+                }
+            }
+            b'&' => {
+                if self.cursor + 1 < self.bytes.len() && self.bytes[self.cursor + 1] == b'&' {
+                    (TokenKind::AndAnd, 2)
+                } else {
+                    return None;
+                }
+            }
+            b'|' => {
+                if self.cursor + 1 < self.bytes.len() && self.bytes[self.cursor + 1] == b'|' {
+                    (TokenKind::OrOr, 2)
+                } else {
                     return None;
                 }
             }
@@ -665,6 +679,11 @@ impl<'a> Lexer<'a> {
             "in" => TokenKind::In,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
             "def" => TokenKind::Def,
             "return" => TokenKind::Return,
             "break" => TokenKind::Break,

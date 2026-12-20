@@ -489,12 +489,12 @@ fn test_optimizers_treat_control_flow_as_opaque_barrier_and_static_consumers_fai
         "expected 'control_flow' in error: {err_sim}"
     );
 
-    // Static OpenQASM 3 emitter fails closed naming control_flow
-    let err_emit = OpenQasmEmitter::with_options(EmitterOptions::default())
+    // Phase 111: OpenQASM 3 emitter now emits structured dynamic control_flow cleanly.
+    let emitted = OpenQasmEmitter::with_options(EmitterOptions::default())
         .emit(&base)
-        .expect_err("static OpenQASM3 emitter must reject control_flow");
+        .expect("dynamic OpenQASM3 emitter must emit control_flow");
     assert!(
-        err_emit.to_string().contains("control_flow"),
-        "expected 'control_flow' in error: {err_emit}"
+        emitted.contains("if (c[0] == true) {"),
+        "expected emitted dynamic if block, got:\n{emitted}"
     );
 }

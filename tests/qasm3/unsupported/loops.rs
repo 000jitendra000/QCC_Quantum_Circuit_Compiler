@@ -1,9 +1,9 @@
-//! Tests for detection and rejection of classical loops (`while`, `for`, `break`, `continue`).
+//! Tests for classical loops (`while` supported in Phase 111; `for`, `break`, `continue` rejected).
 
 use qcc::frontend::{AstStatement, Frontend, OpenQasmFrontend, SourceBuffer};
 
 #[test]
-fn test_reject_while_loop() {
+fn test_parse_while_loop() {
     let src = r#"OPENQASM 3.0;
 qubit[2] q;
 bit[2] c;
@@ -15,24 +15,15 @@ while (c[0] == 0) {
     let frontend = OpenQasmFrontend::new();
 
     let res = frontend.parse(&buffer);
-    assert!(!res.is_ok());
-    assert!(res.output.is_none());
-
-    let diags: Vec<_> = res.errors().collect();
-    assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code.as_deref(), Some("E0005"));
-    assert!(diags[0].message.contains("classical control flow loops"));
-
-    let (program, _) = frontend.parse_recovering(&buffer);
+    assert!(
+        res.is_ok(),
+        "expected valid parse, got {:?}",
+        res.diagnostics
+    );
+    let program = res.output.expect("program");
     let stmts = program.statements();
     assert_eq!(stmts.len(), 3);
-    match &stmts[2] {
-        AstStatement::Unsupported(unsupp) => {
-            assert_eq!(unsupp.kind, "loop");
-            assert!(unsupp.raw.contains("while"));
-        }
-        other => panic!("expected Unsupported statement, got {other:?}"),
-    }
+    assert!(matches!(&stmts[2], AstStatement::WhileLoop(_)));
 }
 
 #[test]

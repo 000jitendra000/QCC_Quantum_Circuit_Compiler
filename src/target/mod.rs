@@ -44,7 +44,7 @@ pub use legality::{
     TargetViolation,
 };
 pub use metrics::{DurationCost, ErrorCost, MetricKind, MetricValue};
-pub use model::{Target, TargetBuilder};
+pub use model::{DynamicCapabilities, Target, TargetBuilder};
 pub use operation::{
     PhysicalQubitId, TargetOpId, TargetOperationBuilder, TargetOperationDescriptor,
 };

@@ -169,9 +169,6 @@ pub fn classify_unsupported_token(
     kind: &TokenKind,
 ) -> Option<(UnsupportedConstruct, &'static str)> {
     match kind {
-        TokenKind::If => Some((UnsupportedConstruct::Conditional, "if")),
-        TokenKind::Else => Some((UnsupportedConstruct::Conditional, "else")),
-        TokenKind::While => Some((UnsupportedConstruct::Loop, "while")),
         TokenKind::For => Some((UnsupportedConstruct::Loop, "for")),
         TokenKind::Break => Some((UnsupportedConstruct::Loop, "break")),
         TokenKind::Continue => Some((UnsupportedConstruct::Loop, "continue")),
@@ -241,18 +238,10 @@ mod tests {
 
     #[test]
     fn test_unsupported_token_classification() {
-        assert_eq!(
-            classify_unsupported_token(&TokenKind::If),
-            Some((UnsupportedConstruct::Conditional, "if"))
-        );
-        assert_eq!(
-            classify_unsupported_token(&TokenKind::Else),
-            Some((UnsupportedConstruct::Conditional, "else"))
-        );
-        assert_eq!(
-            classify_unsupported_token(&TokenKind::While),
-            Some((UnsupportedConstruct::Loop, "while"))
-        );
+        assert_eq!(classify_unsupported_token(&TokenKind::If), None);
+        assert_eq!(classify_unsupported_token(&TokenKind::Else), None);
+        assert_eq!(classify_unsupported_token(&TokenKind::While), None);
+        assert_eq!(classify_unsupported_token(&TokenKind::Switch), None);
         assert_eq!(
             classify_unsupported_token(&TokenKind::For),
             Some((UnsupportedConstruct::Loop, "for"))

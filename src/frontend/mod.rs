@@ -17,9 +17,10 @@ pub mod unsupported;
 
 pub use adapter::{Frontend, OpenQasmFrontend};
 pub use ast::{
-    AstBarrier, AstBitRef, AstExprKind, AstExpression, AstGateCall, AstGlobalPhase, AstInclude,
-    AstMeasure, AstProgram, AstQubitRef, AstRegisterDecl, AstRegisterKind, AstReset, AstStatement,
-    AstUnsupported, AstVersion,
+    AstBarrier, AstBitRef, AstCondition, AstExprKind, AstExpression, AstGateCall, AstGlobalPhase,
+    AstIfElse, AstInclude, AstMeasure, AstProgram, AstQubitRef, AstRegisterDecl, AstRegisterKind,
+    AstReset, AstStatement, AstSwitchCase, AstSwitchCaseArm, AstUnsupported, AstVersion,
+    AstWhileLoop,
 };
 pub use errors::{FrontendError, FrontendResult};
 pub use lexer::{LexResult, Lexer, LexerLimits};

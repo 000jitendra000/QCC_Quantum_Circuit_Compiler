@@ -8,16 +8,20 @@
 //! - Measurement source (quantum) and destination (classical) typing and size matching.
 //! - Reset and barrier operand domain typing.
 
+use std::collections::BTreeSet;
+
 use crate::diagnostics::qasm;
 use crate::diagnostics::Diagnostic;
 use crate::frontend::ast::{
-    AstBarrier, AstGateCall, AstGlobalPhase, AstMeasure, AstProgram, AstReset, AstStatement,
+    AstBarrier, AstCondition, AstGateCall, AstGlobalPhase, AstIfElse, AstMeasure, AstProgram,
+    AstReset, AstStatement, AstSwitchCase, AstWhileLoop,
 };
 use crate::frontend::parser::expressions::{evaluate_expression, ExpressionEvaluationError};
 use crate::frontend::parser::gates::{find_similar_gate, lookup_gate_signature};
 use crate::frontend::parser::registers::RegisterError;
 use crate::frontend::semantic::symbols::SymbolTable;
 use crate::frontend::source::SourceBuffer;
+use crate::ir::control_flow::MAX_CLASSICAL_REGISTER_WIDTH;
 
 /// Semantic checker responsible for validating AST statements against a [`SymbolTable`].
 pub struct SemanticChecker<'a> {
@@ -55,6 +59,9 @@ impl<'a> SemanticChecker<'a> {
             AstStatement::Reset(reset) => self.check_reset(reset),
             AstStatement::Barrier(barrier) => self.check_barrier(barrier),
             AstStatement::GlobalPhase(gphase) => self.check_global_phase(gphase),
+            AstStatement::IfElse(stmt) => self.check_if_else(stmt),
+            AstStatement::WhileLoop(stmt) => self.check_while_loop(stmt),
+            AstStatement::SwitchCase(stmt) => self.check_switch_case(stmt),
             AstStatement::Unsupported(unsupported) => {
                 let code = match unsupported.kind.as_str() {
                     "legacy_keyword" => qasm::QASM_RESERVED_KEYWORD,
@@ -73,6 +80,181 @@ impl<'a> SemanticChecker<'a> {
                         .with_file_path(self.buffer.name()),
                 );
             }
+        }
+    }
+
+    fn check_condition(&mut self, cond: &AstCondition) {
+        match cond {
+            AstCondition::BitRef(bit) | AstCondition::BitEquals { bit, .. } => {
+                if let Err(err) = self.symbols.validate_bit_ref(bit, false) {
+                    self.diagnostics.push(err.to_diagnostic(self.buffer.name()));
+                }
+            }
+            AstCondition::RegisterEquals {
+                register,
+                value,
+                span,
+            }
+            | AstCondition::RegisterNotEquals {
+                register,
+                value,
+                span,
+            } => {
+                let Some(entry) = self
+                    .symbols
+                    .classical_registers()
+                    .iter()
+                    .find(|e| e.name == *register)
+                else {
+                    self.diagnostics.push(qasm::undeclared_register(
+                        register,
+                        *span,
+                        self.buffer.name(),
+                    ));
+                    return;
+                };
+                if entry.size == 0 || entry.size > MAX_CLASSICAL_REGISTER_WIDTH {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "classical register '{register}' width {} exceeds maximum {MAX_CLASSICAL_REGISTER_WIDTH}",
+                            entry.size
+                        ))
+                        .with_code(qasm::QASM_LOWERING_ERROR)
+                        .with_span(*span)
+                        .with_file_path(self.buffer.name()),
+                    );
+                    return;
+                }
+                if entry.size < MAX_CLASSICAL_REGISTER_WIDTH {
+                    let limit = 1u64 << entry.size;
+                    if *value >= limit {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "constant {value} out of range for {}-bit classical register '{register}' (must be < {limit})",
+                                entry.size
+                            ))
+                            .with_code(qasm::QASM_LOWERING_ERROR)
+                            .with_span(*span)
+                            .with_file_path(self.buffer.name()),
+                        );
+                    }
+                }
+            }
+            AstCondition::Not(inner, _) => self.check_condition(inner),
+            AstCondition::And(a, b, _) | AstCondition::Or(a, b, _) | AstCondition::Xor(a, b, _) => {
+                self.check_condition(a);
+                self.check_condition(b);
+            }
+        }
+    }
+
+    fn check_nested_body(&mut self, body: &[AstStatement]) {
+        for stmt in body {
+            if let AstStatement::RegisterDecl(decl) = stmt {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "register declaration '{}' is not permitted inside a control-flow body",
+                        decl.name
+                    ))
+                    .with_code(qasm::QASM_LOWERING_ERROR)
+                    .with_span(decl.span)
+                    .with_file_path(self.buffer.name()),
+                );
+            } else {
+                self.check_statement(stmt);
+            }
+        }
+    }
+
+    fn check_if_else(&mut self, stmt: &AstIfElse) {
+        self.check_condition(&stmt.condition);
+        self.check_nested_body(&stmt.then_body);
+        if let Some(else_body) = &stmt.else_body {
+            self.check_nested_body(else_body);
+        }
+    }
+
+    fn check_while_loop(&mut self, stmt: &AstWhileLoop) {
+        self.check_condition(&stmt.condition);
+        self.check_nested_body(&stmt.body);
+    }
+
+    fn check_switch_case(&mut self, stmt: &AstSwitchCase) {
+        let Some(entry) = self
+            .symbols
+            .classical_registers()
+            .iter()
+            .find(|e| e.name == stmt.register)
+        else {
+            self.diagnostics.push(qasm::undeclared_register(
+                &stmt.register,
+                stmt.register_span,
+                self.buffer.name(),
+            ));
+            return;
+        };
+        if entry.size == 0 || entry.size > MAX_CLASSICAL_REGISTER_WIDTH {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "switch register '{}' width {} exceeds maximum {MAX_CLASSICAL_REGISTER_WIDTH}",
+                    stmt.register, entry.size
+                ))
+                .with_code(qasm::QASM_LOWERING_ERROR)
+                .with_span(stmt.register_span)
+                .with_file_path(self.buffer.name()),
+            );
+            return;
+        }
+        if stmt.cases.is_empty() && stmt.default_body.is_none() {
+            self.diagnostics.push(
+                Diagnostic::error("switch statement must contain at least one case or default arm")
+                    .with_code(qasm::QASM_LOWERING_ERROR)
+                    .with_span(stmt.span)
+                    .with_file_path(self.buffer.name()),
+            );
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        for arm in &stmt.cases {
+            if arm.labels.is_empty() {
+                self.diagnostics.push(
+                    Diagnostic::error("switch case arm must specify at least one integer label")
+                        .with_code(qasm::QASM_LOWERING_ERROR)
+                        .with_span(arm.span)
+                        .with_file_path(self.buffer.name()),
+                );
+            }
+            for &lbl in &arm.labels {
+                if entry.size < MAX_CLASSICAL_REGISTER_WIDTH {
+                    let limit = 1u64 << entry.size;
+                    if lbl >= limit {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "switch case label {lbl} out of range for {}-bit register '{}' (must be < {limit})",
+                                entry.size, stmt.register
+                            ))
+                            .with_code(qasm::QASM_LOWERING_ERROR)
+                            .with_span(arm.span)
+                            .with_file_path(self.buffer.name()),
+                        );
+                    }
+                }
+                if !seen.insert(lbl) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "duplicate switch case label {lbl} for register '{}'",
+                            stmt.register
+                        ))
+                        .with_code(qasm::QASM_LOWERING_ERROR)
+                        .with_span(arm.span)
+                        .with_file_path(self.buffer.name()),
+                    );
+                }
+            }
+            self.check_nested_body(&arm.body);
+        }
+        if let Some(default_body) = &stmt.default_body {
+            self.check_nested_body(default_body);
         }
     }
 

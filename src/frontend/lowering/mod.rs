@@ -14,11 +14,16 @@ use std::collections::HashMap;
 
 use crate::diagnostics::{qasm, Diagnostic, DiagnosticLevel};
 use crate::frontend::adapter::{Frontend, OpenQasmFrontend};
-use crate::frontend::ast::{AstProgram, AstStatement};
+use crate::frontend::ast::{AstCondition, AstProgram, AstStatement};
 use crate::frontend::errors::FrontendResult;
 use crate::frontend::semantic::{SemanticAnalyzer, SymbolTable};
 use crate::frontend::source::SourceBuffer;
 use crate::ir::circuit::Circuit;
+use crate::ir::control_flow::{
+    ClassicalCondition, ClassicalRegisterRef, ControlFlowOp, SwitchCaseArm,
+};
+use crate::ir::operation::Operation;
+use crate::ir::wire::ClassicalBitId;
 
 /// Driver lowering a validated [`AstProgram`] into a canonical QccIR [`Circuit`].
 #[derive(Clone, Debug)]
@@ -122,50 +127,348 @@ impl<'a> CircuitLowerer<'a> {
         }
 
         // 3. Lower Statements
-        for stmt in &program.statements {
+        self.lower_statements_into(&mut circuit, &program.statements, symbols, &mut diagnostics);
+
+        if diagnostics
+            .iter()
+            .any(|d| d.level == DiagnosticLevel::Error)
+        {
+            return Err(diagnostics);
+        }
+
+        // 4. Validate QccIR Graph Invariants
+        if let Err(val_err) = circuit.validate() {
+            diagnostics.push(qasm::lowering_error(
+                format!("lowered circuit failed QccIR graph validation: {val_err}"),
+                program.span(),
+                file_path,
+            ));
+            return Err(diagnostics);
+        }
+
+        Ok(circuit)
+    }
+
+    fn make_nested_circuit(
+        &self,
+        parent: &Circuit,
+        name: &str,
+    ) -> Result<Circuit, Vec<Diagnostic>> {
+        let mut nested = Circuit::new(name);
+        let file_path = self.buffer.name();
+        for qreg in &parent.quantum_registers {
+            if let Err(err) = nested.add_quantum_register(&qreg.name, qreg.size) {
+                return Err(vec![qasm::lowering_error(
+                    format!("failed to mirror quantum register '{}': {err}", qreg.name),
+                    crate::diagnostics::SourceSpan::point(0, 1, 1).unwrap(),
+                    file_path,
+                )]);
+            }
+        }
+        for creg in &parent.classical_registers {
+            if let Err(err) = nested.add_classical_register(&creg.name, creg.size) {
+                return Err(vec![qasm::lowering_error(
+                    format!("failed to mirror classical register '{}': {err}", creg.name),
+                    crate::diagnostics::SourceSpan::point(0, 1, 1).unwrap(),
+                    file_path,
+                )]);
+            }
+        }
+        Ok(nested)
+    }
+
+    fn lower_condition(
+        &self,
+        cond: &AstCondition,
+        symbols: &SymbolTable,
+    ) -> Result<ClassicalCondition, Box<Diagnostic>> {
+        let file_path = self.buffer.name();
+        match cond {
+            AstCondition::BitRef(bit_ref) => {
+                let bit = resolve_bit_operand(symbols, bit_ref, file_path)?;
+                Ok(ClassicalCondition::BitEquals {
+                    bit,
+                    expected: true,
+                })
+            }
+            AstCondition::BitEquals { bit, expected, .. } => {
+                let bit = resolve_bit_operand(symbols, bit, file_path)?;
+                Ok(ClassicalCondition::BitEquals {
+                    bit,
+                    expected: *expected,
+                })
+            }
+            AstCondition::RegisterEquals {
+                register,
+                value,
+                span,
+            } => {
+                let entry = symbols
+                    .classical_registers()
+                    .iter()
+                    .find(|e| e.name == *register)
+                    .ok_or_else(|| {
+                        Box::new(qasm::undeclared_register(register, *span, file_path))
+                    })?;
+                if entry.is_scalar && entry.size == 1 && *value <= 1 {
+                    return Ok(ClassicalCondition::BitEquals {
+                        bit: ClassicalBitId(entry.base_index),
+                        expected: *value == 1,
+                    });
+                }
+                let bits = (0..entry.size)
+                    .map(|i| ClassicalBitId(entry.base_index + i))
+                    .collect();
+                Ok(ClassicalCondition::RegisterEquals {
+                    bits,
+                    value: *value,
+                })
+            }
+            AstCondition::RegisterNotEquals {
+                register,
+                value,
+                span,
+            } => {
+                let entry = symbols
+                    .classical_registers()
+                    .iter()
+                    .find(|e| e.name == *register)
+                    .ok_or_else(|| {
+                        Box::new(qasm::undeclared_register(register, *span, file_path))
+                    })?;
+                if entry.is_scalar && entry.size == 1 && *value <= 1 {
+                    return Ok(ClassicalCondition::BitEquals {
+                        bit: ClassicalBitId(entry.base_index),
+                        expected: *value == 0,
+                    });
+                }
+                let bits = (0..entry.size)
+                    .map(|i| ClassicalBitId(entry.base_index + i))
+                    .collect();
+                Ok(ClassicalCondition::RegisterNotEquals {
+                    bits,
+                    value: *value,
+                })
+            }
+            AstCondition::Not(inner, _) => Ok(ClassicalCondition::Not(Box::new(
+                self.lower_condition(inner, symbols)?,
+            ))),
+            AstCondition::And(a, b, _) => Ok(ClassicalCondition::And(
+                Box::new(self.lower_condition(a, symbols)?),
+                Box::new(self.lower_condition(b, symbols)?),
+            )),
+            AstCondition::Or(a, b, _) => Ok(ClassicalCondition::Or(
+                Box::new(self.lower_condition(a, symbols)?),
+                Box::new(self.lower_condition(b, symbols)?),
+            )),
+            AstCondition::Xor(a, b, _) => Ok(ClassicalCondition::Xor(
+                Box::new(self.lower_condition(a, symbols)?),
+                Box::new(self.lower_condition(b, symbols)?),
+            )),
+        }
+    }
+
+    fn lower_nested_body(
+        &self,
+        parent: &Circuit,
+        name: &str,
+        stmts: &[AstStatement],
+        symbols: &SymbolTable,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Box<Circuit>> {
+        let mut nested = match self.make_nested_circuit(parent, name) {
+            Ok(c) => c,
+            Err(mut ds) => {
+                diagnostics.append(&mut ds);
+                return None;
+            }
+        };
+        self.lower_statements_into(&mut nested, stmts, symbols, diagnostics);
+        Some(Box::new(nested))
+    }
+
+    fn lower_statements_into(
+        &self,
+        circuit: &mut Circuit,
+        stmts: &[AstStatement],
+        symbols: &SymbolTable,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let file_path = self.buffer.name();
+        for stmt in stmts {
             match stmt {
                 AstStatement::RegisterDecl(_) => {
-                    // Handled in allocation pass above
+                    // Handled in allocation pass above (top-level only)
                 }
                 AstStatement::GateCall(call) => {
-                    match lower_gate_statement(
-                        &mut circuit,
+                    if let Err(diag) = lower_gate_statement(
+                        circuit,
                         call,
                         symbols,
                         &self.parameter_bindings,
                         file_path,
                     ) {
-                        Ok(_) => {}
-                        Err(diag) => diagnostics.push(*diag),
+                        diagnostics.push(*diag);
                     }
                 }
                 AstStatement::Measure(measure) => {
-                    match lower_measure_statement(&mut circuit, measure, symbols, file_path) {
-                        Ok(_) => {}
-                        Err(diag) => diagnostics.push(*diag),
+                    if let Err(diag) = lower_measure_statement(circuit, measure, symbols, file_path)
+                    {
+                        diagnostics.push(*diag);
                     }
                 }
                 AstStatement::Reset(reset) => {
-                    match lower_reset_statement(&mut circuit, reset, symbols, file_path) {
-                        Ok(_) => {}
-                        Err(diag) => diagnostics.push(*diag),
+                    if let Err(diag) = lower_reset_statement(circuit, reset, symbols, file_path) {
+                        diagnostics.push(*diag);
                     }
                 }
                 AstStatement::Barrier(barrier) => {
-                    match lower_barrier_statement(&mut circuit, barrier, symbols, file_path) {
-                        Ok(_) => {}
-                        Err(diag) => diagnostics.push(*diag),
+                    if let Err(diag) = lower_barrier_statement(circuit, barrier, symbols, file_path)
+                    {
+                        diagnostics.push(*diag);
                     }
                 }
                 AstStatement::GlobalPhase(gphase) => {
-                    match lower_global_phase_statement(
-                        &mut circuit,
+                    if let Err(diag) = lower_global_phase_statement(
+                        circuit,
                         gphase,
                         &self.parameter_bindings,
                         file_path,
                     ) {
-                        Ok(()) => {}
-                        Err(diag) => diagnostics.push(*diag),
+                        diagnostics.push(*diag);
+                    }
+                }
+                AstStatement::IfElse(if_stmt) => {
+                    let condition = match self.lower_condition(&if_stmt.condition, symbols) {
+                        Ok(c) => c,
+                        Err(d) => {
+                            diagnostics.push(*d);
+                            continue;
+                        }
+                    };
+                    let Some(then_body) = self.lower_nested_body(
+                        circuit,
+                        "if_then",
+                        &if_stmt.then_body,
+                        symbols,
+                        diagnostics,
+                    ) else {
+                        continue;
+                    };
+                    let else_body = if let Some(eb) = &if_stmt.else_body {
+                        match self.lower_nested_body(circuit, "if_else", eb, symbols, diagnostics) {
+                            Some(c) => Some(c),
+                            None => continue,
+                        }
+                    } else {
+                        None
+                    };
+                    let op = Operation::control_flow(ControlFlowOp::IfElse {
+                        condition,
+                        then_body,
+                        else_body,
+                    });
+                    if let Err(err) = circuit.add_operation(op) {
+                        diagnostics.push(qasm::lowering_error(
+                            format!("failed to lower if/else operation: {err}"),
+                            if_stmt.span,
+                            file_path,
+                        ));
+                    }
+                }
+                AstStatement::WhileLoop(wl) => {
+                    let condition = match self.lower_condition(&wl.condition, symbols) {
+                        Ok(c) => c,
+                        Err(d) => {
+                            diagnostics.push(*d);
+                            continue;
+                        }
+                    };
+                    let Some(body) = self.lower_nested_body(
+                        circuit,
+                        "while_body",
+                        &wl.body,
+                        symbols,
+                        diagnostics,
+                    ) else {
+                        continue;
+                    };
+                    let op = Operation::control_flow(ControlFlowOp::WhileLoop {
+                        condition,
+                        body,
+                        max_iterations: None,
+                    });
+                    if let Err(err) = circuit.add_operation(op) {
+                        diagnostics.push(qasm::lowering_error(
+                            format!("failed to lower while loop: {err}"),
+                            wl.span,
+                            file_path,
+                        ));
+                    }
+                }
+                AstStatement::SwitchCase(sw) => {
+                    let Some(entry) = symbols
+                        .classical_registers()
+                        .iter()
+                        .find(|e| e.name == sw.register)
+                    else {
+                        diagnostics.push(qasm::undeclared_register(
+                            &sw.register,
+                            sw.register_span,
+                            file_path,
+                        ));
+                        continue;
+                    };
+                    let bits = (0..entry.size)
+                        .map(|i| ClassicalBitId(entry.base_index + i))
+                        .collect();
+                    let register = ClassicalRegisterRef::new(entry.name.clone(), bits);
+                    let mut cases = Vec::with_capacity(sw.cases.len());
+                    let mut failed = false;
+                    for (idx, arm) in sw.cases.iter().enumerate() {
+                        if let Some(body) = self.lower_nested_body(
+                            circuit,
+                            &format!("switch_case_{idx}"),
+                            &arm.body,
+                            symbols,
+                            diagnostics,
+                        ) {
+                            cases.push(SwitchCaseArm {
+                                labels: arm.labels.clone(),
+                                body,
+                            });
+                        } else {
+                            failed = true;
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
+                    let default_body = if let Some(db) = &sw.default_body {
+                        match self.lower_nested_body(
+                            circuit,
+                            "switch_default",
+                            db,
+                            symbols,
+                            diagnostics,
+                        ) {
+                            Some(c) => Some(c),
+                            None => continue,
+                        }
+                    } else {
+                        None
+                    };
+                    let op = Operation::control_flow(ControlFlowOp::SwitchCase {
+                        register,
+                        cases,
+                        default_body,
+                    });
+                    if let Err(err) = circuit.add_operation(op) {
+                        diagnostics.push(qasm::lowering_error(
+                            format!("failed to lower switch statement: {err}"),
+                            sw.span,
+                            file_path,
+                        ));
                     }
                 }
                 AstStatement::Unsupported(unsupported) => {
@@ -186,25 +489,6 @@ impl<'a> CircuitLowerer<'a> {
                 }
             }
         }
-
-        if diagnostics
-            .iter()
-            .any(|d| d.level == DiagnosticLevel::Error)
-        {
-            return Err(diagnostics);
-        }
-
-        // 4. Validate QccIR Graph Invariants
-        if let Err(val_err) = circuit.validate() {
-            diagnostics.push(qasm::lowering_error(
-                format!("lowered circuit failed QccIR graph validation: {val_err}"),
-                program.span(),
-                file_path,
-            ));
-            return Err(diagnostics);
-        }
-
-        Ok(circuit)
     }
 
     /// Lowers an [`AstProgram`], returning a [`FrontendResult<Circuit>`].

@@ -6,8 +6,9 @@
 
 use crate::diagnostics::{Diagnostic, DiagnosticLevel, SourceSpan};
 use crate::frontend::ast::{
-    AstExpression, AstGlobalPhase, AstInclude, AstProgram, AstRegisterDecl, AstRegisterKind,
-    AstStatement, AstUnsupported, AstVersion,
+    AstBitRef, AstCondition, AstExpression, AstGlobalPhase, AstIfElse, AstInclude, AstProgram,
+    AstRegisterDecl, AstRegisterKind, AstStatement, AstSwitchCase, AstSwitchCaseArm,
+    AstUnsupported, AstVersion, AstWhileLoop,
 };
 use crate::frontend::errors::FrontendResult;
 use crate::frontend::lexer::Lexer;
@@ -344,6 +345,9 @@ impl<'a> Parser<'a> {
             TokenKind::Reset => self.parse_reset(),
             TokenKind::Barrier => self.parse_barrier(),
             TokenKind::Gphase => self.parse_gphase(),
+            TokenKind::If => self.parse_if_else(0),
+            TokenKind::While => self.parse_while_loop(0),
+            TokenKind::Switch => self.parse_switch_case(0),
             TokenKind::Ident(_) => {
                 // Could be assignment measurement `c[0] = measure q[0];` or a gate call
                 if self.is_assignment_statement() {
@@ -451,6 +455,480 @@ impl<'a> Parser<'a> {
                 span,
                 "E0001",
             );
+        }
+    }
+
+    fn parse_statement_at_depth(&mut self, depth: usize) -> Option<AstStatement> {
+        match self.peek().kind {
+            TokenKind::If => self.parse_if_else(depth),
+            TokenKind::While => self.parse_while_loop(depth),
+            TokenKind::Switch => self.parse_switch_case(depth),
+            _ => self.parse_statement(),
+        }
+    }
+
+    fn parse_block_or_statement(&mut self, depth: usize) -> Option<Vec<AstStatement>> {
+        if self.peek().kind == TokenKind::LBrace {
+            self.parse_block(depth)
+        } else {
+            let stmt = self.parse_statement_at_depth(depth)?;
+            Some(vec![stmt])
+        }
+    }
+
+    fn parse_block(&mut self, depth: usize) -> Option<Vec<AstStatement>> {
+        let lbrace = self.peek().clone();
+        if lbrace.kind != TokenKind::LBrace {
+            self.error(
+                "expected '{' to start control-flow body",
+                lbrace.span,
+                "E0001",
+            );
+            return None;
+        }
+        self.advance();
+
+        let mut stmts = Vec::new();
+        while self.cursor < self.tokens.len() && self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Eof {
+                break;
+            }
+            if let Some(stmt) = self.parse_statement_at_depth(depth) {
+                stmts.push(stmt);
+            }
+        }
+
+        if self.peek().kind == TokenKind::RBrace {
+            self.advance();
+            Some(stmts)
+        } else {
+            self.error(
+                "unclosed '{' in control-flow body before end of file",
+                lbrace.span,
+                "E0001",
+            );
+            None
+        }
+    }
+
+    fn parse_if_else(&mut self, depth: usize) -> Option<AstStatement> {
+        let if_tok = self.advance();
+        if depth + 1 > crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH {
+            self.error(
+                format!(
+                    "control-flow nesting depth exceeds maximum {}",
+                    crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH
+                ),
+                if_tok.span,
+                "E0001",
+            );
+            return None;
+        }
+
+        if self.peek().kind != TokenKind::LParen {
+            let sp = self.peek().span;
+            self.error("expected '(' after 'if'", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+        let condition = self.parse_condition_or()?;
+        if self.peek().kind != TokenKind::RParen {
+            let sp = self.peek().span;
+            self.error("expected ')' after 'if' condition", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+
+        let then_body = self.parse_block_or_statement(depth + 1)?;
+        let else_body = if self.peek().kind == TokenKind::Else {
+            self.advance();
+            Some(self.parse_block_or_statement(depth + 1)?)
+        } else {
+            None
+        };
+
+        let end_offset = self
+            .tokens
+            .get(self.cursor.saturating_sub(1))
+            .map(|t| t.end())
+            .unwrap_or(if_tok.end());
+        let span = self
+            .buffer
+            .span(if_tok.start(), end_offset)
+            .unwrap_or(if_tok.span);
+
+        Some(AstStatement::IfElse(AstIfElse {
+            condition,
+            then_body,
+            else_body,
+            span,
+        }))
+    }
+
+    fn parse_while_loop(&mut self, depth: usize) -> Option<AstStatement> {
+        let while_tok = self.advance();
+        if depth + 1 > crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH {
+            self.error(
+                format!(
+                    "control-flow nesting depth exceeds maximum {}",
+                    crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH
+                ),
+                while_tok.span,
+                "E0001",
+            );
+            return None;
+        }
+
+        if self.peek().kind != TokenKind::LParen {
+            let sp = self.peek().span;
+            self.error("expected '(' after 'while'", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+        let condition = self.parse_condition_or()?;
+        if self.peek().kind != TokenKind::RParen {
+            let sp = self.peek().span;
+            self.error("expected ')' after 'while' condition", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+
+        let body = self.parse_block(depth + 1)?;
+        let end_offset = self
+            .tokens
+            .get(self.cursor.saturating_sub(1))
+            .map(|t| t.end())
+            .unwrap_or(while_tok.end());
+        let span = self
+            .buffer
+            .span(while_tok.start(), end_offset)
+            .unwrap_or(while_tok.span);
+
+        Some(AstStatement::WhileLoop(AstWhileLoop {
+            condition,
+            body,
+            span,
+        }))
+    }
+
+    fn parse_switch_case(&mut self, depth: usize) -> Option<AstStatement> {
+        let sw_tok = self.advance();
+        if depth + 1 > crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH {
+            self.error(
+                format!(
+                    "control-flow nesting depth exceeds maximum {}",
+                    crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH
+                ),
+                sw_tok.span,
+                "E0001",
+            );
+            return None;
+        }
+
+        if self.peek().kind != TokenKind::LParen {
+            let sp = self.peek().span;
+            self.error("expected '(' after 'switch'", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+        let reg_tok = self.advance();
+        let register = match &reg_tok.kind {
+            TokenKind::Ident(name) => name.clone(),
+            _ => {
+                self.error(
+                    "expected classical register identifier inside 'switch (...)'",
+                    reg_tok.span,
+                    "E0001",
+                );
+                self.skip_to_semicolon();
+                return None;
+            }
+        };
+        if self.peek().kind != TokenKind::RParen {
+            let sp = self.peek().span;
+            self.error("expected ')' after switch register", sp, "E0001");
+            self.skip_to_semicolon();
+            return None;
+        }
+        self.advance();
+
+        if self.peek().kind != TokenKind::LBrace {
+            let sp = self.peek().span;
+            self.error("expected '{' to start switch body", sp, "E0001");
+            return None;
+        }
+        let lbrace = self.advance();
+
+        let mut cases = Vec::new();
+        let mut default_body = None;
+
+        while self.cursor < self.tokens.len() && self.peek().kind != TokenKind::RBrace {
+            match self.peek().kind {
+                TokenKind::Case => {
+                    let case_tok = self.advance();
+                    let mut labels = Vec::new();
+                    loop {
+                        let lbl_tok = self.advance();
+                        match lbl_tok.kind {
+                            TokenKind::IntLiteral(v) => labels.push(v),
+                            _ => {
+                                self.error(
+                                    "expected unsigned integer label after 'case'",
+                                    lbl_tok.span,
+                                    "E0001",
+                                );
+                                return None;
+                            }
+                        }
+                        if self.peek().kind == TokenKind::Comma {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    let arm_body = self.parse_block(depth + 1)?;
+                    let arm_end = self
+                        .tokens
+                        .get(self.cursor.saturating_sub(1))
+                        .map(|t| t.end())
+                        .unwrap_or(case_tok.end());
+                    let arm_span = self
+                        .buffer
+                        .span(case_tok.start(), arm_end)
+                        .unwrap_or(case_tok.span);
+                    cases.push(AstSwitchCaseArm {
+                        labels,
+                        body: arm_body,
+                        span: arm_span,
+                    });
+                }
+                TokenKind::Default => {
+                    let def_tok = self.advance();
+                    if default_body.is_some() {
+                        self.error(
+                            "duplicate 'default' arm in switch statement",
+                            def_tok.span,
+                            "E0001",
+                        );
+                        return None;
+                    }
+                    default_body = Some(self.parse_block(depth + 1)?);
+                }
+                TokenKind::Eof => break,
+                _ => {
+                    let bad = self.advance();
+                    self.error(
+                        "expected 'case', 'default', or '}' in switch body",
+                        bad.span,
+                        "E0001",
+                    );
+                    return None;
+                }
+            }
+        }
+
+        if self.peek().kind != TokenKind::RBrace {
+            self.error(
+                "unclosed '{' in switch body before end of file",
+                lbrace.span,
+                "E0001",
+            );
+            return None;
+        }
+        let rbrace = self.advance();
+        let span = self
+            .buffer
+            .span(sw_tok.start(), rbrace.end())
+            .unwrap_or(sw_tok.span);
+
+        Some(AstStatement::SwitchCase(AstSwitchCase {
+            register,
+            register_span: reg_tok.span,
+            cases,
+            default_body,
+            span,
+        }))
+    }
+
+    fn parse_condition_or(&mut self) -> Option<AstCondition> {
+        let mut lhs = self.parse_condition_xor()?;
+        while self.peek().kind == TokenKind::OrOr {
+            self.advance();
+            let rhs = self.parse_condition_xor()?;
+            let span = self
+                .buffer
+                .span(lhs.span().start(), rhs.span().end())
+                .unwrap_or(lhs.span());
+            lhs = AstCondition::Or(Box::new(lhs), Box::new(rhs), span);
+        }
+        Some(lhs)
+    }
+
+    fn parse_condition_xor(&mut self) -> Option<AstCondition> {
+        let mut lhs = self.parse_condition_and()?;
+        while self.peek().kind == TokenKind::Caret {
+            self.advance();
+            let rhs = self.parse_condition_and()?;
+            let span = self
+                .buffer
+                .span(lhs.span().start(), rhs.span().end())
+                .unwrap_or(lhs.span());
+            lhs = AstCondition::Xor(Box::new(lhs), Box::new(rhs), span);
+        }
+        Some(lhs)
+    }
+
+    fn parse_condition_and(&mut self) -> Option<AstCondition> {
+        let mut lhs = self.parse_condition_unary()?;
+        while self.peek().kind == TokenKind::AndAnd {
+            self.advance();
+            let rhs = self.parse_condition_unary()?;
+            let span = self
+                .buffer
+                .span(lhs.span().start(), rhs.span().end())
+                .unwrap_or(lhs.span());
+            lhs = AstCondition::And(Box::new(lhs), Box::new(rhs), span);
+        }
+        Some(lhs)
+    }
+
+    fn parse_condition_unary(&mut self) -> Option<AstCondition> {
+        if self.peek().kind == TokenKind::Bang {
+            let bang = self.advance();
+            let inner = self.parse_condition_unary()?;
+            let span = self
+                .buffer
+                .span(bang.start(), inner.span().end())
+                .unwrap_or(bang.span);
+            return Some(AstCondition::Not(Box::new(inner), span));
+        }
+        self.parse_condition_primary()
+    }
+
+    fn parse_condition_primary(&mut self) -> Option<AstCondition> {
+        if self.peek().kind == TokenKind::LParen {
+            self.advance();
+            let inner = self.parse_condition_or()?;
+            if self.peek().kind != TokenKind::RParen {
+                let sp = self.peek().span;
+                self.error(
+                    "expected ')' to close condition sub-expression",
+                    sp,
+                    "E0001",
+                );
+                return None;
+            }
+            self.advance();
+            return Some(inner);
+        }
+
+        let ident_tok = self.advance();
+        let name = match &ident_tok.kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => {
+                self.error(
+                    "expected classical bit/register condition expression",
+                    ident_tok.span,
+                    "E0001",
+                );
+                return None;
+            }
+        };
+
+        let mut index = None;
+        let mut ref_end = ident_tok.end();
+        if self.peek().kind == TokenKind::LBracket {
+            self.advance();
+            let idx_tok = self.advance();
+            match idx_tok.kind {
+                TokenKind::IntLiteral(i) => index = Some(i as usize),
+                _ => {
+                    self.error(
+                        "expected integer index in classical bit reference",
+                        idx_tok.span,
+                        "E0001",
+                    );
+                    return None;
+                }
+            }
+            let rbr = self.advance();
+            if rbr.kind != TokenKind::RBracket {
+                self.error("expected ']' after classical bit index", rbr.span, "E0001");
+                return None;
+            }
+            ref_end = rbr.end();
+        }
+        let ref_span = self
+            .buffer
+            .span(ident_tok.start(), ref_end)
+            .unwrap_or(ident_tok.span);
+        let bit_ref = AstBitRef::new(name.clone(), index, ref_span);
+
+        match self.peek().kind {
+            TokenKind::DoubleEquals | TokenKind::NotEquals => {
+                let is_eq = self.advance().kind == TokenKind::DoubleEquals;
+                let rhs = self.advance();
+                let span = self
+                    .buffer
+                    .span(ident_tok.start(), rhs.end())
+                    .unwrap_or(ref_span);
+                match rhs.kind {
+                    TokenKind::True => Some(AstCondition::BitEquals {
+                        bit: bit_ref,
+                        expected: is_eq,
+                        span,
+                    }),
+                    TokenKind::False => Some(AstCondition::BitEquals {
+                        bit: bit_ref,
+                        expected: !is_eq,
+                        span,
+                    }),
+                    TokenKind::IntLiteral(v) => {
+                        if index.is_some() {
+                            if v > 1 {
+                                self.error(
+                                    "single-bit comparison literal must be 0, 1, false, or true",
+                                    rhs.span,
+                                    "E0001",
+                                );
+                                return None;
+                            }
+                            let bit_val = v == 1;
+                            Some(AstCondition::BitEquals {
+                                bit: bit_ref,
+                                expected: if is_eq { bit_val } else { !bit_val },
+                                span,
+                            })
+                        } else if is_eq {
+                            Some(AstCondition::RegisterEquals {
+                                register: name,
+                                value: v,
+                                span,
+                            })
+                        } else {
+                            Some(AstCondition::RegisterNotEquals {
+                                register: name,
+                                value: v,
+                                span,
+                            })
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            "expected integer or boolean literal on right-hand side of comparison",
+                            rhs.span,
+                            "E0001",
+                        );
+                        None
+                    }
+                }
+            }
+            _ => Some(AstCondition::BitRef(bit_ref)),
         }
     }
 

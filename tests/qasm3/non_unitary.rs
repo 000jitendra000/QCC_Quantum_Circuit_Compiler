@@ -679,6 +679,9 @@ measure q[1] -> c[1];
             AstStatement::Measure(_) => "measure",
             AstStatement::Reset(_) => "reset",
             AstStatement::GlobalPhase(_) => "gphase",
+            AstStatement::IfElse(_) => "if_else",
+            AstStatement::WhileLoop(_) => "while_loop",
+            AstStatement::SwitchCase(_) => "switch_case",
             AstStatement::Unsupported(_) => "unsupported",
         })
         .collect();

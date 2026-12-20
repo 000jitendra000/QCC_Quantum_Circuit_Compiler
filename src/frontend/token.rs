@@ -49,6 +49,16 @@ pub enum TokenKind {
     If,
     /// `else` classical branch keyword.
     Else,
+    /// `switch` classical multi-way branch keyword.
+    Switch,
+    /// `case` switch arm keyword.
+    Case,
+    /// `default` switch fallback keyword.
+    Default,
+    /// `true` boolean literal keyword.
+    True,
+    /// `false` boolean literal keyword.
+    False,
     /// `def` subroutine definition keyword.
     Def,
     /// `return` statement keyword.
@@ -139,6 +149,12 @@ pub enum TokenKind {
     DoubleEquals,
     /// Inequality comparison `!=`
     NotEquals,
+    /// Logical negation `!`
+    Bang,
+    /// Logical conjunction `&&`
+    AndAnd,
+    /// Logical disjunction `||`
+    OrOr,
     /// Less than `<`
     Less,
     /// Less than or equal `<=`
@@ -184,6 +200,11 @@ impl TokenKind {
             Self::In => "keyword 'in'",
             Self::If => "keyword 'if'",
             Self::Else => "keyword 'else'",
+            Self::Switch => "keyword 'switch'",
+            Self::Case => "keyword 'case'",
+            Self::Default => "keyword 'default'",
+            Self::True => "boolean literal 'true'",
+            Self::False => "boolean literal 'false'",
             Self::Def => "keyword 'def'",
             Self::Return => "keyword 'return'",
             Self::Break => "keyword 'break'",
@@ -225,6 +246,9 @@ impl TokenKind {
             Self::Caret => "'^'",
             Self::DoubleEquals => "'=='",
             Self::NotEquals => "'!='",
+            Self::Bang => "'!'",
+            Self::AndAnd => "'&&'",
+            Self::OrOr => "'||'",
             Self::Less => "'<'",
             Self::LessEquals => "'<='",
             Self::Greater => "'>'",

@@ -175,7 +175,7 @@ fn test_cli_compile_syntax_error_fails_with_code_2() {
 fn test_cli_compile_unsupported_fails_with_code_3() {
     let output = Command::new(QCC_BIN)
         .arg("compile")
-        .arg("tests/qasm3/conformance/fixtures/unsupported/unsupported_if_else.qasm")
+        .arg("tests/qasm3/conformance/fixtures/unsupported/unsupported_for_loop.qasm")
         .output()
         .expect("Execute qcc compile unsupported");
 
