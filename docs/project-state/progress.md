@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S05 Phases 86–115 Complete -> v0.8.0; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S05 (v0.8.0) Released Locally — Ready for Review / Stage V4-S06 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S06 Phases 86–121 Complete -> v0.8.5; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S06 (v0.8.5) Released Locally — Ready for Review / Stage V4-S07 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S05 (v0.8.0) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S05` (`v0.8.0`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 115 (`v0.8.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, Stage `V4-S03` `Phases 98–103`, Stage `V4-S04` `Phases 104–109`, and Stage `V4-S05` `Phases 110–115` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S06` (`v0.8.5`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 121 (`v0.8.5`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, Stage `V4-S03` `Phases 98–103`, Stage `V4-S04` `Phases 104–109`, Stage `V4-S05` `Phases 110–115`, and Stage `V4-S06` `Phases 116–121` complete; Milestone M11 skipped).
 
 ---
 
@@ -1400,6 +1400,34 @@ Active Next Task: Stage V4-S05 (v0.8.0) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.8.0`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
+
+---
+
+## Roadmap v4.0 — Stage `V4-S06` (`Phases 116–121`, Release `v0.8.5`)
+
+- **Completion Date**: 2026-12-20
+- **Status**: Completed & Verified Locally (Annotated tag `v0.8.5`)
+- **Commit Ledger**:
+  - **Phase 116 (`b9aa226`)**: `ADR-0013` (`docs/decisions/ADR-0013-modular-multicore-neutral-atom.md`), `docs/roadmap/v4/S06_tasks.md` (`36` tasks / `144` checks), optional `Target::modular_topology` (`ModularTopology`, `CoreDescriptor`, `InterCoreLink`) and `Target::zoned_architecture` (`ZonedArchitecture`, `ZoneDescriptor`, `AodConstraints`)
+  - **Phase 117 (`04adafb`)**: Pure-Rust `O(k^3)` fixed-point `i64` Kuhn–Munkres solver (`240/240` `i64`, `220/220` `f64`, scales to `128×128`) and latency-aware `HQA` multi-core slice partitioner
+  - **Phase 118 (`6548bb0`)**: `FGP-rOEE` lookahead partitioner and intra-core `FastTargetCache`/SABRE modular co-router (`20/20` small modular chips verified `< 1e-12` full-$2^{n_{\text{phys}}}$ equivalence, `worst_err = 3.511e-16`, `ancilla_clean = true`)
+  - **Phase 119 (`d23beb2`)**: `ResourceId::InterCoreLink(u32)` resource-constrained EPR link-contention scheduler, sweep-line validator (`4/4` faults caught), and explicit `ScheduleError::UnknownDuration` refusal on `latency_ns == None`
+  - **Phase 120 (`93eb199`)**: Provider-neutral `ReconfigurableMapper` and `AtomShuttlingPlanner` traits, zoned shuttling planner, and strict AOD non-crossing row/column validator (`10/10` adversarial fault injections caught; `20/20` random plans valid)
+  - **Phase 121 (`v0.8.5`)**: Version bump (`qcc 0.8.5`, `qcc-py 0.8.5`), uncontended `2`/`4`/`8`-core modular + zoned + Phase 70 benchmarks, docs refresh (`ADR-0013`, `README.md`, `S06_tasks.md`, `progress.md`), 2 rustdoc intra-doc link fixes in `src/routing/modular/co_router.rs`, full Tier 2 Release Gate, local commit & annotated tag `v0.8.5`
+- **Uncontended `v0.8.5` Benchmark Evidence (`target/v4_s06_v085_bench/v085_results.json`, 3-trial medians)**:
+  - **Suite A — `2`/`4`/`8`-Core Modular (12 workloads, all `cont=0.0ns`, `peak=1`, `valid=true`)**: Naive RR teledata **`2,058` EPR** | `HQA` **`689` EPR** (`-66.5%`), **`563,180 ns`** total makespan | `FGP-rOEE` **`663` EPR** (`-67.8%` vs naive, `-26` vs HQA), **`515,390 ns`** total makespan (`-8.5%` vs HQA). Honest regressions: `8c qaoa` `fgp_roee=135` vs `hqa=128` EPR; `8c rand` `fgp_roee=54` vs `hqa=53` EPR.
+  - **Suite A2 — Asymmetric `4c` (`50 ns` vs `500 ns`, `qaoa12`)**: `hqa_hop` `84` EPR / `86,390 ns` (`15.78 ms`) | `hqa_lat` `88` EPR / `91,905 ns` (`17.09 ms`) | `fgp_lat` **`82` EPR / `82,255 ns` (`15.35 ms`)**.
+  - **Suite A3 — Small Modular Equivalence**: **`20/20` PASS**, `worst_error = 3.511e-16`, `ancilla_clean = true`.
+  - **Suite B — Zoned Neutral-Atom Shuttling (`duration_ns = None`, all `valid = true`)**: `ghz_6` `18/13/30` (`1,038.8 um`, `0.08 ms`), `qft_6` `30/51/70` (`2,297.2 um`, `0.21 ms`), `qaoa_6` `39/31/58` (`1,949.4 um`, `0.16 ms`), `rand_8` `30/50/80` (`2,839.9 um`, `0.16 ms`), `rand_16` `30/76/160` (`10,001.2 um`, `0.36 ms`).
+  - **Suite C — Static Phase 70 Regression (`18/18` Qiskit `Statevector < 1e-12`)**: `o2_b1` `CX=293, d=601` (`9.233e-16`); `o2_b4_sak` `CX=266, d=597` (`6.408e-16`); `o3_b4_sak` `CX=270, d=633` (`8.951e-16`).
+- **Tier 2 Release Gate Evidence (All 10 Checks Passed)**:
+  - `cargo fmt --check` (root + `crates/qcc-python/`), `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root + `crates/qcc-python/`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps`: **PASS** (zero warnings/errors)
+  - `cargo test --offline`: **1,794 passed / 0 failed / 0 ignored** across **53** entries (test binaries + doc-tests)
+  - `pytest crates/qcc-python/tests/ -v`: **27 / 27 passed** (`14.64s`)
+  - Independent oracles (`test_fractional_oracle.py`, `test_o3_nonlocal_oracle.py`, `test_dynamic_oracle.py`): **13 / 13 passed** (`46.764s`; fractional `18/18` worst `1.524e-15`, `4/4` faults; `O3` Phase 70 `18/18` worst `O2=9.560e-16`/`O3=1.412e-15`, `3/3` faults; dynamic `4/4` faults, `teleport 1-TVD=0.9850–1.0000`, `rus_while`/`if_else`/`switch`/`mcmr_bv 1-TVD=1.0000`)
+  - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
+  - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.8.5`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
 
 
 

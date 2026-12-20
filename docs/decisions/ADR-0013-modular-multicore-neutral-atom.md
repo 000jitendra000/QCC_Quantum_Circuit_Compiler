@@ -1,6 +1,6 @@
 # ADR-0013: Multi-Core Modular Topology, Link-Contention Scheduling & Zoned Neutral-Atom Architecture Hooks
 
-- **Status**: Accepted (Stage `V4-S06`, `v0.8.5` — Phase 116 contract frozen; Phases 117–121 scheduled)
+- **Status**: Accepted & Implemented (Stage `V4-S06`, `v0.8.5` — Phases 116–121 complete)
 - **Date**: 2026-12-20
 - **Deciders**: QCC Core Engineering
 - **Extends**: Hardware target model (`src/target/`), routing (`src/routing/`), and resource-constrained scheduling (`src/scheduler/`). Preserves `ADR-0001` (clean ancillas) and Explicit Unknown Principle (`None` != `0.0`).
@@ -112,3 +112,17 @@ pub zoned_architecture: Option<ZonedArchitecture>,
 ### Trade-offs
 - Requiring a complete disjoint core partition (`0..num_qubits`) in `ModularTopology::validate` rejects targets with unowned spare qubits; callers representing unusable/faulty hardware should omit them from `num_qubits` or place them in a dedicated inactive zone/core.
 - `Target::operations` remains free to describe intra-core or virtual capabilities independently; cross-core coupling isolation is verified explicitly via `validate_coupling_isolation` rather than implicitly mutating `operations`.
+
+---
+
+## 4. Verified Implementation Results (`v0.8.5`, Phases 116–121)
+
+- **Kuhn–Munkres Solver (`04adafb`)**: Pure-Rust fixed-point `i64` `O(k^3)` assignment verified exact vs. brute-force oracle on `240/240` `i64` cases (`0` mismatches) and `220/220` `f64` cases (`max_diff < 1e-12`, including forbidden `f64::INFINITY` and Hall violations), scaling cleanly to `128×128`.
+- **Modular Multi-Core Benchmarks (`target/v4_s06_v085_bench/v085_results.json`, 3-trial medians, all `validator_pass = true`)**:
+  - Across `12` `2`/`4`/`8`-core workloads (`ghz`, `qft`, `qaoa`, `rand`): Naive round-robin teledata **`2,058` EPR** | `HQA` **`689` EPR** (`-66.5%`), **`563,180 ns`** total makespan | `FGP-rOEE` **`663` EPR** (`-67.8%` vs. naive, `-26` vs. `HQA`), **`515,390 ns`** total makespan (`-8.5%` vs. `HQA`). All `12` runs achieved `contention_delay_ns = 0.0` and `peak_link_usage = 1`.
+  - Asymmetric `4`-core (`50 ns` vs. `500 ns`, `qaoa12`): `hqa_hop` `84` EPR / `18,600 ns` plan / `86,390 ns` makespan (`15.78 ms`) | `hqa_lat` `88` EPR / `20,600 ns` plan / `91,905 ns` makespan (`17.09 ms`, honest regression due to local idle eviction overhead) | `fgp_lat` **`82` EPR / `17,600 ns` plan / `82,255 ns` makespan** (`15.35 ms`).
+  - Honest per-workload regressions vs. `HQA`: on `8c qaoa`, `FGP-rOEE` used `135` EPR (`87,355 ns`, `18.73 ms`) vs. `HQA` `128` EPR (`84,420 ns`, `14.89 ms`); on `8c rand`, `FGP-rOEE` used `54` EPR vs. `HQA` `53` EPR (while improving makespan `18,940 → 18,575 ns`).
+- **Modular Full-$2^{n_{\text{phys}}}$ Equivalence (`6548bb0` + `v0.8.5` Suite A3)**: **`20/20` PASS**, `worst_error = 3.511e-16`, `ancilla_clean = true` on all `20` runs (`ADR-0001`).
+- **Inter-Core Link Scheduling & Fault Sensitivity (`d23beb2`)**: `4/4` validator fault injections caught (`CapacityExceeded`, `QubitCollision`, `DurationMismatch`, `PredecessorViolation`); `latency_ns == None` fails closed with `ScheduleError::UnknownDuration` / `MissingLinkLatency`.
+- **Zoned Neutral-Atom Shuttling & AOD Validator (`93eb199` + `v0.8.5` Suite B)**: `10/10` adversarial AOD fault injections caught (`RowCrossing`, `ColumnCrossing`, `RowMergeOrSplit`, `ColumnMergeOrSplit`, `DestinationCollision`, `MinSpacingViolated`, `AodRowCapacityExceeded`/`AodColCapacityExceeded`, `SpeedExceeded`, `TrajectoryDiscontinuity`/`ZoneBoundsViolated`, `NotZonedTarget`); `20/20` random plans valid; uncalibrated `v0.8.5` benchmarks (`duration_ns = None` preserved) passed all `5` workloads including `rand_16` (`30` stages, `76` batches, `160` moves, `max_par = 4`, `10,001.2 um`, `0.36 ms`).
+- **Static Phase 70 Monolithic Regression Check (`v0.8.5` Suite C, `18/18` Qiskit `Statevector < 1e-12`)**: `O2 B=1`: `293 CX / d 601 (9.233e-16)` | `O2 B=4 + score_after_kak`: `266 CX / d 597 (6.408e-16)` | `O3 B=4 + score_after_kak`: `270 CX / d 633 (8.951e-16)`.

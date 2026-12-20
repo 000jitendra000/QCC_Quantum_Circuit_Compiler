@@ -3,9 +3,9 @@
 //!
 //! # Key Guarantees
 //! - **Zero Cross-Core Leakage**: Each core gets its own isolated sub-[`Target`] and
-//!   [`FastTargetCache`] containing strictly intra-core coupling edges.
+//!   `FastTargetCache` containing strictly intra-core coupling edges.
 //! - **Exact Physical Bijection & Clean Ancillas**: Communication qubits start as clean `|0>`
-//!   ancillas. Every inter-core transfer swaps across a declared [`InterCoreLink`]'s valid
+//!   ancillas. Every inter-core transfer swaps across a declared [`crate::target::InterCoreLink`]'s valid
 //!   `communication_qubits` endpoints while updating the global physical [`Layout`] bijectively.
 //! - **Zero Monolithic Changes**: Reuses QCC's existing `FastTargetCache`,
 //!   `FastIndexedCircuit`, `fast_route_single_pass`, `materialize_routed_circuit`, and
@@ -1304,7 +1304,7 @@ fn route_core_2q_slice(
 
 /// Validates that every intra-core operation in `routed` is legal on `target` (zero cross-core
 /// direct 2Q gate violations) and every tracked inter-core transfer touches valid
-/// `communication_qubits` of its declared [`InterCoreLink`].
+/// `communication_qubits` of its declared [`crate::target::InterCoreLink`].
 pub fn verify_modular_routing_invariants(
     routed: &ModularRoutedCircuit,
     target: &Target,

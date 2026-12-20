@@ -461,3 +461,16 @@
   - `V4-S06.P121.T06.C02`: Annotated tag `v0.8.5` points to release commit.
   - `V4-S06.P121.T06.C03`: Commit/tag messages accurately summarize `V4-S06`.
   - `V4-S06.P121.T06.C04`: No unrequested `git push` executed.
+
+---
+
+## Stage `V4-S06` Completion Ledger (`v0.8.5`)
+
+| Phase | Commit | Summary | Status |
+|:---:|:---:|---|:---:|
+| `V4-S06.P116` | `b9aa226` | `ADR-0013`, `S06_tasks.md` (`36` tasks / `144` checks), `ModularTopology`, and `ZonedArchitecture` models | **Completed** |
+| `V4-S06.P117` | `04adafb` | Pure-Rust `O(k^3)` Kuhn–Munkres solver (`240/240` `i64`, `220/220` `f64`) and latency-aware `HQA` partitioner | **Completed** |
+| `V4-S06.P118` | `6548bb0` | `FGP-rOEE` lookahead partitioner, intra-core `FastTargetCache`/SABRE co-routing, `20/20` `< 1e-12` equivalence | **Completed** |
+| `V4-S06.P119` | `d23beb2` | `ResourceId::InterCoreLink(u32)`, link-contention scheduler, sweep-line validator (`4/4` faults caught) | **Completed** |
+| `V4-S06.P120` | `93eb199` | `ReconfigurableMapper`, `AtomShuttlingPlanner`, AOD non-crossing validator (`10/10` faults caught) | **Completed** |
+| `V4-S06.P121` | `v0.8.5` | Release bump `0.8.5`, uncontended `2`/`4`/`8`-core + zoned + Phase 70 benchmarks, docs refresh, rustdoc link fix, Tier 2 Gate (`1,794/0/0` across `53` entries, `27/27` `pytest`, `13/13` oracles, `core`/`campaign` PASS), local tag `v0.8.5` | **Completed** |
