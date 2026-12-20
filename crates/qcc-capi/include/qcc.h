@@ -82,6 +82,11 @@ QccStatus qcc_circuit_new(
 void qcc_circuit_free(qcc_circuit_t *circuit);
 QccStatus qcc_circuit_from_qasm(const char *qasm, qcc_circuit_t **out);
 QccStatus qcc_circuit_to_qasm(const qcc_circuit_t *circuit, char **out_qasm);
+QccStatus qcc_circuit_to_mlir(
+    const qcc_circuit_t *circuit,
+    uint32_t dialect,
+    char **out_mlir
+);
 QccStatus qcc_circuit_add_gate(
     qcc_circuit_t *circuit,
     const char *name,

@@ -121,6 +121,18 @@ static void test_builder_and_compile_qft4(void) {
     assert(strstr(qasm, "OPENQASM 3.0") != NULL);
     qcc_string_free(qasm);
 
+    char *mlir_ref = NULL;
+    assert(qcc_circuit_to_mlir(phys, 0, &mlir_ref) == QCC_OK);
+    assert(strstr(mlir_ref, "!qcc.qubit") != NULL);
+    qcc_string_free(mlir_ref);
+
+    char *mlir_val = NULL;
+    assert(qcc_circuit_to_mlir(phys, 1, &mlir_val) == QCC_OK);
+    assert(strstr(mlir_val, "!qcc.val_qubit") != NULL);
+    qcc_string_free(mlir_val);
+
+    assert(qcc_circuit_to_mlir(phys, 9, &mlir_val) == QCC_ERR_INVALID_ARG);
+
     char *rep = NULL;
     assert(qcc_result_report_json(res, &rep) == QCC_OK);
     assert(strstr(rep, "linear_4") != NULL);

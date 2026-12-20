@@ -44,8 +44,9 @@ pub mod translation;
 pub mod verification;
 
 pub use backend::{
-    emit_openqasm, EmitterOptions, GlobalPhasePolicy, MeasurementSyntax, OpenQasmEmitter,
-    OpenQasmError,
+    emit_imperative_mlir, emit_mlir, emit_openqasm, emit_ssa_value_mlir, verify_mlir_module,
+    EmitterOptions, GlobalPhasePolicy, MeasurementSyntax, MlirDialect, MlirEmitOptions, MlirError,
+    MlirVerificationReport, MlirVerifyError, OpenQasmEmitter, OpenQasmError,
 };
 
 pub use builder::{

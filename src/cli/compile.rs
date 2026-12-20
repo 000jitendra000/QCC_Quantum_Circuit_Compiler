@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 
+use crate::backend::mlir::{emit_mlir, verify_mlir_module, MlirDialect, MlirEmitOptions};
 use crate::backend::openqasm::{
     EmitterOptions, GlobalPhasePolicy, MeasurementSyntax, OpenQasmEmitter,
 };
@@ -107,6 +108,8 @@ pub struct CompileOptions {
     pub mcmr_reuse: bool,
     /// Optional dynamical decoupling sequence (`"none"`, `"xx"`, `"xy4"`).
     pub dd_sequence: Option<String>,
+    /// Optional textual MLIR dialect override (`--emit-mlir <ref|value>`).
+    pub emit_mlir: Option<MlirDialect>,
 }
 
 impl Default for CompileOptions {
@@ -144,6 +147,7 @@ impl Default for CompileOptions {
             enable_zx_opt: None,
             mcmr_reuse: false,
             dd_sequence: None,
+            emit_mlir: None,
         }
     }
 }
@@ -178,6 +182,9 @@ pub fn print_compile_help() {
     );
     println!(
         "      --emit-manifest <FILE>   Write machine-readable JSON compilation manifest to <FILE>"
+    );
+    println!(
+        "      --emit-mlir <DIALECT>    Emit verified textual MLIR ('ref' or 'value') instead of OpenQASM"
     );
     println!(
         "      --pass-report <FILE>     Write Phase 71 per-pass diagnostic JSON report array to <FILE>"
@@ -707,6 +714,27 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                     ));
                 }
                 opts.manifest_file = Some(args[i].clone());
+            }
+            "--emit-mlir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        "error: missing argument for '--emit-mlir'".to_string(),
+                        CliExitCode::CliError,
+                    ));
+                }
+                opts.emit_mlir = match args[i].to_ascii_lowercase().as_str() {
+                    "ref" | "imperative" | "imperative_ref" => Some(MlirDialect::ImperativeRef),
+                    "value" | "ssa" | "ssa_value" => Some(MlirDialect::SsaValue),
+                    other => {
+                        return Err((
+                            format!(
+                                "error: invalid MLIR dialect '{other}'; expected 'ref' or 'value'"
+                            ),
+                            CliExitCode::CliError,
+                        ));
+                    }
+                };
             }
             "--pass-report" => {
                 i += 1;
@@ -1311,23 +1339,40 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
         .expect("Compiled or lowered circuit must be present");
 
     // 8. Format output
-    let output_text = match opts.format {
-        CompileFormat::OpenQasm => {
-            let emitter_opts = EmitterOptions {
-                global_phase_policy: opts.global_phase_policy,
-                measurement_syntax: opts.measurement_syntax,
-                ..Default::default()
-            };
-            match OpenQasmEmitter::with_options(emitter_opts).emit(final_circuit) {
-                Ok(text) => text,
-                Err(e) => {
-                    eprintln!("error: failed to emit OpenQASM: {e}");
+    let output_text = if let Some(dialect) = opts.emit_mlir {
+        let mlir_opts = MlirEmitOptions::for_dialect(dialect);
+        match emit_mlir(final_circuit, &mlir_opts) {
+            Ok(text) => {
+                if let Err(e) = verify_mlir_module(&text) {
+                    eprintln!("error: emitted MLIR failed structural verification: {e}");
                     return CliExitCode::CliError;
                 }
+                text
+            }
+            Err(e) => {
+                eprintln!("error: failed to emit MLIR: {e}");
+                return CliExitCode::CliError;
             }
         }
-        CompileFormat::QccIr => {
-            format!("{final_circuit:#?}\n")
+    } else {
+        match opts.format {
+            CompileFormat::OpenQasm => {
+                let emitter_opts = EmitterOptions {
+                    global_phase_policy: opts.global_phase_policy,
+                    measurement_syntax: opts.measurement_syntax,
+                    ..Default::default()
+                };
+                match OpenQasmEmitter::with_options(emitter_opts).emit(final_circuit) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        eprintln!("error: failed to emit OpenQASM: {e}");
+                        return CliExitCode::CliError;
+                    }
+                }
+            }
+            CompileFormat::QccIr => {
+                format!("{final_circuit:#?}\n")
+            }
         }
     };
 

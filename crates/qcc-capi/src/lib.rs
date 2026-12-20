@@ -15,7 +15,10 @@ use qcc::ir::parameter::ParameterExpr;
 use qcc::ir::wire::QubitId;
 use qcc::optimizer::CircuitMetrics;
 use qcc::target::{PhysicalQubitId, Target};
-use qcc::{emit_openqasm, lower_qasm_str, Circuit, CompilerPipeline};
+use qcc::{
+    emit_mlir, emit_openqasm, lower_qasm_str, Circuit, CompilerPipeline, MlirDialect,
+    MlirEmitOptions,
+};
 
 use crate::error::{ffi_guard, into_owned_cstr, read_cstr, write_out_ptr};
 pub use crate::error::{qcc_clear_last_error, qcc_last_error_message, qcc_string_free, QccStatus};
@@ -135,6 +138,44 @@ pub unsafe extern "C" fn qcc_circuit_from_qasm(
         };
         let boxed = Box::into_raw(Box::new(QccCircuit { inner: circuit }));
         unsafe { write_out_ptr(out, boxed, "out") }
+    })
+}
+
+/// Emits a [`QccCircuit`] as a heap-owned textual MLIR string (free with [`qcc_string_free`]).
+///
+/// `dialect`: `0` = imperative resource-reference (`!qcc.qubit`), `1` = linear SSA value-semantic
+/// (`!qcc.val_qubit`). Any other value fails closed with `QCC_ERR_INVALID_ARG`.
+///
+/// # Safety
+/// `circuit` and `out_mlir` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn qcc_circuit_to_mlir(
+    circuit: *const QccCircuit,
+    dialect: u32,
+    out_mlir: *mut *mut c_char,
+) -> QccStatus {
+    ffi_guard(|| {
+        if circuit.is_null() || out_mlir.is_null() {
+            return Err((
+                QccStatus::QCC_ERR_NULL_POINTER,
+                "null pointer passed to qcc_circuit_to_mlir".to_string(),
+            ));
+        }
+        let mlir_dialect = match dialect {
+            0 => MlirDialect::ImperativeRef,
+            1 => MlirDialect::SsaValue,
+            other => {
+                return Err((
+                    QccStatus::QCC_ERR_INVALID_ARG,
+                    format!("invalid MLIR dialect code {other}; expected 0 (ref) or 1 (value)"),
+                ));
+            }
+        };
+        let c = unsafe { &(*circuit).inner };
+        let mlir = emit_mlir(c, &MlirEmitOptions::for_dialect(mlir_dialect))
+            .map_err(|e| (QccStatus::QCC_ERR_EMIT, format!("MLIR emit error: {e}")))?;
+        let raw = into_owned_cstr(mlir)?;
+        unsafe { write_out_ptr(out_mlir, raw, "out_mlir") }
     })
 }
 
@@ -1053,6 +1094,18 @@ mod tests {
             assert_eq!(qcc_circuit_to_qasm(c, &mut rt_qasm), QccStatus::QCC_OK);
             let rt_str = take_owned_string(rt_qasm);
             assert!(rt_str.contains("gphase"));
+
+            // Verify both MLIR dialects + invalid dialect fail-closed
+            let mut mlir_ref: *mut c_char = std::ptr::null_mut();
+            assert_eq!(qcc_circuit_to_mlir(c, 0, &mut mlir_ref), QccStatus::QCC_OK);
+            assert!(take_owned_string(mlir_ref).contains("!qcc.qubit"));
+            let mut mlir_val: *mut c_char = std::ptr::null_mut();
+            assert_eq!(qcc_circuit_to_mlir(c, 1, &mut mlir_val), QccStatus::QCC_OK);
+            assert!(take_owned_string(mlir_val).contains("!qcc.val_qubit"));
+            assert_eq!(
+                qcc_circuit_to_mlir(c, 99, &mut mlir_val),
+                QccStatus::QCC_ERR_INVALID_ARG
+            );
 
             let preset = CString::new("heavy_hex_27").unwrap();
             let mut t: *mut QccTarget = std::ptr::null_mut();
