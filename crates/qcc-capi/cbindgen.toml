@@ -1,0 +1,21 @@
+language = "C"
+cpp_compat = true
+include_guard = "QCC_CAPI_H"
+pragma_once = false
+autogen_warning = "/* QCC C99 ABI header matching crates/qcc-capi/src/ (ADR-0014). */"
+tab_width = 4
+style = "both"
+
+[export]
+include = [
+    "QccStatus",
+    "QccCompileOptions",
+    "QccCompileMetrics",
+]
+
+[enum]
+rename_variants = "None"
+prefix_with_name = false
+
+[parse]
+parse_deps = false

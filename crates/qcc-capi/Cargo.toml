@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "qcc-capi"
+version = "0.8.5"
+edition = "2021"
+description = "Isolated C99 ABI bindings for the Quantum Circuit Compiler (QCC)"
+license = "MIT"
+
+[lib]
+name = "qcc_capi"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+qcc = { path = "../.." }
