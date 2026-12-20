@@ -177,7 +177,11 @@ fn test_conformance_dynamic_if_else_parses() {
     let buffer = SourceBuffer::new("unsupported_if_else.qasm", &src);
     let frontend = OpenQasmFrontend::new();
     let res = frontend.parse(&buffer);
-    assert!(res.is_ok(), "if/else now supported in Phase 111: {:?}", res.diagnostics);
+    assert!(
+        res.is_ok(),
+        "if/else now supported in Phase 111: {:?}",
+        res.diagnostics
+    );
 }
 
 #[test]
@@ -191,7 +195,11 @@ fn test_conformance_dynamic_while_loop_parses() {
     let buffer = SourceBuffer::new("unsupported_while_loop.qasm", &src);
     let frontend = OpenQasmFrontend::new();
     let res = frontend.parse(&buffer);
-    assert!(res.is_ok(), "while now supported in Phase 111: {:?}", res.diagnostics);
+    assert!(
+        res.is_ok(),
+        "while now supported in Phase 111: {:?}",
+        res.diagnostics
+    );
 }
 
 #[test]

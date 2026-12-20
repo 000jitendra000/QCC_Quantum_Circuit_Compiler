@@ -4,6 +4,7 @@
 use num_complex::Complex64;
 
 use crate::ir::circuit::Circuit;
+use crate::ir::control_flow::{ControlFlowOp, SwitchCaseArm};
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::quantum::gate_matrix::{
@@ -126,7 +127,9 @@ impl BasisTranslationEngine {
         let mut all_legal = true;
         for node in circuit.graph.nodes() {
             examined_fast += 1;
-            if is_operation_legal_on_target(&self.target, &node.operation).is_err() {
+            if matches!(node.operation, Operation::ControlFlow { .. })
+                || is_operation_legal_on_target(&self.target, &node.operation).is_err()
+            {
                 all_legal = false;
                 break;
             }
@@ -166,6 +169,13 @@ impl BasisTranslationEngine {
         for node in &ordered_nodes {
             operations_examined += 1;
             let op = &node.operation;
+            if let Operation::ControlFlow { op: cf, .. } = op {
+                let (new_cf, sub_decomposed, sub_emitted) = self.translate_control_flow(cf)?;
+                operations_decomposed += sub_decomposed;
+                let _ = sub_emitted;
+                translated.add_operation(Operation::control_flow(new_cf))?;
+                continue;
+            }
             let phys: Vec<PhysicalQubitId> = op
                 .qubits()
                 .iter()
@@ -205,6 +215,9 @@ impl BasisTranslationEngine {
         // 5. Final Target Legality Check across all emitted physical operations
         for node in translated.graph.ordered_nodes()? {
             let op = &node.operation;
+            if matches!(op, Operation::ControlFlow { .. }) {
+                continue;
+            }
             let phys: Vec<PhysicalQubitId> = op
                 .qubits()
                 .iter()
@@ -239,6 +252,59 @@ impl BasisTranslationEngine {
         Ok(report)
     }
 
+    fn translate_control_flow(
+        &self,
+        cf: &ControlFlowOp,
+    ) -> Result<(ControlFlowOp, usize, usize), TranslationError> {
+        let mut decomposed = 0usize;
+        let mut emitted = 0usize;
+        let mut trans_body = |body: &Circuit| -> Result<Box<Circuit>, TranslationError> {
+            let (c, r) = self.translate_circuit(body)?;
+            decomposed += r.operations_decomposed;
+            emitted += r.total_emitted_operations;
+            Ok(Box::new(c))
+        };
+        let new_cf = match cf {
+            ControlFlowOp::IfElse {
+                condition,
+                then_body,
+                else_body,
+            } => ControlFlowOp::IfElse {
+                condition: condition.clone(),
+                then_body: trans_body(then_body)?,
+                else_body: else_body.as_deref().map(&mut trans_body).transpose()?,
+            },
+            ControlFlowOp::WhileLoop {
+                condition,
+                body,
+                max_iterations,
+            } => ControlFlowOp::WhileLoop {
+                condition: condition.clone(),
+                body: trans_body(body)?,
+                max_iterations: *max_iterations,
+            },
+            ControlFlowOp::SwitchCase {
+                register,
+                cases,
+                default_body,
+            } => {
+                let mut new_cases = Vec::with_capacity(cases.len());
+                for arm in cases {
+                    new_cases.push(SwitchCaseArm {
+                        labels: arm.labels.clone(),
+                        body: trans_body(&arm.body)?,
+                    });
+                }
+                ControlFlowOp::SwitchCase {
+                    register: register.clone(),
+                    cases: new_cases,
+                    default_body: default_body.as_deref().map(&mut trans_body).transpose()?,
+                }
+            }
+        };
+        Ok((new_cf, decomposed, emitted))
+    }
+
     /// Zero-clone Stage 4 fast path: scans `circuit` first and performs basis lowering in-place
     /// only if at least one operation is not yet legal on `target`.
     pub(crate) fn translate_circuit_in_place_if_needed(
@@ -247,7 +313,9 @@ impl BasisTranslationEngine {
     ) -> Result<Option<TranslationReport>, TranslationError> {
         let mut all_legal = true;
         for node in circuit.graph.nodes() {
-            if is_operation_legal_on_target(&self.target, &node.operation).is_err() {
+            if matches!(node.operation, Operation::ControlFlow { .. })
+                || is_operation_legal_on_target(&self.target, &node.operation).is_err()
+            {
                 all_legal = false;
                 break;
             }

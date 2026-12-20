@@ -5,6 +5,7 @@
 //! and enforces ADR-0001 strict ancilla zero-state policies.
 
 pub mod cost;
+pub mod dynamic;
 pub mod fidelity;
 pub mod greedy;
 pub mod layout;
@@ -14,12 +15,17 @@ pub mod parallel;
 pub mod pathfinding;
 pub mod placement;
 pub mod provenance;
+pub mod reconcile;
 pub mod route_state;
 pub mod sabre;
 pub mod search;
 pub mod swap_insertion;
 
 pub use cost::{RoutingCostError, RoutingCostModel, RoutingCostWeights};
+pub use dynamic::{
+    combined_interaction_graph, validate_dynamic_capabilities, DynamicCircuitRouter,
+    DynamicRoutingStats,
+};
 pub use fidelity::{AnalyticalFidelityEstimator, FidelityEstimate};
 pub use greedy::{BaselineRouter, BaselineRouterConfig, BaselineRouterReport};
 pub use layout::CircuitLayout;
@@ -36,6 +42,7 @@ pub use placement::{
     WeightedPlacer, DEFAULT_VF2_CALL_LIMIT, DEFAULT_VF2_MAX_TRIALS,
 };
 pub use provenance::{RouteOperationKind, RouteProvenanceRecord, RouteProvenanceTracker};
+pub use reconcile::{emit_native_swap_ops, reconcile_layout_swaps};
 pub use route_state::RouteState;
 pub use sabre::{
     reverse_circuit, CandidateGenerator, CandidateSwap, DecayTable, FrontLayer, FrontLayerOp,

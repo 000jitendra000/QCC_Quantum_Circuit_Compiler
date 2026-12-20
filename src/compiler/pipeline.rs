@@ -20,6 +20,7 @@ use crate::compiler::result::{
     VerificationStageReport, VerificationStatus,
 };
 use crate::ir::circuit::Circuit;
+use crate::ir::control_flow::{ControlFlowOp, SwitchCaseArm};
 use crate::ir::operation::Operation;
 use crate::opt::context::PassContext;
 use crate::opt::pass::{CompilerPass, PassId};
@@ -224,6 +225,10 @@ impl CompilerPipeline {
                 required: num_logical,
                 capacity: num_physical,
             }));
+        }
+
+        if circuit.contains_control_flow() {
+            return self.compile_dynamic(circuit, target, wall_start);
         }
 
         let initial_gate_count = circuit.num_operations();
@@ -1356,6 +1361,383 @@ impl CompilerPipeline {
             pass_diagnostics,
             estimated_fidelity,
             dd_report,
+        })
+    }
+
+    /// Recursively applies Stage 4.5 KAK resynthesis and native 1Q cleanup inside every branch
+    /// body of a routed physical dynamic circuit (plus straight-line top-level segments).
+    fn apply_stage45_recursive(
+        &self,
+        circuit: &mut Circuit,
+        target: &Target,
+        opt_diagnostics: &[PassDiagnosticReport],
+    ) -> Result<(), CompilerError> {
+        if !circuit.contains_control_flow() {
+            if self.config.kak_resynthesis {
+                let kak_cfg = KakResynthesisConfig {
+                    symbol_env: self.config.optimization.symbol_env.clone(),
+                    ..Default::default()
+                };
+                KakResynthesisPass::with_config(kak_cfg)
+                    .run(circuit, target)
+                    .map_err(|reason| CompilerError::Optimization {
+                        source: Box::new(OptimizerError::PassExecution {
+                            pass_id: PassId::new("kak_resynthesis"),
+                            reason,
+                        }),
+                        diagnostics: opt_diagnostics.to_vec(),
+                    })?;
+                cleanup_native_single_qubit_chains(
+                    circuit,
+                    target,
+                    &self.config.optimization.symbol_env,
+                )?;
+            }
+            cleanup_consecutive_rotations(circuit)?;
+            return Ok(());
+        }
+
+        let ordered = circuit
+            .graph
+            .ordered_nodes()
+            .map_err(|e| CompilerError::InvalidInput(format!("DAG order failed: {e}")))?;
+
+        let mut new_circuit = Circuit::new(circuit.name.clone());
+        for qreg in &circuit.quantum_registers {
+            new_circuit
+                .add_quantum_register(&qreg.name, qreg.size)
+                .map_err(|e| CompilerError::InvalidInput(e.to_string()))?;
+        }
+        for creg in &circuit.classical_registers {
+            new_circuit
+                .add_classical_register(&creg.name, creg.size)
+                .map_err(|e| CompilerError::InvalidInput(e.to_string()))?;
+        }
+        new_circuit.set_global_phase(circuit.global_phase().clone());
+
+        for node in ordered {
+            match node.operation {
+                Operation::ControlFlow { op, .. } => {
+                    let new_cf = self.apply_stage45_cf(*op, target, opt_diagnostics)?;
+                    new_circuit
+                        .add_operation(Operation::control_flow(new_cf))
+                        .map_err(|e| CompilerError::InvalidInput(e.to_string()))?;
+                }
+                other => {
+                    new_circuit
+                        .add_operation(other)
+                        .map_err(|e| CompilerError::InvalidInput(e.to_string()))?;
+                }
+            }
+        }
+        *circuit = new_circuit;
+        Ok(())
+    }
+
+    fn apply_stage45_cf(
+        &self,
+        cf: ControlFlowOp,
+        target: &Target,
+        opt_diagnostics: &[PassDiagnosticReport],
+    ) -> Result<ControlFlowOp, CompilerError> {
+        match cf {
+            ControlFlowOp::IfElse {
+                condition,
+                mut then_body,
+                else_body,
+            } => {
+                self.apply_stage45_recursive(&mut then_body, target, opt_diagnostics)?;
+                let new_else = match else_body {
+                    Some(mut eb) => {
+                        self.apply_stage45_recursive(&mut eb, target, opt_diagnostics)?;
+                        Some(eb)
+                    }
+                    None => None,
+                };
+                Ok(ControlFlowOp::IfElse {
+                    condition,
+                    then_body,
+                    else_body: new_else,
+                })
+            }
+            ControlFlowOp::WhileLoop {
+                condition,
+                mut body,
+                max_iterations,
+            } => {
+                self.apply_stage45_recursive(&mut body, target, opt_diagnostics)?;
+                Ok(ControlFlowOp::WhileLoop {
+                    condition,
+                    body,
+                    max_iterations,
+                })
+            }
+            ControlFlowOp::SwitchCase {
+                register,
+                cases,
+                default_body,
+            } => {
+                let mut new_cases = Vec::with_capacity(cases.len());
+                for mut arm in cases {
+                    self.apply_stage45_recursive(&mut arm.body, target, opt_diagnostics)?;
+                    new_cases.push(SwitchCaseArm {
+                        labels: arm.labels,
+                        body: arm.body,
+                    });
+                }
+                let new_default = match default_body {
+                    Some(mut db) => {
+                        self.apply_stage45_recursive(&mut db, target, opt_diagnostics)?;
+                        Some(db)
+                    }
+                    None => None,
+                };
+                Ok(ControlFlowOp::SwitchCase {
+                    register,
+                    cases: new_cases,
+                    default_body: new_default,
+                })
+            }
+        }
+    }
+
+    /// Block-aware compilation path for dynamic circuits containing `Operation::ControlFlow`
+    /// (`ADR-0012`, `V4-S05.P112`). Static circuits never enter this function.
+    fn compile_dynamic(
+        &self,
+        circuit: &Circuit,
+        target: &Target,
+        wall_start: Instant,
+    ) -> Result<CompilationResult, CompilerError> {
+        // Fail closed immediately on static targets or missing dynamic capabilities.
+        crate::routing::validate_dynamic_capabilities(circuit, target)?;
+
+        let num_logical = circuit.num_qubits();
+        let num_physical = target.num_qubits();
+        let initial_gate_count = circuit.num_operations();
+        let initial_depth = CircuitMetrics::compute(circuit).circuit_depth;
+        let original_swaps = count_circuit_swaps(circuit);
+
+        // Stage 1: Safe optimization (ControlFlow nodes act as opaque barriers).
+        let mut opt_context =
+            PassContext::new().with_debug_verification(self.config.optimization.verify_graph);
+        let (opt_circuit, opt_report) = if self.config.optimization.level == OptimizationLevel::O0 {
+            (circuit.clone(), None)
+        } else {
+            let mut opt_cfg = self.config.optimization.clone();
+            if self.config.diagnostics.enabled {
+                opt_cfg.diagnostics = self.config.diagnostics.clone();
+            }
+            let opt_pipeline = OptimizerPipeline::new(opt_cfg);
+            let mut opt_c = circuit.clone();
+            let report = opt_pipeline
+                .optimize_with_context(&mut opt_c, &mut opt_context)
+                .map_err(|e| CompilerError::Optimization {
+                    source: Box::new(e),
+                    diagnostics: opt_context.diagnostic_reports().to_vec(),
+                })?;
+            (opt_c, Some(report))
+        };
+        let optimized_gate_count = opt_circuit.num_operations();
+
+        // Stage 2: Recursive pre-routing basis translation (relaxed connectivity).
+        let pre_routing_target = make_routing_basis_target(target);
+        let basis_engine = BasisTranslationEngine::new(pre_routing_target)
+            .with_max_depth(self.config.translation.max_depth)
+            .with_verify_equivalence(self.config.translation.verify_local_equivalence);
+        let (translated_circuit, basis_report) = basis_engine.translate_circuit(&opt_circuit)?;
+        let translated_gate_count = translated_circuit.num_operations();
+
+        // Stage 3: Block-aware dynamic routing & branch-layout reconciliation.
+        let routing_target = make_routing_connectivity_target(
+            target,
+            self.config.translation.enable_direction_correction,
+        );
+        let effective_placement = if self.config.use_vf2_layout {
+            PlacementStrategy::Vf2 {
+                call_limit: self.config.vf2_call_limit,
+            }
+        } else {
+            self.config.placement_strategy
+        };
+        let mut sabre_cfg = match &self.config.router {
+            RouterChoice::Sabre(cfg) => cfg.clone(),
+            RouterChoice::MultiCandidate(sc) => sc.baseline_sabre_config(),
+            RouterChoice::Baseline(_) => crate::routing::SabreRouterConfig::default(),
+        };
+        sabre_cfg.placement_strategy = effective_placement;
+        sabre_cfg.threads = self.config.threads;
+
+        let dyn_router = crate::routing::DynamicCircuitRouter::with_config(sabre_cfg);
+        let (mut final_phys_circuit, circuit_layout, dyn_stats) = dyn_router.route_circuit(
+            &translated_circuit,
+            &routing_target,
+            target,
+            self.config.explicit_initial_layout.clone(),
+        )?;
+        let routed_gate_count = final_phys_circuit.num_operations();
+
+        // Stage 4: Recursive direction correction & final native basis lowering.
+        let (directions_examined, directions_corrected) =
+            if self.config.translation.enable_direction_correction {
+                let corrector = TwoQubitDirectionCorrector::new(target.clone());
+                corrector.correct_circuit_in_place_if_needed(&mut final_phys_circuit)?
+            } else {
+                (0, 0)
+            };
+        let post_trans_report = if self.config.translation.enable_final_lowering {
+            let phys_engine = BasisTranslationEngine::new(target.clone())
+                .with_max_depth(self.config.translation.max_depth)
+                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
+            phys_engine.translate_circuit_in_place_if_needed(&mut final_phys_circuit)?
+        } else {
+            None
+        };
+
+        // Stage 4.5: Recursive local KAK resynthesis & native 1Q cleanup inside nested branches.
+        self.apply_stage45_recursive(
+            &mut final_phys_circuit,
+            target,
+            opt_context.diagnostic_reports(),
+        )?;
+
+        // Stage 5: Recursive final target legality validation.
+        let legality_validator = TargetLegalityValidator::new(target.clone());
+        let legality_report = legality_validator.validate_circuit(&final_phys_circuit)?;
+        if self.config.validate_target_legality && !legality_report.is_valid() {
+            let details = legality_report.summary();
+            return Err(CompilerError::TargetLegality(
+                TargetLegalityError::ValidationFailed {
+                    circuit: final_phys_circuit.name.clone(),
+                    target: target.name.clone(),
+                    violation_count: legality_report.violations.len(),
+                    details,
+                    violations: legality_report.violations,
+                },
+            ));
+        }
+
+        let final_gate_count = final_phys_circuit.num_operations();
+        let final_depth = CircuitMetrics::compute(&final_phys_circuit).circuit_depth;
+        let final_swaps = count_circuit_swaps(&final_phys_circuit);
+        let total_swaps_inserted =
+            dyn_stats.routing_swaps_inserted + dyn_stats.reconciliation_swaps_inserted;
+
+        let empty_prov = crate::routing::RouteProvenanceTracker::new();
+        let routing_metrics = crate::routing::RoutingMetrics::evaluate(
+            &final_phys_circuit,
+            target,
+            &circuit_layout,
+            &empty_prov,
+            None,
+            None,
+        );
+        let routing_report = RoutingStageReport {
+            router_name: "DynamicCircuitRouter".to_string(),
+            placement_strategy: format!("{effective_placement:?}"),
+            swaps_inserted: total_swaps_inserted,
+            original_operations: initial_gate_count,
+            routed_operations: routed_gate_count,
+            metrics: routing_metrics,
+            post_kak_candidates: Vec::new(),
+        };
+
+        let post_routing_report = PostRoutingTranslationReport {
+            directions_examined,
+            directions_corrected,
+            lowered_operations: post_trans_report
+                .as_ref()
+                .map(|r| r.operations_decomposed)
+                .unwrap_or(0),
+        };
+
+        let verification_report = VerificationStageReport {
+            status: VerificationStatus::SkippedNonUnitary,
+            is_equivalent: false,
+            phase_difference: None,
+            max_amplitude_diff: None,
+        };
+
+        let config_summary = CompilerConfigSummary {
+            optimization_level: format!("{:?}", self.config.optimization.level),
+            router: "DynamicCircuitRouter".to_string(),
+            placement_strategy: format!("{effective_placement:?}"),
+            scheduler: "Disabled".to_string(),
+            verification_enabled: self.config.verification.enabled,
+            validate_target_legality: self.config.validate_target_legality,
+        };
+
+        let metrics_summary = PipelineMetricsSummary {
+            initial_gate_count,
+            optimized_gate_count,
+            translated_gate_count,
+            routed_gate_count,
+            final_gate_count,
+            swaps_inserted: total_swaps_inserted,
+            original_swaps,
+            router_swaps_inserted: total_swaps_inserted,
+            final_swaps,
+            initial_depth,
+            final_depth,
+            makespan_ns: None,
+            estimated_fidelity: None,
+            is_legal: legality_report.is_valid(),
+            is_verified: false,
+        };
+
+        let opt_stage_report = opt_report.as_ref().map(|r| OptimizationStageReport {
+            initial_gate_count: r.initial_metrics.total_operations,
+            optimized_gate_count: r.final_metrics.total_operations,
+            passes_executed: r.passes.len(),
+            iterations: r.iterations_executed,
+        });
+
+        let legality_stage_report = LegalityStageReport {
+            is_legal: legality_report.is_valid(),
+            operations_examined: legality_report.operations_examined,
+            violation_count: legality_report.violations.len(),
+            summary: legality_report.summary(),
+        };
+
+        let total_duration_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+        let report = CompilationReport {
+            circuit_name: circuit.name.clone(),
+            target_name: target.name.clone(),
+            logical_qubits: num_logical,
+            physical_qubits: num_physical,
+            config: config_summary,
+            initial_layout: circuit_layout.initial().clone(),
+            final_layout: circuit_layout.final_layout().clone(),
+            optimization: opt_stage_report,
+            basis_translation: Some(basis_report),
+            routing: routing_report,
+            post_routing_translation: Some(post_routing_report),
+            legality: legality_stage_report,
+            scheduling: None,
+            verification: verification_report,
+            metrics: metrics_summary,
+            total_duration_ms,
+        };
+
+        let pass_diagnostics = opt_report
+            .as_ref()
+            .map(|r| r.pass_diagnostics.clone())
+            .unwrap_or_default();
+
+        Ok(CompilationResult {
+            physical_circuit: final_phys_circuit,
+            layout: circuit_layout,
+            target: target.clone(),
+            input_global_phase: circuit.global_phase.clone(),
+            schedule: None,
+            schedule_output: None,
+            timeline: None,
+            legality_report,
+            optimization_report: opt_report,
+            report,
+            pass_diagnostics,
+            estimated_fidelity: None,
+            dd_report: None,
         })
     }
 

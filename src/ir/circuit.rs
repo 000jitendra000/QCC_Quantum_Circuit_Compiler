@@ -260,6 +260,13 @@ impl Circuit {
         Ok(())
     }
 
+    /// Returns `true` if any top-level operation in this circuit is a structured `ControlFlow` node.
+    pub fn contains_control_flow(&self) -> bool {
+        self.graph
+            .nodes()
+            .any(|node| matches!(node.operation, Operation::ControlFlow { .. }))
+    }
+
     /// Validates all structural and semantic invariants of the circuit and its dependency DAG.
     pub fn validate(&self) -> Result<(), IrValidationError> {
         validate_circuit(self)

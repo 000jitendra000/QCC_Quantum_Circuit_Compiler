@@ -57,5 +57,8 @@ mod parallel_determinism;
 #[path = "routing/vf2_layout.rs"]
 mod vf2_layout;
 
+#[path = "routing/dynamic_routing.rs"]
+mod dynamic_routing;
+
 #[path = "routing/regressions/mod.rs"]
 mod regressions;

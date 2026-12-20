@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::circuit::Circuit;
+use crate::ir::control_flow::{ControlFlowOp, SwitchCaseArm};
 use crate::ir::operation::Operation;
 use crate::ir::wire::QubitId;
 use crate::opt::context::PassContext;
@@ -438,6 +439,18 @@ impl TwoQubitDirectionCorrector {
         for node in &ordered_nodes {
             operations_examined += 1;
             let op = &node.operation;
+            if let Operation::ControlFlow { op: cf, .. } = op {
+                let (new_cf, sub_corr) = self.correct_control_flow(cf)?;
+                operations_corrected += sub_corr;
+                corrected
+                    .add_operation(Operation::control_flow(new_cf))
+                    .map_err(|e| {
+                        DirectionError::Legality(format!(
+                            "failed to add corrected control_flow: {e}"
+                        ))
+                    })?;
+                continue;
+            }
             let phys: Vec<PhysicalQubitId> = op
                 .qubits()
                 .iter()
@@ -597,6 +610,9 @@ impl TwoQubitDirectionCorrector {
             DirectionError::Legality(format!("failed to traverse nodes for legality: {e}"))
         })? {
             let op = &node.operation;
+            if matches!(op, Operation::ControlFlow { .. }) {
+                continue;
+            }
             let phys: Vec<PhysicalQubitId> = op
                 .qubits()
                 .iter()
@@ -636,6 +652,57 @@ impl TwoQubitDirectionCorrector {
         Ok(report)
     }
 
+    fn correct_control_flow(
+        &self,
+        cf: &ControlFlowOp,
+    ) -> Result<(ControlFlowOp, usize), DirectionError> {
+        let mut total_corr = 0usize;
+        let mut corr_body = |body: &Circuit| -> Result<Box<Circuit>, DirectionError> {
+            let (c, r) = self.correct_circuit(body)?;
+            total_corr += r.operations_corrected;
+            Ok(Box::new(c))
+        };
+        let new_cf = match cf {
+            ControlFlowOp::IfElse {
+                condition,
+                then_body,
+                else_body,
+            } => ControlFlowOp::IfElse {
+                condition: condition.clone(),
+                then_body: corr_body(then_body)?,
+                else_body: else_body.as_deref().map(&mut corr_body).transpose()?,
+            },
+            ControlFlowOp::WhileLoop {
+                condition,
+                body,
+                max_iterations,
+            } => ControlFlowOp::WhileLoop {
+                condition: condition.clone(),
+                body: corr_body(body)?,
+                max_iterations: *max_iterations,
+            },
+            ControlFlowOp::SwitchCase {
+                register,
+                cases,
+                default_body,
+            } => {
+                let mut new_cases = Vec::with_capacity(cases.len());
+                for arm in cases {
+                    new_cases.push(SwitchCaseArm {
+                        labels: arm.labels.clone(),
+                        body: corr_body(&arm.body)?,
+                    });
+                }
+                ControlFlowOp::SwitchCase {
+                    register: register.clone(),
+                    cases: new_cases,
+                    default_body: default_body.as_deref().map(&mut corr_body).transpose()?,
+                }
+            }
+        };
+        Ok((new_cf, total_corr))
+    }
+
     /// Zero-clone Stage 4 fast path: scans `circuit` first and mutates in-place only if any
     /// two-qubit operation violates direction legality on `target`.
     pub(crate) fn correct_circuit_in_place_if_needed(
@@ -646,8 +713,9 @@ impl TwoQubitDirectionCorrector {
         let mut needs_correction = false;
         for node in circuit.graph.nodes() {
             examined += 1;
-            if node.operation.qubits().len() == 2
-                && is_operation_legal_on_target(&self.target, &node.operation).is_err()
+            if matches!(node.operation, Operation::ControlFlow { .. })
+                || (node.operation.qubits().len() == 2
+                    && is_operation_legal_on_target(&self.target, &node.operation).is_err())
             {
                 needs_correction = true;
                 break;
