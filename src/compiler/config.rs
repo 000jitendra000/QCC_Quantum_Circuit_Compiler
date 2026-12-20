@@ -146,6 +146,8 @@ pub struct CompilerConfig {
     pub threads: Option<usize>,
     /// Optional scheduled idle-window dynamical decoupling configuration (default: `None`, disabled).
     pub dd_config: Option<DynamicalDecouplingConfig>,
+    /// Whether opt-in causal-cone MCMR active qubit reuse (`McmrQubitReusePass`) runs (`ADR-0012`, default: `false`).
+    pub mcmr_reuse: bool,
     /// Configuration for per-pass diagnostic instrumentation.
     pub diagnostics: PassDiagnosticConfig,
 }
@@ -171,6 +173,7 @@ impl Default for CompilerConfig {
             post_kak_top_k: 4,
             threads: None,
             dd_config: None,
+            mcmr_reuse: false,
             diagnostics: PassDiagnosticConfig::default(),
         }
     }
@@ -291,6 +294,12 @@ impl CompilerConfig {
     /// Configures whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007).
     pub fn with_kak_resynthesis(mut self, enabled: bool) -> Self {
         self.kak_resynthesis = enabled;
+        self
+    }
+
+    /// Configures opt-in causal-cone MCMR active qubit reuse (`ADR-0012`, default: `false`).
+    pub fn with_mcmr_reuse(mut self, enabled: bool) -> Self {
+        self.mcmr_reuse = enabled;
         self
     }
 

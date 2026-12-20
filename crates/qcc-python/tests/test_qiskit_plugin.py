@@ -804,3 +804,42 @@ def test_o3_nonlocal_compilation_and_statevector_equivalence():
     assert t_o3.count_ops().get("cx", 0) <= t_o2.count_ops().get("cx", 0)
     assert sum(t_o3.count_ops().values()) < sum(t_o2.count_ops().values())
     assert t_o3_nokak.count_ops().get("cx", 0) < t_o2_nokak.count_ops().get("cx", 0)
+
+
+def test_mcmr_reuse_bv_5q_to_2q():
+    bv_qasm = """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[5] q;
+bit[4] c;
+x q[4];
+h q[4];
+h q[0];
+cx q[0], q[4];
+h q[0];
+c[0] = measure q[0];
+h q[1];
+h q[1];
+c[1] = measure q[1];
+h q[2];
+cx q[2], q[4];
+h q[2];
+c[2] = measure q[2];
+h q[3];
+cx q[3], q[4];
+h q[3];
+c[3] = measure q[3];
+"""
+    edges = [(i, i + 1) for i in range(4)]
+    _qasm_off, res_off = compile_qasm(bv_qasm, coupling_edges=edges, num_physical_qubits=5)
+    assert res_off.mcmr_reuse_stats is None
+    assert res_off.num_logical_qubits == 5
+
+    _qasm_on, res_on = compile_qasm(
+        bv_qasm, coupling_edges=edges, num_physical_qubits=5, mcmr_reuse=True
+    )
+    assert res_on.mcmr_reuse_stats is not None
+    q_before, q_after, resets, _rej = res_on.mcmr_reuse_stats
+    assert q_before == 5
+    assert q_after == 2
+    assert resets == 3
+    assert res_on.is_legal is True

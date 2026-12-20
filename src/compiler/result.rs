@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::compiler::pass_diagnostic::PassDiagnosticReport;
 use crate::ir::circuit::Circuit;
 use crate::ir::parameter::ParameterExpr;
+use crate::optimizer::passes::McmrReuseStats;
 use crate::optimizer::report::OptimizerReport;
 use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
@@ -301,9 +302,17 @@ pub struct CompilationResult {
     pub estimated_fidelity: Option<f64>,
     /// Optional dynamical decoupling report emitted when `dd_config` was supplied.
     pub dd_report: Option<DynamicalDecouplingReport>,
+    /// Optional causal-cone MCMR qubit reuse statistics emitted when `mcmr_reuse` is enabled.
+    pub mcmr_reuse_stats: Option<McmrReuseStats>,
 }
 
 impl CompilationResult {
+    /// Returns the causal-cone MCMR qubit reuse statistics, if `mcmr_reuse` was enabled.
+    #[inline]
+    pub fn mcmr_reuse_stats(&self) -> Option<&McmrReuseStats> {
+        self.mcmr_reuse_stats.as_ref()
+    }
+
     /// Returns the dynamical decoupling report, if DD was configured for Stage 6.
     #[inline]
     pub fn dd_report(&self) -> Option<&DynamicalDecouplingReport> {

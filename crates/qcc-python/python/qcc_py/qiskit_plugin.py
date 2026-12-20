@@ -570,6 +570,7 @@ class QccTranspilePass(TransformationPass):
         enable_phase_polynomial: bool | None = None,
         enable_pauli_network: bool | None = None,
         enable_zx_opt: bool | None = None,
+        mcmr_reuse: bool = False,
     ) -> None:
         super().__init__()
         self.coupling_map = coupling_map
@@ -593,6 +594,7 @@ class QccTranspilePass(TransformationPass):
         self.enable_phase_polynomial = enable_phase_polynomial
         self.enable_pauli_network = enable_pauli_network
         self.enable_zx_opt = enable_zx_opt
+        self.mcmr_reuse = bool(mcmr_reuse)
         self.last_result: BatchedCompileResult | CompiledCircuitResult | None = None
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
@@ -658,6 +660,7 @@ class QccTranspilePass(TransformationPass):
                 enable_phase_polynomial=self.enable_phase_polynomial,
                 enable_pauli_network=self.enable_pauli_network,
                 enable_zx_opt=self.enable_zx_opt,
+                mcmr_reuse=self.mcmr_reuse,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
@@ -732,6 +735,7 @@ def compile_with_qcc(
     enable_phase_polynomial: bool | None = None,
     enable_pauli_network: bool | None = None,
     enable_zx_opt: bool | None = None,
+    mcmr_reuse: bool = False,
 ) -> QuantumCircuit:
     """Compile a Qiskit QuantumCircuit in-memory using QCC via batched PyO3 FFI."""
     qcc_pass = QccTranspilePass(
@@ -755,6 +759,7 @@ def compile_with_qcc(
         enable_phase_polynomial=enable_phase_polynomial,
         enable_pauli_network=enable_pauli_network,
         enable_zx_opt=enable_zx_opt,
+        mcmr_reuse=mcmr_reuse,
     )
     pm = PassManager([qcc_pass])
     return pm.run(circuit)

@@ -9,6 +9,7 @@ pub mod commutative_cancellation;
 pub mod identity;
 pub mod kak_resynthesis;
 pub mod logical_swap_elision;
+pub mod mcmr_reuse;
 pub mod one_qubit_fusion;
 pub mod pauli_network;
 pub mod phase_polynomial;
@@ -34,6 +35,10 @@ pub use identity::{
 };
 pub use kak_resynthesis::{KakResynthesisConfig, KakResynthesisPass, KakResynthesisStats};
 pub use logical_swap_elision::{elide_logical_swaps, ElidedSwapPermutation};
+pub use mcmr_reuse::{
+    CausalConeAnalyzer, McmrQubitReusePass, McmrReuseConfig, McmrReuseReport, McmrReuseStats,
+    QubitLifetime,
+};
 pub use one_qubit_fusion::{
     OneQubitFusionConfig, OneQubitFusionPass, OneQubitFusionStats, DEFAULT_FUSION_TOLERANCE,
 };

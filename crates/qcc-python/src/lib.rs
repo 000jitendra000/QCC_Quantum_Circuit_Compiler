@@ -101,6 +101,9 @@ pub struct CompiledCircuitResult {
     /// Total idle duration (ns) covered by inserted DD sequences, or `None` when DD was skipped/disabled.
     #[pyo3(get)]
     pub dd_suppressed_idle_ns: Option<f64>,
+    /// Optional causal-cone MCMR reuse stats `(qubits_before, qubits_after, resets_inserted, merges_rejected_cycle)`.
+    #[pyo3(get)]
+    pub mcmr_reuse_stats: Option<(usize, usize, usize, usize)>,
     /// Truthful Stage 7 internal verification status label.
     #[pyo3(get)]
     pub verification_status: String,
@@ -475,6 +478,7 @@ fn build_compiler_config(
     enable_phase_polynomial: Option<bool>,
     enable_pauli_network: Option<bool>,
     enable_zx_opt: Option<bool>,
+    mcmr_reuse: bool,
 ) -> PyResult<CompilerConfig> {
     let level = parse_opt_level(opt_level)?;
     if routing_candidates == 0 {
@@ -510,6 +514,7 @@ fn build_compiler_config(
     if let Some(v) = enable_zx_opt {
         cfg.optimization.enable_zx_opt = v;
     }
+    cfg.mcmr_reuse = mcmr_reuse;
 
     if routing_candidates > 1 {
         let objective = parse_routing_objective(routing_objective)?;
@@ -965,6 +970,14 @@ fn extract_compiled_result(
     );
     let estimated_fidelity = compute_estimated_fidelity(res);
     let (dd_pulses_inserted, dd_suppressed_idle_ns) = extract_dd_metrics(res);
+    let mcmr_reuse_stats = res.mcmr_reuse_stats().map(|s| {
+        (
+            s.qubits_before,
+            s.qubits_after,
+            s.resets_inserted,
+            s.merges_rejected_cycle,
+        )
+    });
 
     Ok(CompiledCircuitResult {
         physical_ops,
@@ -984,6 +997,7 @@ fn extract_compiled_result(
         estimated_fidelity,
         dd_pulses_inserted,
         dd_suppressed_idle_ns,
+        mcmr_reuse_stats,
         verification_status: ver_status,
         is_equivalent,
         compile_time_ms,
@@ -1019,6 +1033,7 @@ fn extract_compiled_result(
     enable_phase_polynomial = None,
     enable_pauli_network = None,
     enable_zx_opt = None,
+    mcmr_reuse = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit(
@@ -1048,6 +1063,7 @@ fn compile_circuit(
     enable_phase_polynomial: Option<bool>,
     enable_pauli_network: Option<bool>,
     enable_zx_opt: Option<bool>,
+    mcmr_reuse: bool,
 ) -> PyResult<CompiledCircuitResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -1098,6 +1114,7 @@ fn compile_circuit(
         enable_phase_polynomial,
         enable_pauli_network,
         enable_zx_opt,
+        mcmr_reuse,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 
@@ -1361,6 +1378,7 @@ fn compile_circuit(
         estimated_fidelity: seg_fidelity,
         dd_pulses_inserted: total_dd_pulses,
         dd_suppressed_idle_ns: total_dd_suppressed_ns,
+        mcmr_reuse_stats: None,
         verification_status,
         is_equivalent,
         compile_time_ms,
@@ -1393,6 +1411,7 @@ fn compile_circuit(
     enable_phase_polynomial = None,
     enable_pauli_network = None,
     enable_zx_opt = None,
+    mcmr_reuse = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_qasm(
@@ -1418,6 +1437,7 @@ fn compile_qasm(
     enable_phase_polynomial: Option<bool>,
     enable_pauli_network: Option<bool>,
     enable_zx_opt: Option<bool>,
+    mcmr_reuse: bool,
 ) -> PyResult<(String, CompiledCircuitResult)> {
     let dd_seq = parse_dd_sequence(dd_sequence)?;
     let lower_res = lower_qasm_str(qasm_source, Some("py_qasm"), None);
@@ -1467,6 +1487,7 @@ fn compile_qasm(
         enable_phase_polynomial,
         enable_pauli_network,
         enable_zx_opt,
+        mcmr_reuse,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target_obj, dd_seq);
     apply_non_unitary_routing_policy(&mut cfg, is_circuit_non_unitary);
@@ -2005,6 +2026,7 @@ fn extract_batched_result(
     enable_phase_polynomial = None,
     enable_pauli_network = None,
     enable_zx_opt = None,
+    mcmr_reuse = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile_circuit_batched(
@@ -2040,6 +2062,7 @@ fn compile_circuit_batched(
     enable_phase_polynomial: Option<bool>,
     enable_pauli_network: Option<bool>,
     enable_zx_opt: Option<bool>,
+    mcmr_reuse: bool,
 ) -> PyResult<BatchedCompileResult> {
     if num_qubits == 0 {
         return Err(PyValueError::new_err("num_qubits must be at least 1"));
@@ -2100,6 +2123,7 @@ fn compile_circuit_batched(
         enable_phase_polynomial,
         enable_pauli_network,
         enable_zx_opt,
+        mcmr_reuse,
     )?;
     configure_dd_on_target_and_cfg(&mut cfg, &mut target, dd_seq);
 

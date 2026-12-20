@@ -240,7 +240,9 @@ impl CompilerPipeline {
         // --------------------------------------------------------------------
         let mut opt_context =
             PassContext::new().with_debug_verification(self.config.optimization.verify_graph);
-        let (opt_circuit, opt_report) = if self.config.optimization.level == OptimizationLevel::O0 {
+        let (mut opt_circuit, opt_report) = if self.config.optimization.level
+            == OptimizationLevel::O0
+        {
             if self.config.diagnostics.enabled {
                 let mut opt_cfg = self.config.optimization.clone();
                 opt_cfg.diagnostics = self.config.diagnostics.clone();
@@ -286,6 +288,25 @@ impl CompilerPipeline {
         }
 
         let optimized_gate_count = opt_circuit.num_operations();
+
+        // --------------------------------------------------------------------
+        // 1.25 Opt-In Causal-Cone MCMR Active Qubit Reuse (ADR-0012, V4-S05.P113)
+        // --------------------------------------------------------------------
+        let mcmr_reuse_stats = if self.config.mcmr_reuse {
+            let rep = crate::optimizer::passes::McmrQubitReusePass::new()
+                .run(&mut opt_circuit)
+                .map_err(|reason| CompilerError::Optimization {
+                    source: Box::new(OptimizerError::PassExecution {
+                        pass_id: PassId::new("mcmr_reuse"),
+                        reason,
+                    }),
+                    diagnostics: opt_context.diagnostic_reports().to_vec(),
+                })?;
+            Some(rep.stats)
+        } else {
+            None
+        };
+        let num_logical = opt_circuit.num_qubits();
 
         // --------------------------------------------------------------------
         // 1.5 Logical SWAP Elision (ADR-0006)
@@ -1361,6 +1382,7 @@ impl CompilerPipeline {
             pass_diagnostics,
             estimated_fidelity,
             dd_report,
+            mcmr_reuse_stats,
         })
     }
 
@@ -1738,6 +1760,7 @@ impl CompilerPipeline {
             pass_diagnostics,
             estimated_fidelity: None,
             dd_report: None,
+            mcmr_reuse_stats: None,
         })
     }
 

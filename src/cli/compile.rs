@@ -103,6 +103,8 @@ pub struct CompileOptions {
     pub enable_pauli_network: Option<bool>,
     /// Optional override for `ZxSimplifyPass` (`None` = follow `opt_level`).
     pub enable_zx_opt: Option<bool>,
+    /// Whether opt-in causal-cone MCMR active qubit reuse is enabled (`ADR-0012`, default: false).
+    pub mcmr_reuse: bool,
     /// Optional dynamical decoupling sequence (`"none"`, `"xx"`, `"xy4"`).
     pub dd_sequence: Option<String>,
 }
@@ -140,6 +142,7 @@ impl Default for CompileOptions {
             enable_phase_polynomial: None,
             enable_pauli_network: None,
             enable_zx_opt: None,
+            mcmr_reuse: false,
             dd_sequence: None,
         }
     }
@@ -210,6 +213,10 @@ pub fn print_compile_help() {
         "      --kak-resynthesis        Enable post-routing KAK two-qubit block resynthesis (ADR-0007, default: true)"
     );
     println!("      --no-kak-resynthesis     Disable post-routing KAK two-qubit block resynthesis");
+    println!(
+        "      --mcmr-reuse             Enable opt-in causal-cone MCMR active qubit reuse (ADR-0012, default: false)"
+    );
+    println!("      --no-mcmr-reuse          Disable causal-cone MCMR active qubit reuse");
     println!(
         "      --vf2-layout             Try bounded VF2Layout exact 0-SWAP placement before WeightedPlacer"
     );
@@ -789,6 +796,12 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                 opts.kak_resynthesis = false;
                 explicit_kak = Some(false);
             }
+            "--mcmr-reuse" => {
+                opts.mcmr_reuse = true;
+            }
+            "--no-mcmr-reuse" => {
+                opts.mcmr_reuse = false;
+            }
             "--vf2-layout" => {
                 opts.use_vf2_layout = true;
             }
@@ -1046,6 +1059,7 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.elide_swaps = opts.elide_swaps;
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
+            compiler_config.mcmr_reuse = opts.mcmr_reuse;
             compiler_config.use_vf2_layout = opts.use_vf2_layout;
             compiler_config.vf2_post_layout = opts.vf2_post_layout;
             compiler_config.score_after_kak = opts.score_after_kak;
@@ -1126,6 +1140,15 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                             "| Router SWAPs inserted | 0 | {} |",
                             m.router_swaps_inserted
                         );
+                        if let Some(st) = result.mcmr_reuse_stats() {
+                            eprintln!(
+                                "| MCMR qubits | {} | {} (resets={}, cycle_rej={}) |",
+                                st.qubits_before,
+                                st.qubits_after,
+                                st.resets_inserted,
+                                st.merges_rejected_cycle
+                            );
+                        }
                     }
                     pass_diagnostics = result.pass_diagnostics.clone();
                     (None, Some(result))
@@ -1148,7 +1171,8 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                 || opts.enable_commutative_cancellation
                 || opts.enable_phase_polynomial == Some(true)
                 || opts.enable_pauli_network == Some(true)
-                || opts.enable_zx_opt == Some(true);
+                || opts.enable_zx_opt == Some(true)
+                || opts.mcmr_reuse;
 
             if needs_optimizer {
                 let mut opt_circuit = circuit.clone();
@@ -1170,6 +1194,19 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                 let mut opt_context = PassContext::new();
                 match optimizer.optimize_with_context(&mut opt_circuit, &mut opt_context) {
                     Ok(rep) => {
+                        let mcmr_stats = if opts.mcmr_reuse {
+                            match crate::optimizer::passes::McmrQubitReusePass::new()
+                                .run(&mut opt_circuit)
+                            {
+                                Ok(r) => Some(r.stats),
+                                Err(e) => {
+                                    eprintln!("error: MCMR qubit reuse failed: {e}");
+                                    return CliExitCode::CompileError;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         pass_diagnostics = rep.pass_diagnostics;
                         if opts.stats {
                             eprintln!("| | Before | After |");
@@ -1185,6 +1222,15 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
                             );
                             eprintln!("| Original SWAPs | 0 | 0 |");
                             eprintln!("| Router SWAPs inserted | 0 | 0 |");
+                            if let Some(st) = mcmr_stats {
+                                eprintln!(
+                                    "| MCMR qubits | {} | {} (resets={}, cycle_rej={}) |",
+                                    st.qubits_before,
+                                    st.qubits_after,
+                                    st.resets_inserted,
+                                    st.merges_rejected_cycle
+                                );
+                            }
                         }
                         (Some(opt_circuit), None)
                     }
