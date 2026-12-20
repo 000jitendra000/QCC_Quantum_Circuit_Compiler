@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01, V4-S02 & V4-S03 Phases 86–103 Complete -> v0.7.0; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S03 (v0.7.0) Released Locally — Ready for Review / Stage V4-S04 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S05 Phases 86–115 Complete -> v0.8.0; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S05 (v0.8.0) Released Locally — Ready for Review / Stage V4-S06 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S03 (v0.7.0) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S03` (`v0.7.0`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 103 (`v0.7.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, and Stage `V4-S03` `Phases 98–103` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S05` (`v0.8.0`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 115 (`v0.8.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, Stage `V4-S03` `Phases 98–103`, Stage `V4-S04` `Phases 104–109`, and Stage `V4-S05` `Phases 110–115` complete; Milestone M11 skipped).
 
 ---
 
@@ -1372,6 +1372,34 @@ Active Next Task: Stage V4-S03 (v0.7.0) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.7.5`**
+
+---
+
+## Roadmap v4.0 — Stage `V4-S05` (`Phases 110–115`, Release `v0.8.0`)
+
+- **Completion Date**: 2026-12-20
+- **Status**: Completed & Verified Locally (Annotated tag `v0.8.0`)
+- **Commit Ledger**:
+  - **Phase 110 (`4a22f67`)**: `ADR-0012` (`docs/decisions/ADR-0012-dynamic-circuits-control-flow.md`), `docs/roadmap/v4/S05_tasks.md` (`36` tasks / `144` checks), structured `ControlFlow` IR (`IfElse`, `WhileLoop`, `SwitchCase`, `ClassicalExpr`) with opaque barrier guards across all static optimizer passes
+  - **Phase 111 (`d35d153`)**: `DynamicCapabilities`, recursive target legality, OpenQASM 3 dynamic control-flow parsing & emission (Qiskit `2.6.2` `qasm3.loads` verified for `IfElseOp`/`WhileLoopOp`; `SwitchCaseOp` bridged structurally)
+  - **Phase 112 (`ab1770e`)**: `reconcile_layout_swaps`, `DynamicCircuitRouter`, recursive Stage 2/4/4.5 dynamic compilation (`linear_6`/`ring_6`/`heavy_hex_27` 100-perm reconciliation stress; physical register renamed `"p" -> "q"` to avoid `stdgates.inc` `gate p(λ)` collision)
+  - **Phase 113 (`e6b6c21`)**: Causal-cone `McmrQubitReusePass` (`--mcmr-reuse`, default `false`; BV `5q->2q`, `10q->2q`, `16q->2q` with acyclic cycle rejection)
+  - **Phase 114 (`a177738`)**: Seeded pure-Rust dynamic trajectory simulator, exact tiny-circuit branch enumerator (`src/simulator/dynamic.rs`), isolated Qiskit `ControlFlowOp` bridge (`crates/qcc-python/`), and independent `1 - TVD` oracle (`tools/independent_oracle/tests/test_dynamic_oracle.py`, `4/4` fault injections caught)
+  - **Phase 115 (`v0.8.0`)**: Version bump (`qcc 0.8.0`, `qcc-py 0.8.0`), uncontended dynamic/MCMR/static benchmarks, docs refresh, `src/frontend/adapter.rs` header error-recovery fix (`skip_unsupported_block_or_statement` for invalid `if`/`while` headers) + `tests/frontend_adapter.rs` update caught by Tier 2, full Tier 2 Release Gate, local commit & annotated tag `v0.8.0`
+- **Uncontended `v0.8.0` Benchmark Evidence (`target/v4_s05_v080_bench/v080_results.json`, 3 trials each)**:
+  - **Suite A — Dynamic Control-Flow (`eagle_5` & `heron_5_fractional`, all `legal=True`, `1-TVD=1.0000`)**:
+    - `eagle_5`: `teleport_1` `2Q=2, sw=0, 2.41/2.81 ms` (QK O2 `7.58 ms` / O3 `11.20 ms`); `rus_while` `2Q=1, sw=0, 2.00/2.43 ms` (QK O2 `6.46` / O3 `7.74 ms`); `if_else_2branch` `2Q=2, sw=0, 0.82/1.23 ms` (QK O2 `7.34` / O3 `7.36 ms`); `switch_3arm_def` `2Q=1, sw=0, 1.73/2.19 ms` (QK O2 `15.82` / O3 `18.86 ms`)
+    - `heron_5`: `teleport_1` `2Q=2, sw=0, 4.52/5.16 ms` (QK O2 `6.72` / O3 `16.49 ms`); `rus_while` `2Q=1, sw=0, 3.55/4.02 ms` (QK O2 `6.03` / O3 `6.16 ms`); `if_else_2branch` `2Q=2, sw=0, 3.24/4.18 ms` (QK O2 `10.55` / O3 `10.28 ms`); `switch_3arm_def` `2Q=1, sw=0, 2.80/3.43 ms` (QK O2 `10.79` / O3 `13.45 ms`)
+  - **Suite B — MCMR Qubit Reuse & Dynamic `heavy_hex_27` (`legal=True`)**: `BV 5q` `[5, 2, 3, 1]` `CX: 6->3` (`0.57->0.47 ms`, `1-TVD=1.0`); `BV 10q` `[10, 2, 8, 1]` `CX: 24->6` (`0.95->1.02 ms`); `BV 16q` `[16, 2, 14, 1]` `CX: 70->10 (-85.7%)` (`1.79->2.04 ms`); `heavy_hex_27` dynamic `2Q=5, sw=0, 1.04/1.96 ms`
+  - **Suite C — Static Phase 70 Regression (`18/18` Qiskit `Statevector < 1e-12`)**: `o2_b1` `CX=293, d=601` (worst err `9.233e-16`); `o2_b4_sak` `CX=266, d=597` (worst err `6.408e-16`); `o3_b4_sak` `CX=270, d=633` (worst err `8.951e-16`)
+- **Tier 2 Release Gate Evidence (All 10 Checks Passed)**:
+  - `cargo fmt --check` (root + `crates/qcc-python/`), `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root + `crates/qcc-python/`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps`: **PASS** (zero warnings/errors)
+  - `cargo test --offline`: **1,769 passed / 0 failed / 0 ignored** across **48** entries (47 test binaries + doc-tests)
+  - `pytest crates/qcc-python/tests/ -v`: **27 / 27 passed** (`13.32s`)
+  - Independent oracles (`test_fractional_oracle.py`, `test_o3_nonlocal_oracle.py`, `test_dynamic_oracle.py`): **13 / 13 passed** (`48.421s`; fractional `18/18` worst `1.524e-15`, `4/4` faults; `O3` Phase 70 `18/18` worst `O2=9.560e-16`/`O3=1.412e-15`, `3/3` faults; dynamic `4/4` faults, `teleport 1-TVD=0.9850–1.0000`, `rus_while`/`if_else`/`switch`/`mcmr_bv 1-TVD=1.0000`)
+  - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
+  - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.8.0`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
 
 
 

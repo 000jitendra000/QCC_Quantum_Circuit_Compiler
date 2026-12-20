@@ -461,3 +461,15 @@
   - `V4-S05.P115.T06.C02`: Annotated tag `v0.8.0` points to release commit.
   - `V4-S05.P115.T06.C03`: Commit/tag messages accurately summarize `V4-S05`.
   - `V4-S05.P115.T06.C04`: No unrequested `git push` executed.
+
+---
+
+## Stage `V4-S05` Completion Ledger (`v0.8.0`)
+
+- **Phase 110 (`4a22f67`)**: Structured `ControlFlow` IR (`ADR-0012`) + opaque barrier guards
+- **Phase 111 (`d35d153`)**: `DynamicCapabilities`, recursive legality, OpenQASM 3 dynamic frontend & emitter
+- **Phase 112 (`ab1770e`)**: `reconcile_layout_swaps`, `DynamicCircuitRouter`, recursive Stage 2/4/4.5 compilation
+- **Phase 113 (`e6b6c21`)**: Causal-cone `McmrQubitReusePass` (`--mcmr-reuse`, default `false`)
+- **Phase 114 (`a177738`)**: Seeded trajectory simulator, exact branch enumerator, Qiskit `ControlFlowOp` bridge, independent `1 - TVD` oracle (`4/4` fault injections)
+- **Phase 115 (`v0.8.0`)**: Version bump, uncontended dynamic/MCMR/static benchmarks, docs refresh, Tier 2 Release Gate & local annotated tag `v0.8.0`
+- **Status**: **Completed & Verified Locally (`1,769/0/0` Rust across 48 entries, `27/27` pytest, `13/13` fractional/`O3`/dynamic oracles, `ci_check` `core` + `campaign`, `0` `unsafe`, pure-Rust root — annotated tag `v0.8.0`)**

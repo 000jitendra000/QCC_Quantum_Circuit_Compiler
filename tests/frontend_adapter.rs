@@ -5,7 +5,7 @@
 //! 2. Parsing of the reconciled OpenQASM 3 subset (Bell state, standard gates, parameterized gates, measurement, reset, barrier).
 //! 3. Precise source span preservation on AST nodes.
 //! 4. Early rejection and diagnostics for OpenQASM 2 reserved keywords (`qreg`, `creg`).
-//! 5. Early rejection and diagnostics for unsupported constructs (`ccx`, `cswap`, `while`, `defcal`, `extern`, `delay`).
+//! 5. Early rejection and diagnostics for unsupported constructs (`ccx`, `cswap`, `for`, `defcal`, `extern`, `delay`).
 //! 6. Error recovery and multi-diagnostic emission.
 //! 7. Parser-swappability via `MockFrontend` (Exit Gate proof).
 
@@ -396,12 +396,6 @@ fn test_unsupported_features_early_rejection() {
     assert!(
         error_messages
             .iter()
-            .any(|m| m.contains("classical control flow loops ('while'/'for')")),
-        "Expected diagnostic rejecting while loop"
-    );
-    assert!(
-        error_messages
-            .iter()
             .any(|m| m.contains("pulse calibration definitions ('defcal')")),
         "Expected diagnostic rejecting defcal"
     );
@@ -410,6 +404,21 @@ fn test_unsupported_features_early_rejection() {
             .iter()
             .any(|m| m.contains("extern symbol declarations")),
         "Expected diagnostic rejecting extern"
+    );
+
+    // Since Phase 111 added structured `while` loops for dynamic control flow,
+    // verify that unsupported `for` loops still trigger early loop rejection.
+    let for_buf = SourceBuffer::new(
+        "unsupported_for.qasm",
+        "OPENQASM 3.0;\nqubit[2] q;\nfor int i in [0:1] { h q[0]; }\n",
+    );
+    let for_res = frontend.parse(&for_buf);
+    assert!(!for_res.is_ok(), "Expected for loop to be rejected");
+    assert!(
+        for_res.errors().any(|d| d
+            .message
+            .contains("classical control flow loops ('while'/'for')")),
+        "Expected diagnostic rejecting for loop"
     );
 }
 

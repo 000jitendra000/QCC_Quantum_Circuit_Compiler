@@ -1,6 +1,6 @@
 # ADR-0012: Structured Dynamic Control-Flow IR, Layout Reconciliation, MCMR Reuse & Trajectory Verification
 
-- **Status**: Accepted (Stage `V4-S05`, Phase 110 — IR contract frozen; frontend/routing/MCMR/simulator land in Phases 111–114)
+- **Status**: Accepted & Implemented (Stage `V4-S05`, `v0.8.0` — Phases 110–115 complete)
 - **Date**: 2026-12-20
 - **Deciders**: QCC Core Engineering
 - **Extends**: `QccIR` basic-block DAGs (`src/ir/`), `ADR-0001` (clean ancillas), `ADR-0010` (`Operation::BoxBoundary`), and `ADR-0011` (non-local optimization boundary).
@@ -112,3 +112,20 @@ To guarantee a single well-defined physical layout after every dynamic control-f
 ### Trade-offs
 - Static peephole/non-local optimizers cannot currently hoist gates across `ControlFlow` boundaries (intra-branch optimization remains legal inside Phase 112+ recursive passes).
 - Loop-invariant layout reconciliation in `WhileLoop` and branch joins can insert extra physical SWAPs, which Phase 115 will benchmark honestly.
+
+---
+
+## 4. `v0.8.0` Implementation & Empirical Evidence (Phases 110–115)
+
+- **Layout Reconciliation Stress (`src/routing/reconcile.rs`, `tests/routing/dynamic_routing.rs`)**:
+  - `100` random permutations each: `linear_6` (`total_swaps = 790`, `avg = 7.90`), `ring_6` (`total_swaps = 597`, `avg = 5.97`), `heavy_hex_27` (`total_swaps = 6,534`, `avg = 65.34`); plus `20` permutations on `heron_line_5` (`total_swaps = 106`, exact `+1.5π` global phase per SWAP).
+- **Dynamic Oracle & Fault Injection (`tools/independent_oracle/tests/test_dynamic_oracle.py`)**:
+  - Reference simulation runs strictly on Qiskit `2.6.2` `Statevector` (`measure`/`reset` with seeded NumPy RNG; `qiskit_aer` not installed).
+  - Teleportation (`|0⟩`, `|1⟩`, `|+⟩`, `ry(0.7);rz(1.1)` on `eagle_5` & `heron_5`): `1 - TVD` **`0.9850–1.0000`**; RUS `WhileLoop`, 2-branch `IfElse`, little-endian `SwitchCase`, and `5q → 2q` MCMR BV: **`1 - TVD = 1.0000`**.
+  - Dynamic fault-injection probes caught: **`4/4`** (flipped branch condition, missing reset before reuse in BV, dropped branch reconciliation SWAP, infinite `while` loop hitting `max_while_iterations`).
+- **MCMR Qubit Reuse (`src/optimizer/passes/mcmr_reuse.rs`, `target/v4_s05_v080_bench/v080_results.json`)**:
+  - BV `5q`: `5 → 2` qubits (`resets=3`, `cycle_rej=1`), `CX: 6 → 3` (`-50.0%`), `1 - TVD = 1.0000`.
+  - BV `10q`: `10 → 2` qubits (`resets=8`, `cycle_rej=1`), `CX: 24 → 6` (`-75.0%`), `legal=true`.
+  - BV `16q`: `16 → 2` qubits (`resets=14`, `cycle_rej=1`), `CX: 70 → 10` (`-85.7%`), `legal=true`.
+- **Upstream OpenQASM 3 Compatibility Note**:
+  - Pinned `qiskit-qasm3-import 0.6.0` imports QCC-emitted `IfElseOp` (`if (c[i] == true)`) and `WhileLoopOp` (`while (c[i] == false)`) natively, while rejecting `SwitchStatement` (`QASM3ImporterError: node of type SwitchStatement is not supported`). Standard OpenQASM 3.0 `switch` is verified via `openqasm3 1.0.1` + QCC round-trip, and Qiskit `SwitchCaseOp` is bridged structurally via `crates/qcc-python/`.

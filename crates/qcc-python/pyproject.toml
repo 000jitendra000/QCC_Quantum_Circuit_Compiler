@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "qcc-py"
-version = "0.7.5"
+version = "0.8.0"
 description = "In-process Python bindings and Qiskit 2.6 transpiler plugin for the Quantum Circuit Compiler (QCC)"
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -528,15 +528,30 @@ impl<'a> Parser<'a> {
         if self.peek().kind != TokenKind::LParen {
             let sp = self.peek().span;
             self.error("expected '(' after 'if'", sp, "E0001");
-            self.skip_to_semicolon();
+            self.skip_unsupported_block_or_statement();
+            if self.peek().kind == TokenKind::Else {
+                self.advance();
+                self.skip_unsupported_block_or_statement();
+            }
             return None;
         }
         self.advance();
-        let condition = self.parse_condition_or()?;
+        let Some(condition) = self.parse_condition_or() else {
+            self.skip_unsupported_block_or_statement();
+            if self.peek().kind == TokenKind::Else {
+                self.advance();
+                self.skip_unsupported_block_or_statement();
+            }
+            return None;
+        };
         if self.peek().kind != TokenKind::RParen {
             let sp = self.peek().span;
             self.error("expected ')' after 'if' condition", sp, "E0001");
-            self.skip_to_semicolon();
+            self.skip_unsupported_block_or_statement();
+            if self.peek().kind == TokenKind::Else {
+                self.advance();
+                self.skip_unsupported_block_or_statement();
+            }
             return None;
         }
         self.advance();
@@ -584,15 +599,18 @@ impl<'a> Parser<'a> {
         if self.peek().kind != TokenKind::LParen {
             let sp = self.peek().span;
             self.error("expected '(' after 'while'", sp, "E0001");
-            self.skip_to_semicolon();
+            self.skip_unsupported_block_or_statement();
             return None;
         }
         self.advance();
-        let condition = self.parse_condition_or()?;
+        let Some(condition) = self.parse_condition_or() else {
+            self.skip_unsupported_block_or_statement();
+            return None;
+        };
         if self.peek().kind != TokenKind::RParen {
             let sp = self.peek().span;
             self.error("expected ')' after 'while' condition", sp, "E0001");
-            self.skip_to_semicolon();
+            self.skip_unsupported_block_or_statement();
             return None;
         }
         self.advance();

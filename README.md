@@ -21,8 +21,29 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.7.5`** (`qcc 0.7.5` Rust crate & CLI + isolated `qcc-py 0.7.5` PyO3/Qiskit plugin — Stage `V4-S04` complete)
-- **What's New in `v0.7.5` (Roadmap v4.0 Stage `V4-S04`, Phases 104–109, [`ADR-0011`](./docs/decisions/ADR-0011-nonlocal-phasepoly-zx.md))**:
+- **Current Release**: **`v0.8.0`** (`qcc 0.8.0` Rust crate & CLI + isolated `qcc-py 0.8.0` PyO3/Qiskit plugin — Stage `V4-S05` complete)
+- **What's New in `v0.8.0` (Roadmap v4.0 Stage `V4-S05`, Phases 110–115, [`ADR-0012`](./docs/decisions/ADR-0012-dynamic-circuits-control-flow.md))**:
+  - **Structured `ControlFlow` IR & Dynamic Target Capabilities (`4a22f67`, `d35d153`)**: Adds nested-region `Operation::ControlFlow` (`IfElse`, `WhileLoop`, `SwitchCase`, little-endian `ClassicalCondition` `<= 64` bits) with opaque barrier guards across all static optimizers, explicit opt-in `Target::dynamic_capabilities` (static targets remain fail-closed), OpenQASM 3 dynamic parsing/emission (`c[i] == true`/`false` for Qiskit `2.6.2` `qasm3.loads`; standard `switch`/`case`/`default` verified by `openqasm3 1.0.1` + QCC round-trip), and recursive `TargetLegalityValidator`.
+  - **Branch-Layout Reconciliation & Dynamic Compilation (`ab1770e`)**: Adds exact two-phase `reconcile_layout_swaps` (greedy + BFS spanning-tree leaf peeling, `100/100` pass across `linear_6`, `ring_6`, `heavy_hex_27` + `20/20` `heron_line_5` CZ/RZ/SX with exact `+1.5π` phase), `DynamicCircuitRouter` enforcing all 4 `ADR-0012` branch/loop join invariants, and recursive Stage 2/4/4.5 lowering while keeping static compilation untouched.
+  - **Causal-Cone MCMR Active Qubit Reuse (`e6b6c21`, opt-in `--mcmr-reuse`)**: `McmrQubitReusePass` with dual disjointness + `!has_path(birth, death)` DAG acyclicity guards, dual forward/reverse priority heuristic, conservative `BoxBoundary`/`ControlFlow` exclusion, and CLI/Python `mcmr_reuse_stats`.
+  - **Seeded Trajectory Simulator, Exact Branch Enumerator & Qiskit `ControlFlowOp` Bridge (`a177738`)**: Pure-Rust `SplitMix64` `simulate_dynamic_shots`, `enumerate_dynamic_branches`, `1 - TVD` helpers, GIL-released PyO3 bindings (`compile_dynamic_circuit`, `simulate_dynamic_qasm`, `enumerate_dynamic_qasm`), Qiskit `IfElseOp`/`WhileLoopOp`/`SwitchCaseOp` bridge (`dynamic_plugin.py`), and independent dynamic oracle (`tools/independent_oracle/tests/test_dynamic_oracle.py`, `4/4` fault injections caught).
+  - **Uncontended `v0.8.0` Dynamic, MCMR & Static Benchmarks (`target/v4_s05_v080_bench/v080_results.json`, 3 trials)**:
+
+| Target | Workload | QCC 2Q / SW | QCC Rust / Py ms | `1 - TVD` | Qiskit `2.6.2` O2 (2Q / ms) | Qiskit `2.6.2` O3 (2Q / ms) |
+|---|---|---:|---:|---:|---:|---:|
+| `eagle_5` | `teleport_1` | `2 / 0` | `2.41 / 2.81` | `1.0000` | `2 / 7.58` | `2 / 11.20` |
+| `eagle_5` | `rus_while` | `1 / 0` | `2.00 / 2.43` | `1.0000` | `1 / 6.46` | `1 / 7.74` |
+| `eagle_5` | `if_else_2branch` | `2 / 0` | `0.82 / 1.23` | `1.0000` | `2 / 7.34` | `2 / 7.36` |
+| `eagle_5` | `switch_3arm_def` | `1 / 0` | `1.73 / 2.19` | `1.0000` | `1 / 15.82` | `1 / 18.86` |
+| `heron_5` | `teleport_1` | `2 / 0` | `4.52 / 5.16` | `1.0000` | `2 / 6.72` | `2 / 16.49` |
+| `heron_5` | `rus_while` | `1 / 0` | `3.55 / 4.02` | `1.0000` | `1 / 6.03` | `1 / 6.16` |
+| `heron_5` | `if_else_2branch` | `2 / 0` | `3.24 / 4.18` | `1.0000` | `2 / 10.55` | `2 / 10.28` |
+| `heron_5` | `switch_3arm_def` | `1 / 0` | `2.80 / 3.43` | `1.0000` | `1 / 10.79` | `1 / 13.45` |
+
+  - **MCMR Bernstein-Vazirani & Dynamic Heavy-Hex 27**: `BV 5q: 5 → 2` qubits (`resets=3`, `CX: 6 → 3`, `0.47 ms`, `1 - TVD = 1.0000`); `BV 10q: 10 → 2` (`resets=8`, `CX: 24 → 6`, `1.02 ms`, `legal=true`); `BV 16q: 16 → 2` (`resets=14`, `CX: 70 → 10`, `-85.7%`, `2.04 ms`, `legal=true`); `HH27 dynamic: 2Q=5, sw=0, 1.04 / 1.96 ms, legal=true`.
+  - **Static Phase 70 Regression Check (`18/18` `Statevector < 1e-12`)**: `O2 B=1: 293 CX / d 601 (9.233e-16)`, `O2 B=4 + skak: 266 CX / d 597 (6.408e-16)`, `O3 B=4 + skak: 270 CX / d 633 (8.951e-16)`.
+  - **Honest Trade-offs**: Pinned `qiskit-qasm3-import 0.6.0` lacks `SwitchStatement` import support (handled via QCC's structural Python `SwitchCaseOp` bridge); `McmrQubitReusePass` stays opt-in (`--mcmr-reuse`, default `false`) and conservatively excludes `ControlFlow`/`BoxBoundary` wires.
+- **Previously Shipped in `v0.7.5` (Roadmap v4.0 Stage `V4-S04`, Phases 104–109, [`ADR-0011`](./docs/decisions/ADR-0011-nonlocal-phasepoly-zx.md))**:
   - **Affine Phase-Polynomial IR, `PMH` & `GraySynth` (`f31d6f2`, `38bee9b`)**: Strictly convex `{CX, RZ, Z, S, Sdg, T, Tdg, X}` extraction (`u64` bitmasks, exact spinor global phase, `500`-case round-trip worst error `1.546e-15`), Patel–Markov–Hayes linear CNOT synthesis (`16q`: `160.0 → 101.7 CX`, `-36.5%`), Amy–Azimzadeh–Mosca recursive `GraySynth`, and hard cost-gated `PhasePolynomialPass` (`500`-case `CX: 1103 → 989`, `-10.3%`, worst error `1.399e-15`).
   - **Symplectic `PauliNetworkPass` (`df9696d`)**: Compact `u64` signed Pauli strings with $O(1)$ symplectic commutation, exact $C^\dagger P C$ conjugation across all 11 Clifford generators (`608` matrix checks), commutation-aware gadget merging, balanced-depth $O(\log w)$ CNOT trees, and hard cost-gating (`Hamiltonian 2Q: 16 → 6`, `QAOA RZZ+2π: 3 → 1`, `500`-case `worst_err = 8.400e-16`).
   - **Pure-Safe-Rust Bounded `ZxSimplifyPass` & gFlow Extraction (`657107b`)**: Deterministic `Vec`/`BTreeMap`/`BTreeSet` open `ZxGraph` (zero new crates, zero `unsafe`) with exact global-phase tracking across `lcomp` (`1.388e-16`), `pivot` (`2.001e-16`), and `gadget_fuse` (`1.755e-16`), plus Backens et al. GF(2) frontier extraction (`H-CX-H-CZ: 2 → 0`, `3Q: 4 → 0`, `500`-case `2Q: 1440 → 1233`, `-14.4%`, `aborted = 0`, `worst_err = 9.092e-16`).
