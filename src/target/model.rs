@@ -12,10 +12,12 @@ use crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH;
 use crate::target::calibration::{Provenance, TargetCalibration};
 use crate::target::connectivity::{CouplingGraph, Directionality};
 use crate::target::error::TargetError;
+use crate::target::modular::ModularTopology;
 use crate::target::operation::{PhysicalQubitId, TargetOpId, TargetOperationDescriptor};
 use crate::target::resources::{ResourceConflict, ResourceModel, ResourceRequirement};
 use crate::target::synthesis_basis::SingleQubitBasis;
 use crate::target::timing::{OperationDuration, TimingModel};
+use crate::target::zoned::ZonedArchitecture;
 
 /// Explicit dynamic circuit execution capabilities declared by a hardware [`Target`].
 ///
@@ -87,6 +89,12 @@ pub struct Target {
     /// Optional dynamic circuit execution capabilities (`None` = static-only, fail-closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_capabilities: Option<DynamicCapabilities>,
+    /// Optional multi-core modular hardware topology (`None` = monolithic chip, `ADR-0013`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modular_topology: Option<ModularTopology>,
+    /// Optional zoned neutral-atom architecture metadata (`None` = fixed monolithic array, `ADR-0013`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoned_architecture: Option<ZonedArchitecture>,
 }
 
 impl Target {
@@ -101,7 +109,45 @@ impl Target {
             timing: None,
             resources: None,
             dynamic_capabilities: None,
+            modular_topology: None,
+            zoned_architecture: None,
         }
+    }
+
+    /// Attaches an optional multi-core [`ModularTopology`] to this target (`ADR-0013`).
+    pub fn with_modular_topology(mut self, topology: ModularTopology) -> Self {
+        self.modular_topology = Some(topology);
+        self
+    }
+
+    /// Returns the attached [`ModularTopology`], if this is a modular multi-core target.
+    #[inline]
+    pub fn modular_topology(&self) -> Option<&ModularTopology> {
+        self.modular_topology.as_ref()
+    }
+
+    /// Returns `true` if this target declares a multi-core [`ModularTopology`].
+    #[inline]
+    pub fn is_modular(&self) -> bool {
+        self.modular_topology.is_some()
+    }
+
+    /// Attaches an optional [`ZonedArchitecture`] to this target (`ADR-0013`).
+    pub fn with_zoned_architecture(mut self, architecture: ZonedArchitecture) -> Self {
+        self.zoned_architecture = Some(architecture);
+        self
+    }
+
+    /// Returns the attached [`ZonedArchitecture`], if this is a zoned neutral-atom target.
+    #[inline]
+    pub fn zoned_architecture(&self) -> Option<&ZonedArchitecture> {
+        self.zoned_architecture.as_ref()
+    }
+
+    /// Returns `true` if this target declares a [`ZonedArchitecture`].
+    #[inline]
+    pub fn is_zoned(&self) -> bool {
+        self.zoned_architecture.is_some()
     }
 
     /// Sets explicit dynamic circuit capabilities on this target.
@@ -338,6 +384,14 @@ impl Target {
             resources.validate(self.num_qubits, &declared_ops)?;
         }
 
+        if let Some(modular) = &self.modular_topology {
+            modular.validate(self.num_qubits)?;
+        }
+
+        if let Some(zoned) = &self.zoned_architecture {
+            zoned.validate(self.num_qubits)?;
+        }
+
         Ok(())
     }
 
@@ -396,6 +450,8 @@ pub struct TargetBuilder {
     timing: Option<TimingModel>,
     resources: Option<ResourceModel>,
     dynamic_capabilities: Option<DynamicCapabilities>,
+    modular_topology: Option<ModularTopology>,
+    zoned_architecture: Option<ZonedArchitecture>,
 }
 
 impl TargetBuilder {
@@ -410,6 +466,8 @@ impl TargetBuilder {
             timing: None,
             resources: None,
             dynamic_capabilities: None,
+            modular_topology: None,
+            zoned_architecture: None,
         }
     }
 
@@ -449,6 +507,18 @@ impl TargetBuilder {
         self
     }
 
+    /// Sets an optional multi-core [`ModularTopology`] (`ADR-0013`).
+    pub fn modular_topology(mut self, topology: ModularTopology) -> Self {
+        self.modular_topology = Some(topology);
+        self
+    }
+
+    /// Sets an optional [`ZonedArchitecture`] (`ADR-0013`).
+    pub fn zoned_architecture(mut self, architecture: ZonedArchitecture) -> Self {
+        self.zoned_architecture = Some(architecture);
+        self
+    }
+
     /// Builds and validates the [`Target`].
     pub fn build(self) -> Result<Target, TargetError> {
         let target = Target {
@@ -460,6 +530,8 @@ impl TargetBuilder {
             timing: self.timing,
             resources: self.resources,
             dynamic_capabilities: self.dynamic_capabilities,
+            modular_topology: self.modular_topology,
+            zoned_architecture: self.zoned_architecture,
         };
         target.validate()?;
         Ok(target)

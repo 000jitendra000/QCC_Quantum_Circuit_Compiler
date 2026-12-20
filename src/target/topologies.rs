@@ -16,7 +16,13 @@ use crate::gate_signature::ParameterDomain;
 use crate::target::connectivity::{CouplingGraph, Directionality, OperationConnectivity};
 use crate::target::error::TargetError;
 use crate::target::model::{Target, TargetBuilder};
+use crate::target::modular::{
+    CoreDescriptor, CoreId, InterCoreLink, InterCoreLinkKind, LinkId, ModularTopology,
+};
 use crate::target::operation::{PhysicalQubitId, TargetOperationBuilder};
+use crate::target::zoned::{
+    AodConstraints, SiteCoordinate, ZoneDescriptor, ZoneId, ZoneKind, ZoneRect, ZonedArchitecture,
+};
 
 /// Constructs an undirected 2D nearest-neighbor lattice [`CouplingGraph`] with
 /// `rows * cols` physical qubits indexed in row-major order `r * cols + c`.
@@ -627,4 +633,209 @@ pub fn analyze_topology_invariants(coupling: &CouplingGraph) -> TopologyGraphSum
         diameter: if is_connected { Some(max_dist) } else { None },
         is_bipartite,
     }
+}
+
+/// Constructs a deterministic, uncalibrated multi-core modular [`Target`] (`ADR-0013`).
+///
+/// Each core forms a connected undirected linear chain over its `compute_per_core + comm_per_core`
+/// physical qubits (compute qubits first, communication qubits at the tail) with **zero** direct
+/// cross-core native coupling edges. Adjacent cores `(c, c + 1)` are connected in a line by
+/// `InterCoreLinkKind::EprPair` links of capacity `link_capacity`. When `num_cores >= 3`, an
+/// additional ring link closes `(num_cores - 1, 0)`.
+///
+/// Native basis: `{rz, sx, cx}` (plus `measure` and `reset`). All durations, latencies, and
+/// error estimates remain explicitly `None` (Explicit Unknown Principle).
+///
+/// # Errors
+/// Returns [`TargetError::InvalidModularTopology`] if `num_cores == 0`, `compute_per_core == 0`,
+/// `num_cores > 1 && comm_per_core == 0`, or `link_capacity == 0`.
+pub fn modular_multi_core_target(
+    num_cores: usize,
+    compute_per_core: usize,
+    comm_per_core: usize,
+    link_capacity: usize,
+) -> Result<Target, TargetError> {
+    if num_cores == 0 {
+        return Err(TargetError::InvalidModularTopology {
+            reason: "modular_multi_core_target requires num_cores >= 1".to_string(),
+        });
+    }
+    if compute_per_core == 0 {
+        return Err(TargetError::InvalidModularTopology {
+            reason: "modular_multi_core_target requires compute_per_core >= 1".to_string(),
+        });
+    }
+    if num_cores > 1 && comm_per_core == 0 {
+        return Err(TargetError::InvalidModularTopology {
+            reason: "modular_multi_core_target requires comm_per_core >= 1 when num_cores > 1"
+                .to_string(),
+        });
+    }
+    if num_cores > 1 && link_capacity == 0 {
+        return Err(TargetError::InvalidModularTopology {
+            reason: "modular_multi_core_target requires link_capacity >= 1 when num_cores > 1"
+                .to_string(),
+        });
+    }
+
+    let per_core = compute_per_core + comm_per_core;
+    let total_qubits = num_cores * per_core;
+    let mut coupling = CouplingGraph::new(total_qubits, Directionality::Undirected);
+    let mut modular = ModularTopology::new();
+    let mut comm_ranges: Vec<Vec<PhysicalQubitId>> = Vec::with_capacity(num_cores);
+
+    for c in 0..num_cores {
+        let base = c * per_core;
+        let compute: Vec<PhysicalQubitId> = (0..compute_per_core)
+            .map(|i| PhysicalQubitId::new((base + i) as u32))
+            .collect();
+        let comm: Vec<PhysicalQubitId> = (0..comm_per_core)
+            .map(|i| PhysicalQubitId::new((base + compute_per_core + i) as u32))
+            .collect();
+
+        // Linear intra-core coupling chain (strictly isolated from all other cores).
+        for offset in 0..per_core.saturating_sub(1) {
+            let u = PhysicalQubitId::new((base + offset) as u32);
+            let v = PhysicalQubitId::new((base + offset + 1) as u32);
+            coupling.add_edge(u, v)?;
+        }
+
+        modular.add_core(CoreDescriptor::new(
+            CoreId::new(c as u32),
+            format!("core_{c}"),
+            compute,
+            comm.clone(),
+        ));
+        comm_ranges.push(comm);
+    }
+
+    // Line links (0-1, 1-2, ...) plus closing ring link when num_cores >= 3.
+    let mut pairs: Vec<(usize, usize)> = (0..num_cores.saturating_sub(1))
+        .map(|c| (c, c + 1))
+        .collect();
+    if num_cores >= 3 {
+        pairs.push((num_cores - 1, 0));
+    }
+
+    for (link_idx, (a, b)) in pairs.into_iter().enumerate() {
+        modular.add_link(InterCoreLink::new(
+            LinkId::new(link_idx as u32),
+            CoreId::new(a as u32),
+            CoreId::new(b as u32),
+            comm_ranges[a].iter().copied(),
+            comm_ranges[b].iter().copied(),
+            InterCoreLinkKind::EprPair,
+            link_capacity,
+        ));
+    }
+
+    modular.validate_coupling_isolation(&coupling)?;
+
+    let mut target =
+        build_uncalibrated_basis_target(format!("modular_{num_cores}c_{per_core}q"), &coupling);
+    target = target.with_modular_topology(modular);
+    target.validate()?;
+    Ok(target)
+}
+
+/// Constructs a deterministic, uncalibrated 3-zone neutral-atom [`Target`] (`ADR-0013`).
+///
+/// Partitions `storage_qubits + entangling_qubits + readout_qubits` into three
+/// non-overlapping horizontal spatial zones (`Storage`, `Entangling`, `Readout`) with
+/// 2D site coordinates spaced `10.0 um` apart and strict non-crossing [`AodConstraints`].
+///
+/// Native basis: `{rz, sx, cz}` (plus `measure` and `reset`) with all-to-all intra-zone
+/// `cz` edges inside `Entangling` only. All durations and errors remain explicitly `None`.
+///
+/// # Errors
+/// Returns [`TargetError::InvalidZonedArchitecture`] if any zone qubit count is zero or
+/// `entangling_qubits < 2`.
+pub fn zoned_neutral_atom_target(
+    storage_qubits: usize,
+    entangling_qubits: usize,
+    readout_qubits: usize,
+) -> Result<Target, TargetError> {
+    if storage_qubits == 0 || entangling_qubits < 2 || readout_qubits == 0 {
+        return Err(TargetError::InvalidZonedArchitecture {
+            reason: format!(
+                "zoned_neutral_atom_target requires storage>=1, entangling>=2, readout>=1; got ({storage_qubits}, {entangling_qubits}, {readout_qubits})"
+            ),
+        });
+    }
+
+    let total_qubits = storage_qubits + entangling_qubits + readout_qubits;
+    let max_width = storage_qubits.max(entangling_qubits).max(readout_qubits);
+    let pitch_um = 10.0_f64;
+    let x_max = (max_width as f64) * pitch_um;
+
+    let mut zoned =
+        ZonedArchitecture::new().with_aod(AodConstraints::strict_non_crossing(3, max_width));
+
+    let mut next_q = 0u32;
+    let storage_sites: Vec<PhysicalQubitId> = (0..storage_qubits)
+        .map(|i| {
+            let q = PhysicalQubitId::new(next_q);
+            next_q += 1;
+            zoned.set_site_coordinate(q, SiteCoordinate::new((i as f64 + 0.5) * pitch_um, 5.0));
+            q
+        })
+        .collect();
+    let entangling_sites: Vec<PhysicalQubitId> = (0..entangling_qubits)
+        .map(|i| {
+            let q = PhysicalQubitId::new(next_q);
+            next_q += 1;
+            zoned.set_site_coordinate(q, SiteCoordinate::new((i as f64 + 0.5) * pitch_um, 25.0));
+            q
+        })
+        .collect();
+    let readout_sites: Vec<PhysicalQubitId> = (0..readout_qubits)
+        .map(|i| {
+            let q = PhysicalQubitId::new(next_q);
+            next_q += 1;
+            zoned.set_site_coordinate(q, SiteCoordinate::new((i as f64 + 0.5) * pitch_um, 45.0));
+            q
+        })
+        .collect();
+
+    zoned.add_zone(
+        ZoneDescriptor::new(
+            ZoneId::new(0),
+            "storage_0",
+            ZoneKind::Storage,
+            storage_sites,
+        )
+        .with_bounds(ZoneRect::new(0.0, 0.0, x_max, 15.0))
+        .with_capacity(storage_qubits),
+    );
+    zoned.add_zone(
+        ZoneDescriptor::new(
+            ZoneId::new(1),
+            "entangling_0",
+            ZoneKind::Entangling,
+            entangling_sites.clone(),
+        )
+        .with_bounds(ZoneRect::new(0.0, 15.0, x_max, 35.0))
+        .with_capacity(entangling_qubits),
+    );
+    zoned.add_zone(
+        ZoneDescriptor::new(
+            ZoneId::new(2),
+            "readout_0",
+            ZoneKind::Readout,
+            readout_sites,
+        )
+        .with_bounds(ZoneRect::new(0.0, 35.0, x_max, 55.0))
+        .with_capacity(readout_qubits),
+    );
+
+    // Pairwise CZ connectivity inside the entangling zone (pairs (2k, 2k+1)).
+    let mut coupling = CouplingGraph::new(total_qubits, Directionality::Undirected);
+    for pair in entangling_sites.chunks_exact(2) {
+        coupling.add_edge(pair[0], pair[1])?;
+    }
+
+    let mut target = build_uncalibrated_cz_target(format!("zoned_atom_{total_qubits}q"), &coupling);
+    target = target.with_zoned_architecture(zoned);
+    target.validate()?;
+    Ok(target)
 }

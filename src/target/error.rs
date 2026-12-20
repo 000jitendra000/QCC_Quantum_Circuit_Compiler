@@ -199,6 +199,20 @@ pub enum TargetError {
         reason: String,
     },
 
+    /// Modular multi-core topology descriptor failed validation (`ADR-0013`).
+    #[error("invalid modular topology: {reason}")]
+    InvalidModularTopology {
+        /// Failure reason.
+        reason: String,
+    },
+
+    /// Zoned neutral-atom architecture descriptor failed validation (`ADR-0013`).
+    #[error("invalid zoned architecture: {reason}")]
+    InvalidZonedArchitecture {
+        /// Failure reason.
+        reason: String,
+    },
+
     /// Target description serialization failed.
     #[error("target serialization failed: {0}")]
     Serialization(String),

@@ -24,12 +24,14 @@ pub mod error;
 pub mod legality;
 pub mod metrics;
 pub mod model;
+pub mod modular;
 pub mod operation;
 pub mod query;
 pub mod resources;
 pub mod synthesis_basis;
 pub mod timing;
 pub mod topologies;
+pub mod zoned;
 
 pub use calibration::{
     canonical_qubit_pair, parse_timestamp_to_epoch_seconds, Provenance, QubitCalibration,
@@ -45,6 +47,10 @@ pub use legality::{
 };
 pub use metrics::{DurationCost, ErrorCost, MetricKind, MetricValue};
 pub use model::{DynamicCapabilities, Target, TargetBuilder};
+pub use modular::{
+    CoreDescriptor, CoreId, CoreQubitRole, InterCoreLink, InterCoreLinkKind, LinkId,
+    ModularTopology,
+};
 pub use operation::{
     PhysicalQubitId, TargetOpId, TargetOperationBuilder, TargetOperationDescriptor,
 };
@@ -63,5 +69,9 @@ pub use topologies::{
     analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,
     heavy_hex_133, heavy_hex_133_coupling, heavy_hex_133_fractional, heavy_hex_156,
     heavy_hex_156_coupling, heavy_hex_156_fractional, heavy_hex_27, heavy_hex_27_coupling,
-    heavy_hex_65, heavy_hex_65_coupling, heron_line_5_fractional, TopologyGraphSummary,
+    heavy_hex_65, heavy_hex_65_coupling, heron_line_5_fractional, modular_multi_core_target,
+    zoned_neutral_atom_target, TopologyGraphSummary,
+};
+pub use zoned::{
+    AodConstraints, SiteCoordinate, ZoneDescriptor, ZoneId, ZoneKind, ZoneRect, ZonedArchitecture,
 };
