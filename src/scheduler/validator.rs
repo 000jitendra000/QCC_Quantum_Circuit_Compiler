@@ -1091,4 +1091,216 @@ impl ScheduleValidator {
             violations,
         }
     }
+
+    /// Independently validates a [`crate::scheduler::ModularSchedule`] against `target`'s
+    /// modular link capacities, communication-qubit exclusivity, declared link latencies,
+    /// and causal predecessor ordering using a deterministic sweep-line event scan (`ADR-0013`).
+    pub fn validate_modular_schedule(
+        &self,
+        schedule: &crate::scheduler::inter_core::ModularSchedule,
+        target: &Target,
+    ) -> ScheduleValidationReport {
+        use std::collections::BTreeMap;
+
+        let eps = self.time_epsilon;
+        let mut violations = Vec::new();
+        let Some(modular) = target.modular_topology() else {
+            violations.push(ScheduleValidationError::MissingResourceModel {
+                target: target.name().to_string(),
+            });
+            return ScheduleValidationReport {
+                circuit_name: "modular_schedule".to_string(),
+                target_name: target.name().to_string(),
+                operations_checked: schedule.operations.len(),
+                is_valid: false,
+                violations,
+            };
+        };
+
+        // 1. Validate transfer metadata, durations, and build op timing index.
+        let mut op_end: BTreeMap<OperationId, f64> = BTreeMap::new();
+        let mut op_start: BTreeMap<OperationId, f64> = BTreeMap::new();
+
+        for op in &schedule.operations {
+            if !op.start_time.is_finite()
+                || !op.duration.is_finite()
+                || !op.end_time.is_finite()
+                || op.start_time < -eps
+                || op.duration < -eps
+                || (op.end_time - (op.start_time + op.duration)).abs() > eps
+            {
+                violations.push(ScheduleValidationError::InvalidTiming {
+                    op_id: op.id,
+                    reason: format!(
+                        "invalid interval start={} duration={} end={}",
+                        op.start_time, op.duration, op.end_time
+                    ),
+                });
+            }
+            op_start.insert(op.id, op.start_time);
+            op_end.insert(op.id, op.end_time);
+        }
+
+        // Check causal predecessors for all scheduled operations.
+        for op in &schedule.operations {
+            for &pred in &op.predecessors {
+                if let Some(&pred_end) = op_end.get(&pred) {
+                    if op.start_time + eps < pred_end {
+                        violations.push(ScheduleValidationError::PredecessorViolation {
+                            op_id: op.id,
+                            pred_id: pred,
+                            op_start: op.start_time,
+                            pred_end,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Validate every inter-core transfer against declared link latency & capacity.
+        let mut link_events: BTreeMap<crate::target::modular::LinkId, Vec<(f64, i8, OperationId)>> =
+            BTreeMap::new();
+
+        for tr in &schedule.transfers {
+            if !tr.start_time_ns.is_finite()
+                || !tr.duration_ns.is_finite()
+                || !tr.end_time_ns.is_finite()
+                || tr.start_time_ns < -eps
+                || tr.duration_ns < -eps
+                || (tr.end_time_ns - (tr.start_time_ns + tr.duration_ns)).abs() > eps
+            {
+                violations.push(ScheduleValidationError::InvalidTiming {
+                    op_id: tr.op_id,
+                    reason: format!(
+                        "invalid transfer interval start={} duration={} end={}",
+                        tr.start_time_ns, tr.duration_ns, tr.end_time_ns
+                    ),
+                });
+                continue;
+            }
+
+            let Some(link) = modular.links.get(&tr.link_id) else {
+                violations.push(ScheduleValidationError::InvalidTiming {
+                    op_id: tr.op_id,
+                    reason: format!("transfer references unknown {}", tr.link_id),
+                });
+                continue;
+            };
+
+            match link.latency_ns {
+                None => violations.push(ScheduleValidationError::UnknownDuration {
+                    op_id: tr.op_id,
+                    op_name: format!("inter_core_link:{}", tr.link_id.0),
+                    operands: vec![tr.comm_src, tr.comm_dst],
+                }),
+                Some(expected_ns) => {
+                    if (tr.duration_ns - expected_ns).abs() > eps {
+                        violations.push(ScheduleValidationError::DurationMismatch {
+                            op_id: tr.op_id,
+                            expected_ns,
+                            actual_ns: tr.duration_ns,
+                        });
+                    }
+                }
+            }
+
+            for &pred in &tr.predecessors {
+                if let Some(&pred_end) = op_end.get(&pred) {
+                    if tr.start_time_ns + eps < pred_end {
+                        violations.push(ScheduleValidationError::PredecessorViolation {
+                            op_id: tr.op_id,
+                            pred_id: pred,
+                            op_start: tr.start_time_ns,
+                            pred_end,
+                        });
+                    }
+                }
+            }
+
+            if tr.end_time_ns > tr.start_time_ns + eps {
+                let events = link_events.entry(tr.link_id).or_default();
+                events.push((tr.start_time_ns, 1, tr.op_id));
+                events.push((tr.end_time_ns, -1, tr.op_id));
+            }
+        }
+
+        // Sweep-line check for every inter-core link capacity (end -1 before start +1 at ties).
+        for (link_id, mut events) in link_events {
+            let cap = modular.links[&link_id].capacity;
+            events.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2 .0.cmp(&b.2 .0))
+            });
+            let mut active = 0usize;
+            for (t, delta, _) in events {
+                if delta < 0 {
+                    active = active.saturating_sub(1);
+                } else {
+                    active += 1;
+                    if active > cap {
+                        violations.push(ScheduleValidationError::CapacityExceeded {
+                            resource: ResourceId::InterCoreLink(link_id.0),
+                            capacity: cap,
+                            usage: active,
+                            time: t,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Sweep-line single-occupancy check across all physical/communication qubits.
+        let mut qubit_intervals: BTreeMap<PhysicalQubitId, Vec<(f64, f64, OperationId)>> =
+            BTreeMap::new();
+        for op in &schedule.operations {
+            if op.end_time > op.start_time + eps && !op.name.eq_ignore_ascii_case("barrier") {
+                for &pq in &op.operands {
+                    qubit_intervals.entry(pq).or_default().push((
+                        op.start_time,
+                        op.end_time,
+                        op.id,
+                    ));
+                }
+            }
+        }
+        // Also fold in transfers in case a caller mutated `schedule.transfers` independently.
+        let seen_op_ids: BTreeSet<OperationId> = schedule.operations.iter().map(|o| o.id).collect();
+        for tr in &schedule.transfers {
+            if !seen_op_ids.contains(&tr.op_id) && tr.end_time_ns > tr.start_time_ns + eps {
+                for pq in [tr.comm_src, tr.comm_dst] {
+                    qubit_intervals.entry(pq).or_default().push((
+                        tr.start_time_ns,
+                        tr.end_time_ns,
+                        tr.op_id,
+                    ));
+                }
+            }
+        }
+
+        for (pq, mut ivs) in qubit_intervals {
+            ivs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2 .0.cmp(&b.2 .0)));
+            for pair in ivs.windows(2) {
+                let (s1, e1, id1) = pair[0];
+                let (s2, _e2, id2) = pair[1];
+                if s2 + eps < e1 {
+                    violations.push(ScheduleValidationError::QubitCollision {
+                        op1: id1,
+                        op2: id2,
+                        qubit: pq,
+                        interval: (s2.max(s1), e1),
+                    });
+                }
+            }
+        }
+
+        let is_valid = violations.is_empty();
+        ScheduleValidationReport {
+            circuit_name: "modular_schedule".to_string(),
+            target_name: target.name().to_string(),
+            operations_checked: schedule.operations.len() + schedule.transfers.len(),
+            is_valid,
+            violations,
+        }
+    }
 }

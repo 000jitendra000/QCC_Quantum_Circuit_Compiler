@@ -6,6 +6,7 @@
 pub mod alap;
 pub mod asap;
 pub mod dynamical_decoupling;
+pub mod inter_core;
 pub mod output;
 pub mod resource_calendar;
 pub mod resource_constraints;
@@ -25,6 +26,10 @@ pub use asap::{AsapScheduler, ScheduleConfig};
 pub use dynamical_decoupling::{
     DdSequence, DynamicalDecouplingConfig, DynamicalDecouplingPass, DynamicalDecouplingReport,
     DynamicalDecouplingResult,
+};
+pub use inter_core::{
+    schedule_modular_routed_circuit, schedule_modular_transfers, ModularSchedule,
+    ScheduledTransfer, TransferRequest,
 };
 pub use output::{
     OperationTiming, ScheduleOutput, ScheduleSummary, ScheduledOperationOutput, TimingKind,

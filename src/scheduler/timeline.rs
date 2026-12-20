@@ -30,6 +30,8 @@ pub enum TimelineLaneKind {
     DriveLine(u32),
     /// Signal acquisition unit or digitizer channel lane.
     AcquisitionUnit(u32),
+    /// Inter-core communication link lane (`LinkId`, `ADR-0013`).
+    InterCoreLink(u32),
     /// Classical bit register wire lane.
     ClassicalBit(ClassicalBitId),
     /// Custom named hardware execution channel.
@@ -55,6 +57,7 @@ impl TimelineLaneKind {
             Self::ReadoutLine(line) => format!("readout_line_{line}"),
             Self::DriveLine(line) => format!("drive_line_{line}"),
             Self::AcquisitionUnit(unit) => format!("acquisition_unit_{unit}"),
+            Self::InterCoreLink(link_id) => format!("inter_core_link_{link_id}"),
             Self::ClassicalBit(bit) => format!("cbit_{}", bit.0),
             Self::Custom(name) => format!("custom_{name}"),
         }
@@ -68,6 +71,7 @@ impl TimelineLaneKind {
             Self::ReadoutLine(line) => format!("Feedline {line}"),
             Self::DriveLine(line) => format!("Drive Line {line}"),
             Self::AcquisitionUnit(unit) => format!("Acq Unit {unit}"),
+            Self::InterCoreLink(link_id) => format!("Inter-Core Link {link_id}"),
             Self::ClassicalBit(bit) => format!("CBit {}", bit.0),
             Self::Custom(name) => name.clone(),
         }
@@ -269,6 +273,12 @@ impl TimelineData {
                         .entry(kind.clone())
                         .or_insert_with(|| TimelineLane::new(kind));
                 }
+                ResourceId::InterCoreLink(link_id) => {
+                    let kind = TimelineLaneKind::InterCoreLink(*link_id);
+                    lanes_map
+                        .entry(kind.clone())
+                        .or_insert_with(|| TimelineLane::new(kind));
+                }
                 ResourceId::Custom(name) => {
                     let kind = TimelineLaneKind::Custom(name.clone());
                     lanes_map
@@ -362,6 +372,13 @@ impl TimelineData {
                     }
                     ResourceId::AcquisitionUnit(unit) => {
                         let kind = TimelineLaneKind::AcquisitionUnit(*unit);
+                        lanes_map
+                            .entry(kind.clone())
+                            .or_insert_with(|| TimelineLane::new(kind))
+                            .add_block(block.clone());
+                    }
+                    ResourceId::InterCoreLink(link_id) => {
+                        let kind = TimelineLaneKind::InterCoreLink(*link_id);
                         lanes_map
                             .entry(kind.clone())
                             .or_insert_with(|| TimelineLane::new(kind))

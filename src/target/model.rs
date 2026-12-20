@@ -380,12 +380,16 @@ impl Target {
             timing.validate(self.num_qubits, &declared_ops)?;
         }
 
-        if let Some(resources) = &self.resources {
-            resources.validate(self.num_qubits, &declared_ops)?;
-        }
-
         if let Some(modular) = &self.modular_topology {
             modular.validate(self.num_qubits)?;
+        }
+
+        if let Some(resources) = &self.resources {
+            resources.validate_with_modular(
+                self.num_qubits,
+                &declared_ops,
+                self.modular_topology.as_ref(),
+            )?;
         }
 
         if let Some(zoned) = &self.zoned_architecture {

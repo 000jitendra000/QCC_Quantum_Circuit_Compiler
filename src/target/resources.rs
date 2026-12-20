@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::target::error::TargetError;
+use crate::target::modular::ModularTopology;
 use crate::target::operation::{PhysicalQubitId, TargetOpId};
 
 /// Strongly typed identifier for a hardware execution resource.
@@ -25,6 +26,8 @@ pub enum ResourceId {
     DriveLine(u32),
     /// Signal acquisition unit or digitizer channel.
     AcquisitionUnit(u32),
+    /// Capacity-bounded inter-core communication link (`LinkId`, `ADR-0013`).
+    InterCoreLink(u32),
     /// Custom named hardware resource.
     Custom(String),
 }
@@ -49,6 +52,7 @@ impl fmt::Display for ResourceId {
             Self::ReadoutLine(line) => write!(f, "readout_line:{line}"),
             Self::DriveLine(line) => write!(f, "drive_line:{line}"),
             Self::AcquisitionUnit(unit) => write!(f, "acquisition_unit:{unit}"),
+            Self::InterCoreLink(link_id) => write!(f, "inter_core_link:{link_id}"),
             Self::Custom(name) => write!(f, "custom:{name}"),
         }
     }
@@ -608,6 +612,56 @@ impl ResourceModel {
             }
         }
 
+        Ok(())
+    }
+
+    /// Constructs a [`ResourceModel`] populated with capacity entries from a [`ModularTopology`].
+    ///
+    /// Leaves monolithic default operation requirements empty so callers control intra-core
+    /// concurrency constraints explicitly.
+    pub fn from_modular_topology(modular: &ModularTopology) -> Self {
+        let mut model = Self::new();
+        model.populate_inter_core_links(modular);
+        model
+    }
+
+    /// Inserts `ResourceId::InterCoreLink(link.id.0)` capacity limits from `modular`.
+    pub fn populate_inter_core_links(&mut self, modular: &ModularTopology) {
+        for (&link_id, link) in &modular.links {
+            self.set_capacity(ResourceId::InterCoreLink(link_id.0), link.capacity);
+        }
+    }
+
+    /// Validates this resource model including cross-checking any `ResourceId::InterCoreLink`
+    /// capacities against `modular` (`ADR-0013`).
+    pub fn validate_with_modular(
+        &self,
+        target_capacity: usize,
+        declared_ops: &BTreeSet<TargetOpId>,
+        modular: Option<&ModularTopology>,
+    ) -> Result<(), TargetError> {
+        self.validate(target_capacity, declared_ops)?;
+        for entry in &self.capacities {
+            if let ResourceId::InterCoreLink(id) = entry.resource {
+                let Some(m) = modular else {
+                    return Err(TargetError::InvalidResourceModel {
+                        reason: format!(
+                            "resource 'inter_core_link:{id}' declared on non-modular target"
+                        ),
+                    });
+                };
+                if !m
+                    .links
+                    .contains_key(&crate::target::modular::LinkId::new(id))
+                {
+                    return Err(TargetError::InvalidResourceModel {
+                        reason: format!(
+                            "resource 'inter_core_link:{id}' references unknown LinkId({id})"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 

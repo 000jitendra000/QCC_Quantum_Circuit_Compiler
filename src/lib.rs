@@ -176,16 +176,17 @@ pub use routing::{
     WeightedPlacer, DEFAULT_MAX_CANDIDATES, HARD_MAX_CANDIDATE_LIMIT,
 };
 pub use scheduler::{
-    AlapMakespanPolicy, AlapScheduler, AsapScheduler, BlockingOpSummary, ConcurrencyAnalysis,
-    DdSequence, DependencyLinkKind, DynamicalDecouplingConfig, DynamicalDecouplingPass,
-    DynamicalDecouplingReport, DynamicalDecouplingResult, InhibitingConstraint, OperationTiming,
+    schedule_modular_routed_circuit, schedule_modular_transfers, AlapMakespanPolicy, AlapScheduler,
+    AsapScheduler, BlockingOpSummary, ConcurrencyAnalysis, DdSequence, DependencyLinkKind,
+    DynamicalDecouplingConfig, DynamicalDecouplingPass, DynamicalDecouplingReport,
+    DynamicalDecouplingResult, InhibitingConstraint, ModularSchedule, OperationTiming,
     PlacementBlocker, ReadoutGroup, ReadoutSynchronizationPolicy, ResourceCalendar,
     ResourceConflictReason, ResourceConflictReport, ResourceConstrainedScheduler,
     ResourceConstraintManager, ResourceReservation, ResourceScheduleResult, Schedule,
     ScheduleConfig, ScheduleError, ScheduleOutput, ScheduleSummary, ScheduleValidationError,
     ScheduleValidationReport, ScheduleValidator, ScheduledOperation, ScheduledOperationOutput,
-    SchedulingTraceEntry, SharedControlGroup, TimelineBlock, TimelineData, TimelineDependencyLink,
-    TimelineLane, TimelineLaneKind, TimingKind,
+    ScheduledTransfer, SchedulingTraceEntry, SharedControlGroup, TimelineBlock, TimelineData,
+    TimelineDependencyLink, TimelineLane, TimelineLaneKind, TimingKind, TransferRequest,
 };
 pub use simulator::{
     classical_fidelity_1_minus_tvd, counts_to_probabilities, enumerate_dynamic_branches,
