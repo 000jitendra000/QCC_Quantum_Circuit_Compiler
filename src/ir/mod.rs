@@ -16,6 +16,7 @@
 
 pub mod annotation;
 pub mod circuit;
+pub mod control_flow;
 pub mod edge;
 pub mod error;
 pub mod graph;
@@ -30,6 +31,10 @@ pub mod wire;
 // Re-export primary types for ergonomic compiler access
 pub use annotation::{BoxAnnotation, DurationSpec, IrDurationUnit};
 pub use circuit::{Circuit, ClassicalRegister, QuantumRegister};
+pub use control_flow::{
+    ClassicalCondition, ClassicalRegisterRef, ControlFlowOp, SwitchCaseArm,
+    DEFAULT_WHILE_MAX_ITERATIONS, MAX_CLASSICAL_REGISTER_WIDTH, MAX_CONTROL_FLOW_DEPTH,
+};
 pub use edge::{DependencyKind, WireDependency};
 pub use error::{IrError, IrValidationError};
 pub use graph::CircuitGraph;

@@ -911,6 +911,11 @@ fn extract_compiled_result(
                     "timing-region box boundary '{annotation}' cannot be silently dropped in Python FFI output"
                 )));
             }
+            Operation::ControlFlow { op, .. } => {
+                return Err(PyValueError::new_err(format!(
+                    "dynamic control_flow operation '{op}' is unsupported in static Python FFI output until Phase 114"
+                )));
+            }
         }
     }
 
@@ -1877,6 +1882,11 @@ fn extract_batched_result(
             Operation::BoxBoundary { annotation, .. } => {
                 return Err(PyValueError::new_err(format!(
                     "timing-region box boundary '{annotation}' cannot be silently dropped in Python FFI output"
+                )));
+            }
+            Operation::ControlFlow { op, .. } => {
+                return Err(PyValueError::new_err(format!(
+                    "dynamic control_flow operation '{op}' is unsupported in static Python FFI output until Phase 114"
                 )));
             }
         }

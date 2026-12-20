@@ -286,6 +286,15 @@ impl OpenQasmEmitter {
                         ),
                     });
                 }
+                Operation::ControlFlow { op, .. } => {
+                    return Err(OpenQasmError::UnsupportedOperation {
+                        op_id: Some(op_id),
+                        operation: "control_flow".to_string(),
+                        reason: format!(
+                            "dynamic control_flow operation '{op}' cannot be emitted in static OpenQASM 3 output until Phase 111"
+                        ),
+                    });
+                }
             }
         }
 

@@ -270,6 +270,13 @@ pub fn elide_logical_swaps(circuit: &Circuit) -> Result<(Circuit, ElidedSwapPerm
                 let prov = vec![node.id];
                 elided.add_operation_with_provenance(rewritten_op, prov)?;
             }
+            Operation::ControlFlow { .. } => {
+                return Err(IrError::Validation(
+                    crate::ir::error::IrValidationError::InvalidControlFlow {
+                        reason: "logical SWAP elision does not support dynamic control_flow regions until Phase 112".to_string(),
+                    },
+                ));
+            }
             Operation::Classical {
                 name,
                 reads,

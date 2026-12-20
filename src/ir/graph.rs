@@ -306,20 +306,24 @@ impl CircuitGraph {
 
             // Write-After-Write
             if let Some(prev) = prev_writer {
-                self.add_edge_internal(
-                    prev,
-                    op_id,
-                    WireDependency::new(wire, DependencyKind::ClassicalWaw),
-                )?;
+                if prev != op_id {
+                    self.add_edge_internal(
+                        prev,
+                        op_id,
+                        WireDependency::new(wire, DependencyKind::ClassicalWaw),
+                    )?;
+                }
             }
 
-            // Write-After-Read (to all outstanding readers)
+            // Write-After-Read (to all outstanding readers; skip self when one op reads & writes the same bit)
             for reader in prev_readers {
-                self.add_edge_internal(
-                    reader,
-                    op_id,
-                    WireDependency::new(wire, DependencyKind::ClassicalWar),
-                )?;
+                if reader != op_id {
+                    self.add_edge_internal(
+                        reader,
+                        op_id,
+                        WireDependency::new(wire, DependencyKind::ClassicalWar),
+                    )?;
+                }
             }
         }
 

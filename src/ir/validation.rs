@@ -28,6 +28,13 @@ pub fn canonical_gate_signature(gate_name: &str) -> Option<(usize, usize)> {
 ///    and that classical dependency kinds (RAW, WAR, WAW) reflect actual read/write access.
 /// 7. **Topological Schedulability**: Ensures deterministic topological ordering succeeds.
 pub fn validate_circuit(circuit: &Circuit) -> Result<(), IrValidationError> {
+    validate_circuit_with_depth(circuit, 0)
+}
+
+pub(crate) fn validate_circuit_with_depth(
+    circuit: &Circuit,
+    current_depth: usize,
+) -> Result<(), IrValidationError> {
     // 1. Acyclicity check
     if circuit.graph.is_cyclic() {
         return Err(IrValidationError::CycleDetected);
@@ -231,6 +238,22 @@ pub fn validate_circuit(circuit: &Circuit) -> Result<(), IrValidationError> {
                         return Err(IrValidationError::UndeclaredClassicalBit { op_id, bit: c.0 });
                     }
                 }
+            }
+            Operation::ControlFlow { op, qubits } => {
+                let expected_qubits = op.touched_qubits();
+                if qubits != &expected_qubits {
+                    return Err(IrValidationError::InvalidControlFlow {
+                        reason: format!(
+                            "control_flow cached qubits {qubits:?} do not match nested touched qubits {expected_qubits:?}"
+                        ),
+                    });
+                }
+                for &q in qubits {
+                    if q.0 >= total_qubits {
+                        return Err(IrValidationError::UndeclaredQubit { op_id, qubit: q.0 });
+                    }
+                }
+                op.validate(op_id, total_qubits, total_bits, current_depth + 1)?;
             }
         }
     }

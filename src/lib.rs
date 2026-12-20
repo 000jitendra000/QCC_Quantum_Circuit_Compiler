@@ -107,9 +107,11 @@ pub use ir::{
     check_convexity, circuit_from_json, circuit_to_json, circuit_to_json_pretty, expand_operation,
     fuse_operations, insert_after, insert_at_end, insert_at_start, insert_before, remove_operation,
     replace_operation, BoxAnnotation, Circuit, CircuitGraph, CircuitTransaction, ClassicalBitId,
-    ClassicalRegister, DependencyKind, DurationSpec, IrDurationUnit, IrError, IrValidationError,
-    NodeData, Operation, OperationId, ParameterExpr, QuantumRegister, QubitId, RewriteError,
-    RewriteResult, WireAccessState, WireDependency, WireId,
+    ClassicalCondition, ClassicalRegister, ClassicalRegisterRef, ControlFlowOp, DependencyKind,
+    DurationSpec, IrDurationUnit, IrError, IrValidationError, NodeData, Operation, OperationId,
+    ParameterExpr, QuantumRegister, QubitId, RewriteError, RewriteResult, SwitchCaseArm,
+    WireAccessState, WireDependency, WireId, DEFAULT_WHILE_MAX_ITERATIONS,
+    MAX_CLASSICAL_REGISTER_WIDTH, MAX_CONTROL_FLOW_DEPTH,
 };
 pub use opt::{
     AnalysisId, CompilerPass, PassContext, PassError, PassExecutionStatus, PassExecutionTrace,

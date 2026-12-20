@@ -219,7 +219,8 @@ pub trait DecompositionTemplate: Send + Sync {
             | Operation::Reset { .. }
             | Operation::Barrier { .. }
             | Operation::BoxBoundary { .. }
-            | Operation::Classical { .. } => {
+            | Operation::Classical { .. }
+            | Operation::ControlFlow { .. } => {
                 return Err(TemplateError::NonUnitaryOperation {
                     template: self.name().to_string(),
                     operation: node.operation.name().to_string(),

@@ -112,4 +112,8 @@ pub enum IrValidationError {
     /// Invalid timing-region (`BoxOp`) or stretch-delay annotation.
     #[error("invalid box annotation in operation {op_id:?}: {reason}")]
     InvalidBoxAnnotation { op_id: OperationId, reason: String },
+
+    /// Invalid structured dynamic `control_flow` operation or predicate.
+    #[error("invalid control_flow operation: {reason}")]
+    InvalidControlFlow { reason: String },
 }

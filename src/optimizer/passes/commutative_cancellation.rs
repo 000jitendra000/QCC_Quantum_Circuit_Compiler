@@ -496,6 +496,7 @@ fn check_cx_intervening(
     match op {
         Operation::Barrier { .. }
         | Operation::BoxBoundary { .. }
+        | Operation::ControlFlow { .. }
         | Operation::Measure { .. }
         | Operation::Reset { .. } => Err(CommutativeRejectionReason::NonUnitaryOrBarrier),
         Operation::Classical { .. } => Err(CommutativeRejectionReason::ClassicalHazard),
@@ -586,6 +587,7 @@ fn check_cz_intervening(
     match op {
         Operation::Barrier { .. }
         | Operation::BoxBoundary { .. }
+        | Operation::ControlFlow { .. }
         | Operation::Measure { .. }
         | Operation::Reset { .. } => Err(CommutativeRejectionReason::NonUnitaryOrBarrier),
         Operation::Classical { .. } => Err(CommutativeRejectionReason::ClassicalHazard),

@@ -213,6 +213,11 @@ pub fn reverse_circuit(circuit: &Circuit) -> Result<Circuit, RoutingError> {
                 )
                 .map_err(|e| RoutingError::Ir(e.to_string()))?;
             }
+            Operation::ControlFlow { op, .. } => {
+                return Err(RoutingError::Ir(format!(
+                    "dynamic control_flow operation '{op}' is unsupported in static SABRE routing until Phase 112"
+                )));
+            }
             Operation::Measure { .. } => {
                 return Err(RoutingError::NonUnitaryReverseTraversal(
                     "measurement operation is non-unitary and cannot be semantically inverted; reverse circuit traversal is strictly restricted to unitary operations and barriers".to_string(),

@@ -312,6 +312,18 @@ pub fn execute_inspect(opts: &InspectOptions) -> CliExitCode {
                                 .join(", ");
                             format!("{annotation} {q_str}")
                         }
+                        Operation::ControlFlow { op, qubits } => {
+                            let q_str = qubits
+                                .iter()
+                                .map(|q| format!("q[{}]", q.0))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            if q_str.is_empty() {
+                                format!("{op}")
+                            } else {
+                                format!("{op} on [{q_str}]")
+                            }
+                        }
                         Operation::Classical {
                             name,
                             reads,

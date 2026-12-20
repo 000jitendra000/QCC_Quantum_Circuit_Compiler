@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::annotation::BoxAnnotation;
+use crate::ir::control_flow::ControlFlowOp;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::{ClassicalBitId, QubitId};
 use crate::quantum::gate::Gate;
@@ -72,6 +73,18 @@ pub enum Operation {
         /// Classical bits written.
         writes: Vec<ClassicalBitId>,
     },
+    /// Structured dynamic control-flow region (`ADR-0012`, `V4-S05.P110`).
+    ///
+    /// Acts as an opaque quantum+classical barrier across all qubits touched in any nested
+    /// body and all classical bits read/written by predicates or nested bodies. Static
+    /// optimizers must never merge, cancel, fuse, or commute across it, and static
+    /// verifiers/simulators/backends fail closed until Phases 111–114 wire dynamic support.
+    ControlFlow {
+        /// Structured control-flow payload (`IfElse`, `WhileLoop`, `SwitchCase`).
+        op: Box<ControlFlowOp>,
+        /// Sorted, deduplicated union of all qubits touched inside nested bodies.
+        qubits: Vec<QubitId>,
+    },
 }
 
 impl Operation {
@@ -137,6 +150,15 @@ impl Operation {
         }
     }
 
+    /// Constructs a structured dynamic control-flow operation, caching its sorted touched-qubit union.
+    pub fn control_flow(op: ControlFlowOp) -> Self {
+        let qubits = op.touched_qubits();
+        Self::ControlFlow {
+            op: Box::new(op),
+            qubits,
+        }
+    }
+
     /// Returns the wire effects induced by this operation for dependency graph construction.
     pub fn wire_effects(&self) -> WireEffects {
         match self {
@@ -170,6 +192,12 @@ impl Operation {
                 classical_writes: writes.clone(),
                 is_barrier: false,
             },
+            Self::ControlFlow { op, qubits } => WireEffects {
+                quantum_writes: qubits.clone(),
+                classical_reads: op.read_clbits(),
+                classical_writes: op.written_clbits(),
+                is_barrier: true,
+            },
         }
     }
 
@@ -178,7 +206,8 @@ impl Operation {
         match self {
             Self::Gate { qubits, .. }
             | Self::Barrier { qubits }
-            | Self::BoxBoundary { qubits, .. } => qubits,
+            | Self::BoxBoundary { qubits, .. }
+            | Self::ControlFlow { qubits, .. } => qubits,
             Self::Measure { qubit, .. } | Self::Reset { qubit } => std::slice::from_ref(qubit),
             Self::Classical { .. } => &[],
         }
@@ -201,6 +230,11 @@ impl Operation {
             Self::Barrier { .. } => "barrier",
             Self::BoxBoundary { annotation, .. } => annotation.label.as_str(),
             Self::Classical { name, .. } => name,
+            Self::ControlFlow { op, .. } => match op.as_ref() {
+                ControlFlowOp::IfElse { .. } => "control_flow:if_else",
+                ControlFlowOp::WhileLoop { .. } => "control_flow:while_loop",
+                ControlFlowOp::SwitchCase { .. } => "control_flow:switch_case",
+            },
         }
     }
 
@@ -223,7 +257,7 @@ impl Operation {
             Self::Measure { .. } => SemanticClass::Measurement,
             Self::Reset { .. } => SemanticClass::Reset,
             Self::Barrier { .. } | Self::BoxBoundary { .. } => SemanticClass::Barrier,
-            Self::Classical { .. } => SemanticClass::ClassicalControl,
+            Self::Classical { .. } | Self::ControlFlow { .. } => SemanticClass::ClassicalControl,
         }
     }
 }
@@ -298,6 +332,7 @@ impl fmt::Display for Operation {
                 }
                 Ok(())
             }
+            Self::ControlFlow { op, .. } => write!(f, "{op}"),
         }
     }
 }

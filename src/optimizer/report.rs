@@ -63,7 +63,9 @@ impl CircuitMetrics {
                     let mnemonic = node.operation.name().to_ascii_lowercase();
                     *gate_histogram.entry(mnemonic).or_default() += 1;
                 }
-                Operation::Barrier { .. } | Operation::BoxBoundary { .. } => {
+                Operation::Barrier { .. }
+                | Operation::BoxBoundary { .. }
+                | Operation::ControlFlow { .. } => {
                     barrier_operations += 1;
                 }
                 Operation::Measure { .. }

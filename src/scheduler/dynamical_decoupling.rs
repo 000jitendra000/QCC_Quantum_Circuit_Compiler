@@ -229,6 +229,7 @@ fn is_protected_boundary(op: &Operation) -> bool {
             | Operation::Reset { .. }
             | Operation::Barrier { .. }
             | Operation::BoxBoundary { .. }
+            | Operation::ControlFlow { .. }
     )
 }
 

@@ -287,6 +287,7 @@ impl CompilerPass for IdentityEliminationPass {
                 // Non-removable operations are strictly preserved
                 Operation::Barrier { .. }
                 | Operation::BoxBoundary { .. }
+                | Operation::ControlFlow { .. }
                 | Operation::Reset { .. }
                 | Operation::Measure { .. }
                 | Operation::Classical { .. } => {

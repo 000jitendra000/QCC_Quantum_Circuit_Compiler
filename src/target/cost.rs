@@ -568,7 +568,8 @@ impl CostModel {
                 }
                 Operation::Barrier { .. }
                 | Operation::BoxBoundary { .. }
-                | Operation::Classical { .. } => {
+                | Operation::Classical { .. }
+                | Operation::ControlFlow { .. } => {
                     two_q_depths.insert(id, max_pred_2q_depth);
                     end_times.insert(id, max_pred_time);
                 }

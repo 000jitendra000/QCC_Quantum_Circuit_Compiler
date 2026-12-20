@@ -264,6 +264,11 @@ impl RouteState {
                     annotation: annotation.clone(),
                 }
             }
+            Operation::ControlFlow { op, .. } => {
+                return Err(RoutingError::Ir(format!(
+                    "dynamic control_flow operation '{op}' is unsupported in static routing until Phase 112"
+                )));
+            }
             Operation::Classical {
                 name,
                 reads,

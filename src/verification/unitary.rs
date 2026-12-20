@@ -271,6 +271,15 @@ impl EquivalenceChecker {
                         ),
                     });
                 }
+                Operation::ControlFlow { op, .. } => {
+                    return Err(VerificationError::NonUnitaryOperation {
+                        op_id: Some(node.id),
+                        operation: "control_flow".to_string(),
+                        reason: format!(
+                            "circuit contains dynamic control_flow operation '{op}', which cannot be verified unitarily"
+                        ),
+                    });
+                }
                 Operation::Gate { .. } | Operation::Barrier { .. } => {}
             }
         }

@@ -108,7 +108,8 @@ pub fn invert_operation(op: &Operation) -> Result<Operation, AlgebraError> {
         | Operation::Reset { .. }
         | Operation::Barrier { .. }
         | Operation::BoxBoundary { .. }
-        | Operation::Classical { .. } => Err(AlgebraError::NonUnitaryOperation),
+        | Operation::Classical { .. }
+        | Operation::ControlFlow { .. } => Err(AlgebraError::NonUnitaryOperation),
     }
 }
 

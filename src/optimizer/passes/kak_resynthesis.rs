@@ -640,6 +640,7 @@ fn is_eligible_block_node(
         }
         Operation::Barrier { .. }
         | Operation::BoxBoundary { .. }
+        | Operation::ControlFlow { .. }
         | Operation::Measure { .. }
         | Operation::Reset { .. }
         | Operation::Classical { .. } => false,

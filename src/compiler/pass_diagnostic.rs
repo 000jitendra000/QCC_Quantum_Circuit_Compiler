@@ -773,7 +773,8 @@ pub fn is_circuit_unitary_eligible(circuit: &Circuit) -> bool {
             Operation::Measure { .. }
             | Operation::Reset { .. }
             | Operation::Classical { .. }
-            | Operation::BoxBoundary { .. } => return false,
+            | Operation::BoxBoundary { .. }
+            | Operation::ControlFlow { .. } => return false,
             Operation::Gate { .. } | Operation::Barrier { .. } => {}
         }
     }

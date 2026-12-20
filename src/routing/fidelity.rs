@@ -220,7 +220,9 @@ impl AnalyticalFidelityEstimator {
                 Operation::Reset { qubit } => {
                     active_qubits.insert(PhysicalQubitId::new(qubit.0 as u32));
                 }
-                Operation::Barrier { qubits } | Operation::BoxBoundary { qubits, .. } => {
+                Operation::Barrier { qubits }
+                | Operation::BoxBoundary { qubits, .. }
+                | Operation::ControlFlow { qubits, .. } => {
                     for q in qubits {
                         active_qubits.insert(PhysicalQubitId::new(q.0 as u32));
                     }

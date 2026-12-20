@@ -142,6 +142,14 @@ impl CircuitExecutor {
                         ),
                     });
                 }
+                Operation::ControlFlow { op, .. } => {
+                    return Err(ExecutionError::UnsupportedOperation {
+                        operation: "control_flow".to_string(),
+                        reason: format!(
+                            "dynamic control_flow operation '{op}' is unsupported in static statevector execution until Phase 114"
+                        ),
+                    });
+                }
             }
         }
 

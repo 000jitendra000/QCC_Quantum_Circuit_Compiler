@@ -74,8 +74,8 @@ pub fn circuit_to_json(circuit: &Circuit) -> Result<String, IrError> {
     circuit_to_json_pretty(circuit)
 }
 
-/// Serializes a [`Circuit`] to a deterministic pretty-printed JSON string.
-pub fn circuit_to_json_pretty(circuit: &Circuit) -> Result<String, IrError> {
+/// Converts a [`Circuit`] into its deterministic [`SerializedCircuit`] representation.
+pub(crate) fn circuit_to_serialized(circuit: &Circuit) -> Result<SerializedCircuit, IrError> {
     let order = circuit.graph.deterministic_topological_order()?;
 
     let mut operations = Vec::with_capacity(order.len());
@@ -112,7 +112,7 @@ pub fn circuit_to_json_pretty(circuit: &Circuit) -> Result<String, IrError> {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    let serialized = SerializedCircuit {
+    Ok(SerializedCircuit {
         schema_version: CURRENT_SCHEMA_VERSION,
         name: circuit.name.clone(),
         global_phase: circuit.global_phase.clone(),
@@ -121,25 +121,11 @@ pub fn circuit_to_json_pretty(circuit: &Circuit) -> Result<String, IrError> {
         operations,
         dependencies,
         metadata,
-    };
-
-    serde_json::to_string_pretty(&serialized).map_err(|e| IrError::SerializationError {
-        message: e.to_string(),
     })
 }
 
-/// Deserializes a [`Circuit`] from a JSON string and validates all structural invariants.
-///
-/// # Errors
-/// Returns [`IrError::SerializationError`] if JSON parsing fails,
-/// [`IrError::CycleDetected`] if a cycle is present, or
-/// [`IrError::Validation`] if any semantic invariant is violated.
-pub fn circuit_from_json(json: &str) -> Result<Circuit, IrError> {
-    let serialized: SerializedCircuit =
-        serde_json::from_str(json).map_err(|e| IrError::SerializationError {
-            message: e.to_string(),
-        })?;
-
+/// Reconstructs and validates a [`Circuit`] from a [`SerializedCircuit`].
+pub(crate) fn circuit_from_serialized(serialized: SerializedCircuit) -> Result<Circuit, IrError> {
     let nodes = serialized
         .operations
         .into_iter()
@@ -165,4 +151,26 @@ pub fn circuit_from_json(json: &str) -> Result<Circuit, IrError> {
 
     circuit.validate()?;
     Ok(circuit)
+}
+
+/// Serializes a [`Circuit`] to a deterministic pretty-printed JSON string.
+pub fn circuit_to_json_pretty(circuit: &Circuit) -> Result<String, IrError> {
+    let serialized = circuit_to_serialized(circuit)?;
+    serde_json::to_string_pretty(&serialized).map_err(|e| IrError::SerializationError {
+        message: e.to_string(),
+    })
+}
+
+/// Deserializes a [`Circuit`] from a JSON string and validates all structural invariants.
+///
+/// # Errors
+/// Returns [`IrError::SerializationError`] if JSON parsing fails,
+/// [`IrError::CycleDetected`] if a cycle is present, or
+/// [`IrError::Validation`] if any semantic invariant is violated.
+pub fn circuit_from_json(json: &str) -> Result<Circuit, IrError> {
+    let serialized: SerializedCircuit =
+        serde_json::from_str(json).map_err(|e| IrError::SerializationError {
+            message: e.to_string(),
+        })?;
+    circuit_from_serialized(serialized)
 }

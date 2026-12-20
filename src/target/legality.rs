@@ -283,6 +283,12 @@ impl TargetLegalityValidator {
             return Ok(());
         }
 
+        // 2b. Fail closed on dynamic control_flow regions until Phase 111 adds Target dynamic capability.
+        if matches!(op, crate::ir::operation::Operation::ControlFlow { .. }) {
+            let err = LegalityError::UnsupportedOperation("control_flow".to_string());
+            return Err(self.make_violation(id, seq, "control_flow", operands, err));
+        }
+
         // 3. Validate against target operation descriptor
         let desc = match self.target.operation(op_name) {
             Some(d) => d,

@@ -203,7 +203,9 @@ pub fn apply_vf2_post_layout(
                     touched_phys[qubit.0] = true;
                 }
             }
-            Operation::Barrier { qubits } | Operation::BoxBoundary { qubits, .. } => {
+            Operation::Barrier { qubits }
+            | Operation::BoxBoundary { qubits, .. }
+            | Operation::ControlFlow { qubits, .. } => {
                 for &q in qubits {
                     if q.0 < num_physical {
                         touched_phys[q.0] = true;
@@ -387,6 +389,7 @@ fn embedding_is_target_legal(ops: &[Operation], perm: &[usize], target: &Target)
             }
             Operation::Barrier { .. }
             | Operation::BoxBoundary { .. }
+            | Operation::ControlFlow { .. }
             | Operation::Classical { .. } => {}
         }
     }
@@ -538,6 +541,13 @@ fn rebuild_remapped_circuit(
                 qubits: qubits.iter().map(|q| QubitId(perm[q.0])).collect(),
                 annotation: annotation.clone(),
             },
+            Operation::ControlFlow { op, .. } => {
+                return Err(PlacementError::Layout(
+                    crate::routing::layout_map::LayoutError::InvalidState(format!(
+                        "dynamic control_flow operation '{op}' is unsupported in VF2PostLayout remapping until Phase 112"
+                    )),
+                ));
+            }
             Operation::Classical {
                 name,
                 reads,

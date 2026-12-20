@@ -1536,6 +1536,11 @@ pub(crate) fn materialize_routed_circuit(
                             format!("mapped box boundary '{}'", annotation.label),
                         );
                     }
+                    Operation::ControlFlow { op, .. } => {
+                        return Err(RoutingError::Ir(format!(
+                            "dynamic control_flow operation '{op}' is unsupported in static SABRE routing until Phase 112"
+                        )));
+                    }
                     Operation::Classical {
                         name,
                         reads,
@@ -1797,6 +1802,11 @@ mod tests {
                                 .collect(),
                             annotation: annotation.clone(),
                         },
+                        Operation::ControlFlow { op, .. } => {
+                            panic!(
+                                "dynamic control_flow operation '{op}' is unsupported in static SABRE reference helper until Phase 112"
+                            );
+                        }
                         Operation::Classical {
                             name,
                             reads,
