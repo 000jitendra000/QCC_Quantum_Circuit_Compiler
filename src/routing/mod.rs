@@ -11,6 +11,7 @@ pub mod greedy;
 pub mod layout;
 pub mod layout_map;
 pub mod metrics;
+pub mod modular;
 pub mod parallel;
 pub mod pathfinding;
 pub mod placement;
@@ -31,6 +32,11 @@ pub use greedy::{BaselineRouter, BaselineRouterConfig, BaselineRouterReport};
 pub use layout::CircuitLayout;
 pub use layout_map::{Layout, LayoutError, LayoutMap, LogicalQubitId};
 pub use metrics::RoutingMetrics;
+pub use modular::{
+    slice_circuit, slice_circuit_with_pair_capacity, solve_hungarian, solve_hungarian_f64,
+    CircuitSlice, HqaConfig, HqaCostModel, HqaPartitioner, InterCoreTransfer, ModularPartitionPlan,
+    ModularRoutingError, SliceAssignment,
+};
 pub use parallel::run_in_thread_pool;
 pub use pathfinding::{are_physical_neighbors, find_shortest_path, path_length, RoutingError};
 pub use placement::{
