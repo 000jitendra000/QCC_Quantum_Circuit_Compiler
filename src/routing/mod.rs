@@ -21,6 +21,7 @@ pub mod route_state;
 pub mod sabre;
 pub mod search;
 pub mod swap_insertion;
+pub mod zoned;
 
 pub use cost::{RoutingCostError, RoutingCostModel, RoutingCostWeights};
 pub use dynamic::{
@@ -74,4 +75,10 @@ pub use swap_insertion::{
     emit_physical_swap, emit_physical_swap_with_provenance, ensure_legal_orientation,
     ensure_legal_orientation_with_provenance, route_operands_along_path,
     route_operands_along_path_with_provenance, PathSwapStrategy, SwapInsertionResult,
+};
+pub use zoned::{
+    split_into_non_crossing_batches, validate_aod_batch, validate_shuttling_plan, AodMoveBatch,
+    AodViolation, AtomMove, AtomPlacement, AtomShuttlingPlanner, GreedyZonedMapper,
+    LayeredShuttlingPlanner, ReconfigurableMapper, ShuttleStep, ShuttlingPlan, ShuttlingStage,
+    ShuttlingStageKind, ZoneStageAssignment, ZonedNeutralAtomMapper, ZonedRoutingError,
 };
