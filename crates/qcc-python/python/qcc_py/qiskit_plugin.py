@@ -70,6 +70,12 @@ from ._qcc_py import (
     CompiledCircuitResult,
     compile_circuit_batched,
 )
+from .dynamic_plugin import (
+    compile_dynamic_with_qcc,
+    extract_dynamic_capabilities_from_target,
+    run_dynamic_dag_pass,
+    simulate_dynamic_with_qcc,
+)
 from .target_bridge import (
     calibration_has_data,
     extract_target_from_qiskit_target,
@@ -599,6 +605,18 @@ class QccTranspilePass(TransformationPass):
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
         """Compile `dag` with QCC via batched FFI and populate Qiskit TranspileLayout keys."""
+        if any(isinstance(node.op, ControlFlowOp) for node in dag.op_nodes()):
+            out_dag, dyn_res = run_dynamic_dag_pass(
+                dag,
+                coupling_map=self.coupling_map,
+                target=self.target,
+                basis_mode=self.basis_mode,
+                opt_level=self.opt_level,
+                kak_resynthesis=self.kak_resynthesis,
+            )
+            self.last_result = dyn_res  # type: ignore[assignment]
+            return out_dag
+
         (
             num_qubits,
             num_clbits,

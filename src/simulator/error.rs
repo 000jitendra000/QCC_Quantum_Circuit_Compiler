@@ -124,4 +124,12 @@ pub enum ExecutionError {
     /// The circuit contains 0 declared qubits.
     #[error("execution requires at least one qubit, but circuit declares 0 qubits")]
     ZeroQubitCircuit,
+
+    /// A dynamic `WhileLoop` exceeded its permitted iteration safety bound.
+    #[error("dynamic while_loop exceeded maximum iteration limit of {max_iterations}")]
+    WhileLoopLimitExceeded { max_iterations: u32 },
+
+    /// Exact dynamic branch-tree enumeration exceeded configured qubit or branch budget.
+    #[error("dynamic branch-tree enumeration exceeded budget limit of {limit}")]
+    BranchBudgetExceeded { limit: usize },
 }

@@ -183,10 +183,13 @@ pub use scheduler::{
     TimelineLane, TimelineLaneKind, TimingKind,
 };
 pub use simulator::{
-    execute_circuit, execute_circuit_with_initial_state, sample_circuit, CircuitExecutor,
-    ExecutionError, ExecutionResult, ExecutionStep, ExecutionTrace, MeasurementRecord,
-    MeasurementSelection, ProbabilityDistribution, SeededRng, ShotResult, SimulatorError,
-    SplitMix64, StateVector, TerminalSampler,
+    classical_fidelity_1_minus_tvd, counts_to_probabilities, enumerate_dynamic_branches,
+    execute_circuit, execute_circuit_with_initial_state, format_clbits_le, sample_circuit,
+    simulate_dynamic_shots, total_variation_distance, CircuitExecutor, DynamicSimulationConfig,
+    DynamicSimulationResult, ExactBranchDistribution, ExactBranchState, ExecutionError,
+    ExecutionResult, ExecutionStep, ExecutionTrace, MeasurementRecord, MeasurementSelection,
+    ProbabilityDistribution, SeededRng, ShotResult, SimulatorError, SplitMix64, StateVector,
+    TerminalSampler, DEFAULT_MAX_BRANCHES, DEFAULT_MAX_BRANCH_QUBITS,
 };
 pub use synthesis::{
     canonical_interaction_matrix, expand_rzz_to_legal_ops, extract_common_global_phase,

@@ -5,6 +5,7 @@
 //! files, and fail-closed validation on unsupported operations or illegal inputs.
 
 mod calibration_bridge;
+mod dynamic_bridge;
 mod ffi_buffer;
 
 use std::collections::HashMap;
@@ -2425,6 +2426,16 @@ fn _qcc_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_circuit, m)?)?;
     m.add_function(wrap_pyfunction!(compile_circuit_batched, m)?)?;
     m.add_function(wrap_pyfunction!(compile_qasm, m)?)?;
+    m.add_function(wrap_pyfunction!(dynamic_bridge::simulate_dynamic_qasm, m)?)?;
+    m.add_function(wrap_pyfunction!(dynamic_bridge::enumerate_dynamic_qasm, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        dynamic_bridge::simulate_dynamic_circuit_spec,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        dynamic_bridge::compile_dynamic_circuit,
+        m
+    )?)?;
     m.add("OP_RZ", OP_RZ)?;
     m.add("OP_SX", OP_SX)?;
     m.add("OP_SXDG", OP_SXDG)?;

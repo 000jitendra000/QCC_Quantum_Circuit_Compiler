@@ -178,3 +178,169 @@ fn test_single_evolution_architecture_guarantee() {
     assert_eq!(res_batch2.num_shots(), 2000);
     assert_eq!(sampler.shots_drawn(), 3000);
 }
+
+// ============================================================================
+// Phase 114 (`V4-S05.P114`): Dynamic Trajectory Simulator & Branch Enumerator
+// ============================================================================
+
+#[test]
+fn test_dynamic_simulator_determinism_and_teleportation_fidelity() {
+    use qcc::frontend::lower_qasm_str;
+    use qcc::simulator::{
+        classical_fidelity_1_minus_tvd, counts_to_probabilities, enumerate_dynamic_branches,
+        simulate_dynamic_shots, DynamicSimulationConfig,
+    };
+
+    let qasm = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[3] c;
+ry(0.7) q[0];
+rz(1.1) q[0];
+h q[1];
+cx q[1], q[2];
+cx q[0], q[1];
+h q[0];
+c[0] = measure q[0];
+c[1] = measure q[1];
+if (c[0] == 1) { z q[2]; }
+if (c[1] == 1) { x q[2]; }
+c[2] = measure q[2];
+"#;
+    let circuit = lower_qasm_str(qasm, Some("tele.qasm"), None)
+        .output
+        .expect("lower teleportation");
+    let cfg = DynamicSimulationConfig::default();
+
+    let run1 = simulate_dynamic_shots(&circuit, 2048, 42, &cfg).expect("sim run 1");
+    let run2 = simulate_dynamic_shots(&circuit, 2048, 42, &cfg).expect("sim run 2");
+    assert_eq!(
+        run1.counts, run2.counts,
+        "seeded runs must be bit-identical"
+    );
+
+    let exact = enumerate_dynamic_branches(&circuit, &cfg).expect("exact branch tree");
+    assert!((exact.total_probability - 1.0).abs() < 1e-12);
+
+    // Check Bob's exact marginal P(c[2] = 1) == sin^2(0.7 / 2)
+    let expected_p1 = (0.35f64).sin().powi(2);
+    let exact_p1: f64 = exact
+        .probabilities
+        .iter()
+        .filter(|(k, _)| k.starts_with('1'))
+        .map(|(_, v)| v)
+        .sum();
+    assert!((exact_p1 - expected_p1).abs() < 1e-12);
+
+    let mc_probs = counts_to_probabilities(&run1.counts);
+    let fid = classical_fidelity_1_minus_tvd(&mc_probs, &exact.probabilities);
+    assert!(
+        fid >= 0.94,
+        "expected MC convergence to exact tree, got {fid}"
+    );
+}
+
+#[test]
+fn test_dynamic_simulator_rus_while_cap_and_switch_default() {
+    use qcc::frontend::lower_qasm_str;
+    use qcc::simulator::{
+        enumerate_dynamic_branches, simulate_dynamic_shots, DynamicSimulationConfig, ExecutionError,
+    };
+
+    // 1. RUS while loop terminates with c[0] == 1 on 100% of shots
+    let rus = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+bit[1] c;
+while (c[0] == 0) {
+    reset q[0];
+    h q[0];
+    cx q[0], q[1];
+    c[0] = measure q[0];
+}
+"#;
+    let rus_c = lower_qasm_str(rus, Some("rus.qasm"), None).output.unwrap();
+    let rus_res = simulate_dynamic_shots(&rus_c, 256, 77, &DynamicSimulationConfig::default())
+        .expect("RUS terminates");
+    assert_eq!(rus_res.counts.get("1"), Some(&256));
+    assert!(rus_res.max_while_iterations_used >= 1);
+
+    // 2. Infinite while loop fails closed with WhileLoopLimitExceeded
+    let inf = r#"OPENQASM 3.0;
+qubit[1] q;
+bit[1] c;
+while (c[0] == 0) { x q[0]; }
+"#;
+    let inf_c = lower_qasm_str(inf, Some("inf.qasm"), None).output.unwrap();
+    let cfg_cap = DynamicSimulationConfig {
+        max_while_iterations: 16,
+        ..Default::default()
+    };
+    let err = simulate_dynamic_shots(&inf_c, 1, 1, &cfg_cap).expect_err("must hit cap");
+    assert!(matches!(
+        err,
+        ExecutionError::WhileLoopLimitExceeded { max_iterations: 16 }
+    ));
+
+    // 3. SwitchCase default arm fires iff no case label matches
+    let sw = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[2] c;
+x q[0];
+x q[1];
+c[0] = measure q[0];
+c[1] = measure q[1];
+switch (c) {
+    case 0 { x q[2]; }
+    case 1, 2 { z q[2]; }
+    default { x q[2]; }
+}
+c[0] = measure q[2];
+"#;
+    let sw_c = lower_qasm_str(sw, Some("sw.qasm"), None).output.unwrap();
+    let sw_dist = enumerate_dynamic_branches(&sw_c, &DynamicSimulationConfig::default()).unwrap();
+    assert!((sw_dist.probabilities.get("11").copied().unwrap_or(0.0) - 1.0).abs() < 1e-12);
+
+    // 4. Branch budget limit enforced fail-closed
+    let tiny_budget = DynamicSimulationConfig {
+        max_branch_qubits: 2,
+        ..Default::default()
+    };
+    let b_err = enumerate_dynamic_branches(&sw_c, &tiny_budget).expect_err("must reject 3q > 2q");
+    assert!(matches!(
+        b_err,
+        ExecutionError::BranchBudgetExceeded { limit: 2 }
+    ));
+}
+
+#[test]
+fn test_dynamic_exact_branch_matches_mcmr_bv_5q_to_2q() {
+    use qcc::frontend::lower_qasm_str;
+    use qcc::optimizer::passes::McmrQubitReusePass;
+    use qcc::simulator::{enumerate_dynamic_branches, DynamicSimulationConfig};
+
+    let bv = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[5] q;
+bit[4] c;
+x q[4];
+h q[4];
+h q[0]; cx q[0], q[4]; h q[0]; c[0] = measure q[0];
+h q[1]; h q[1]; c[1] = measure q[1];
+h q[2]; cx q[2], q[4]; h q[2]; c[2] = measure q[2];
+h q[3]; cx q[3], q[4]; h q[3]; c[3] = measure q[3];
+"#;
+    let orig = lower_qasm_str(bv, Some("bv.qasm"), None).output.unwrap();
+    let mut reused = orig.clone();
+    let rep = McmrQubitReusePass::new().run(&mut reused).unwrap();
+    assert_eq!(rep.stats.qubits_before, 5);
+    assert_eq!(rep.stats.qubits_after, 2);
+
+    let cfg = DynamicSimulationConfig::default();
+    let d_orig = enumerate_dynamic_branches(&orig, &cfg).unwrap();
+    let d_reused = enumerate_dynamic_branches(&reused, &cfg).unwrap();
+    assert_eq!(d_orig.probabilities.len(), 1);
+    assert!((d_orig.probabilities["1101"] - 1.0).abs() < 1e-12);
+    assert!((d_reused.probabilities["1101"] - 1.0).abs() < 1e-12);
+}

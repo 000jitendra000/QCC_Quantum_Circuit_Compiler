@@ -9,6 +9,7 @@
 //! - Resource limit checks against memory bounds.
 //! - Terminal measurement probability calculation and seeded CDF sampling.
 
+pub mod dynamic;
 pub mod error;
 pub mod executor;
 pub mod kernels;
@@ -19,6 +20,12 @@ pub mod sampling;
 pub mod statevector;
 pub mod trace;
 
+pub use dynamic::{
+    classical_fidelity_1_minus_tvd, counts_to_probabilities, enumerate_dynamic_branches,
+    format_clbits_le, simulate_dynamic_shots, total_variation_distance, DynamicSimulationConfig,
+    DynamicSimulationResult, ExactBranchDistribution, ExactBranchState, DEFAULT_MAX_BRANCHES,
+    DEFAULT_MAX_BRANCH_QUBITS,
+};
 pub use error::{ExecutionError, SimulatorError};
 pub use executor::{
     execute_circuit, execute_circuit_with_initial_state, sample_circuit, CircuitExecutor,
