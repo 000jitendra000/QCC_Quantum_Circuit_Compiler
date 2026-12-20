@@ -16,8 +16,8 @@ use qcc::ir::wire::QubitId;
 use qcc::optimizer::CircuitMetrics;
 use qcc::target::{PhysicalQubitId, Target};
 use qcc::{
-    emit_mlir, emit_openqasm, lower_qasm_str, Circuit, CompilerPipeline, MlirDialect,
-    MlirEmitOptions,
+    emit_mlir, emit_openqasm, emit_qir, lower_qasm_str, Circuit, CompilerPipeline, MlirDialect,
+    MlirEmitOptions, QirEmitOptions, QirProfile,
 };
 
 use crate::error::{ffi_guard, into_owned_cstr, read_cstr, write_out_ptr};
@@ -176,6 +176,45 @@ pub unsafe extern "C" fn qcc_circuit_to_mlir(
             .map_err(|e| (QccStatus::QCC_ERR_EMIT, format!("MLIR emit error: {e}")))?;
         let raw = into_owned_cstr(mlir)?;
         unsafe { write_out_ptr(out_mlir, raw, "out_mlir") }
+    })
+}
+
+/// Emits a [`QccCircuit`] as a heap-owned QIR 2.0 textual LLVM IR (`.ll`) string
+/// (free with [`qcc_string_free`]).
+///
+/// `profile`: `0` = Base Profile (`base_profile`), `1` = Adaptive Profile (`adaptive_profile`).
+/// Any other value fails closed with `QCC_ERR_INVALID_ARG`.
+///
+/// # Safety
+/// `circuit` and `out_qir` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn qcc_circuit_to_qir(
+    circuit: *const QccCircuit,
+    profile: u32,
+    out_qir: *mut *mut c_char,
+) -> QccStatus {
+    ffi_guard(|| {
+        if circuit.is_null() || out_qir.is_null() {
+            return Err((
+                QccStatus::QCC_ERR_NULL_POINTER,
+                "null pointer passed to qcc_circuit_to_qir".to_string(),
+            ));
+        }
+        let qir_profile = match profile {
+            0 => QirProfile::Base,
+            1 => QirProfile::Adaptive,
+            other => {
+                return Err((
+                    QccStatus::QCC_ERR_INVALID_ARG,
+                    format!("invalid QIR profile code {other}; expected 0 (base) or 1 (adaptive)"),
+                ));
+            }
+        };
+        let c = unsafe { &(*circuit).inner };
+        let qir = emit_qir(c, &QirEmitOptions::for_profile(qir_profile))
+            .map_err(|e| (QccStatus::QCC_ERR_EMIT, format!("QIR emit error: {e}")))?;
+        let raw = into_owned_cstr(qir)?;
+        unsafe { write_out_ptr(out_qir, raw, "out_qir") }
     })
 }
 
@@ -1104,6 +1143,19 @@ mod tests {
             assert!(take_owned_string(mlir_val).contains("!qcc.val_qubit"));
             assert_eq!(
                 qcc_circuit_to_mlir(c, 99, &mut mlir_val),
+                QccStatus::QCC_ERR_INVALID_ARG
+            );
+
+            // Verify both QIR 2.0 profiles + invalid profile fail-closed
+            let mut qir_base: *mut c_char = std::ptr::null_mut();
+            assert_eq!(qcc_circuit_to_qir(c, 0, &mut qir_base), QccStatus::QCC_OK);
+            let qir_base_s = take_owned_string(qir_base);
+            assert!(qir_base_s.contains("base_profile"));
+            let mut qir_adapt: *mut c_char = std::ptr::null_mut();
+            assert_eq!(qcc_circuit_to_qir(c, 1, &mut qir_adapt), QccStatus::QCC_OK);
+            assert!(take_owned_string(qir_adapt).contains("adaptive_profile"));
+            assert_eq!(
+                qcc_circuit_to_qir(c, 99, &mut qir_adapt),
                 QccStatus::QCC_ERR_INVALID_ARG
             );
 

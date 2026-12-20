@@ -133,6 +133,20 @@ static void test_builder_and_compile_qft4(void) {
 
     assert(qcc_circuit_to_mlir(phys, 9, &mlir_val) == QCC_ERR_INVALID_ARG);
 
+    char *qir_base = NULL;
+    assert(qcc_circuit_to_qir(phys, 0, &qir_base) == QCC_OK);
+    assert(strstr(qir_base, "base_profile") != NULL);
+    assert(strstr(qir_base, "%Qubit*") == NULL);
+    assert(strstr(qir_base, "%Result*") == NULL);
+    qcc_string_free(qir_base);
+
+    char *qir_adapt = NULL;
+    assert(qcc_circuit_to_qir(phys, 1, &qir_adapt) == QCC_OK);
+    assert(strstr(qir_adapt, "adaptive_profile") != NULL);
+    qcc_string_free(qir_adapt);
+
+    assert(qcc_circuit_to_qir(phys, 9, &qir_adapt) == QCC_ERR_INVALID_ARG);
+
     char *rep = NULL;
     assert(qcc_result_report_json(res, &rep) == QCC_OK);
     assert(strstr(rep, "linear_4") != NULL);

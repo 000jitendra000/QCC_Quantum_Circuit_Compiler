@@ -11,6 +11,7 @@ use crate::backend::mlir::{emit_mlir, verify_mlir_module, MlirDialect, MlirEmitO
 use crate::backend::openqasm::{
     EmitterOptions, GlobalPhasePolicy, MeasurementSyntax, OpenQasmEmitter,
 };
+use crate::backend::qir::{emit_qir, verify_qir_module, QirEmitOptions, QirProfile};
 use crate::cli::{determine_diagnostic_exit_code, CliExitCode};
 use crate::compiler::config::RouterChoice;
 use crate::compiler::pass_diagnostic::{
@@ -110,6 +111,8 @@ pub struct CompileOptions {
     pub dd_sequence: Option<String>,
     /// Optional textual MLIR dialect override (`--emit-mlir <ref|value>`).
     pub emit_mlir: Option<MlirDialect>,
+    /// Optional QIR 2.0 profile override (`--emit-qir <base|adaptive>`).
+    pub emit_qir: Option<QirProfile>,
 }
 
 impl Default for CompileOptions {
@@ -148,6 +151,7 @@ impl Default for CompileOptions {
             mcmr_reuse: false,
             dd_sequence: None,
             emit_mlir: None,
+            emit_qir: None,
         }
     }
 }
@@ -186,6 +190,7 @@ pub fn print_compile_help() {
     println!(
         "      --emit-mlir <DIALECT>    Emit verified textual MLIR ('ref' or 'value') instead of OpenQASM"
     );
+    println!("      --emit-qir <PROFILE>     Emit verified QIR 2.0 LLVM IR ('base' or 'adaptive')");
     println!(
         "      --pass-report <FILE>     Write Phase 71 per-pass diagnostic JSON report array to <FILE>"
     );
@@ -730,6 +735,27 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                         return Err((
                             format!(
                                 "error: invalid MLIR dialect '{other}'; expected 'ref' or 'value'"
+                            ),
+                            CliExitCode::CliError,
+                        ));
+                    }
+                };
+            }
+            "--emit-qir" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err((
+                        "error: missing argument for '--emit-qir'".to_string(),
+                        CliExitCode::CliError,
+                    ));
+                }
+                opts.emit_qir = match args[i].to_ascii_lowercase().as_str() {
+                    "base" | "base_profile" => Some(QirProfile::Base),
+                    "adaptive" | "adaptive_profile" => Some(QirProfile::Adaptive),
+                    other => {
+                        return Err((
+                            format!(
+                                "error: invalid QIR profile '{other}'; expected 'base' or 'adaptive'"
                             ),
                             CliExitCode::CliError,
                         ));
@@ -1351,6 +1377,21 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             }
             Err(e) => {
                 eprintln!("error: failed to emit MLIR: {e}");
+                return CliExitCode::CliError;
+            }
+        }
+    } else if let Some(profile) = opts.emit_qir {
+        let qir_opts = QirEmitOptions::for_profile(profile);
+        match emit_qir(final_circuit, &qir_opts) {
+            Ok(text) => {
+                if let Err(e) = verify_qir_module(&text) {
+                    eprintln!("error: emitted QIR 2.0 failed structural verification: {e}");
+                    return CliExitCode::CliError;
+                }
+                text
+            }
+            Err(e) => {
+                eprintln!("error: failed to emit QIR 2.0: {e}");
                 return CliExitCode::CliError;
             }
         }

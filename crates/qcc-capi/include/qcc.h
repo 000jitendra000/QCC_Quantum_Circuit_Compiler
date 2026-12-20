@@ -87,6 +87,11 @@ QccStatus qcc_circuit_to_mlir(
     uint32_t dialect,
     char **out_mlir
 );
+QccStatus qcc_circuit_to_qir(
+    const qcc_circuit_t *circuit,
+    uint32_t profile,
+    char **out_qir
+);
 QccStatus qcc_circuit_add_gate(
     qcc_circuit_t *circuit,
     const char *name,
