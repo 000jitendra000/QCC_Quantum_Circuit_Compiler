@@ -54,4 +54,28 @@ pub enum FtqcError {
     /// Input circuit DAG failed deterministic topological ordering.
     #[error("circuit DAG ordering failed: {0}")]
     InvalidCircuitGraph(String),
+
+    /// Input matrix failed finite or unitarity validation.
+    #[error("non-unitary matrix in {context}: residual {residual:.3e}")]
+    NonUnitaryMatrix {
+        /// Function or gate context.
+        context: String,
+        /// Unitarity residual `||U†U - I||_F`.
+        residual: f64,
+    },
+
+    /// Solovay–Kitaev configuration parameter failed validation.
+    #[error("invalid Solovay-Kitaev configuration: {0}")]
+    InvalidSolovayKitaevConfig(String),
+
+    /// Solovay–Kitaev recursion did not achieve requested operator-norm error bound.
+    #[error("Solovay-Kitaev did not converge: achieved {achieved:.3e} > target {target:.3e} at depth {depth}")]
+    ApproximationNotConverged {
+        /// Achieved phase-invariant spectral operator distance.
+        achieved: f64,
+        /// Requested upper bound.
+        target: f64,
+        /// Recursion depth attempted.
+        depth: usize,
+    },
 }
