@@ -11,10 +11,13 @@
 //!   `1`-dirty, `2`-clean, `2`-dirty, `V`-chain) with `ADR-0001` ancilla restoration.
 //! - Phase 131 (`V4-S08.P131`): 2D lattice surgery compiler (surface/color patch tiling, `PBC`,
 //!   `VDP` Dijkstra routing, movable patches, and independent schedule validator).
-//! - Quarantined `experimental-qldpc` feature is OFF by default (Phase 132).
+//! - Phase 132 (`V4-S08.P132`): quarantined `experimental_qldpc` module behind opt-in feature
+//!   `experimental-qldpc` (OFF by default, excluded from `v1.0.0` stability guarantees).
 
 pub mod error;
 pub mod error_budget;
+#[cfg(feature = "experimental-qldpc")]
+pub mod experimental_qldpc;
 pub mod lattice_surgery;
 pub mod magic_state;
 pub mod mcx;
@@ -25,6 +28,12 @@ pub use error::FtqcError;
 pub use error_budget::{
     estimate_logical_error_budget, LogicalErrorBudget, SurfaceCodeModel,
     MAX_RECOMMENDED_CODE_DISTANCE,
+};
+#[cfg(feature = "experimental-qldpc")]
+pub use experimental_qldpc::{
+    bb_144_12_12_gross, bb_72_12_6, bivariate_bicycle_code, estimate_qldpc_pcs_surgery,
+    hypergraph_product, planar_surface_9_1_3, repetition_parity_check, steane_7_1_3, BinaryMatrix,
+    CssCode, CssCodeSummary, QldpcSurgeryConfig, QldpcSurgeryReport,
 };
 pub use lattice_surgery::{
     compile_lattice_surgery, extract_pbc, pbc_to_verification_circuit, route_pbc_vdp,
