@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+project(qcc_c_api_example LANGUAGES C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+set(QCC_CAPI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/qcc-capi")
+set(QCC_CAPI_INCLUDE_DIR "${QCC_CAPI_DIR}/include")
+option(QCC_LINK_SHARED "Link against libqcc_capi.so instead of static libqcc_capi.a" OFF)
+
+if(QCC_LINK_SHARED)
+    set(QCC_CAPI_LIB "${QCC_CAPI_DIR}/target/release/libqcc_capi.so")
+else()
+    set(QCC_CAPI_LIB "${QCC_CAPI_DIR}/target/release/libqcc_capi.a")
+endif()
+
+add_executable(qcc_capi_example main.c)
+target_include_directories(qcc_capi_example PRIVATE "${QCC_CAPI_INCLUDE_DIR}")
+target_compile_options(qcc_capi_example PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(qcc_capi_example PRIVATE "${QCC_CAPI_LIB}")
+if(UNIX AND NOT APPLE)
+    target_link_libraries(qcc_capi_example PRIVATE pthread dl m)
+endif()
+
+add_executable(qcc_capi_bench bench_capi.c)
+target_include_directories(qcc_capi_bench PRIVATE "${QCC_CAPI_INCLUDE_DIR}")
+target_compile_options(qcc_capi_bench PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_libraries(qcc_capi_bench PRIVATE "${QCC_CAPI_LIB}")
+if(UNIX AND NOT APPLE)
+    target_link_libraries(qcc_capi_bench PRIVATE pthread dl m)
+endif()
