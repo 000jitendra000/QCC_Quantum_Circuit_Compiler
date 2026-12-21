@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S07 Phases 86–127 Complete -> v0.9.0; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S07 (v0.9.0) Released Locally — Ready for Review / Stage V4-S08 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S08 Phases 86–133 Complete -> v0.9.5; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S08 (v0.9.5) Released Locally — Ready for Review / Stage V4-S09 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S07 (v0.9.0) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S07` (`v0.9.0`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 127 (`v0.9.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S07` `Phases 86–127` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S08` (`v0.9.5`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 133 (`v0.9.5`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S08` `Phases 86–133` complete; Milestone M11 skipped).
 
 ---
 
@@ -1456,6 +1456,30 @@ Active Next Task: Stage V4-S07 (v0.9.0) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full unittest suite)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injections; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.9.0`**; `qcc_version()`: **`0.9.0`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
+
+---
+
+## Roadmap v4.0 — Stage `V4-S08` (`Phases 128–133`, Release `v0.9.5`)
+
+- **Completion Date**: 2026-12-21
+- **Status**: Completed & Verified Locally (Annotated tag `v0.9.5`)
+- **Commit Ledger**:
+  - **Phase 128 (`5d1ee03`)**: `ADR-0015` (`docs/decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md`), `docs/roadmap/v4/S08_tasks.md` (`36` tasks / `144` checks), isolated `crates/qcc-ftqc/` (`qcc-ftqc -> qcc`), exact `T`-count, DAG `T`-depth, `MagicStateDemand`, and `LogicalErrorBudget` estimators (`5/5` tests)
+  - **Phase 129 (`1a32835`)**: Pure-Rust `SolovayKitaevDecomposition` (Dawson–Nielsen balanced GC max residual `7.049e-16`, `24/24` Cliffords `0 T` + `24/24` `kπ/4` dihedral `<=1 T` at `2.220e-16`, monotonic `d=0..3` convergence, QFT-4 fidelity `0.99998565`; `6/6` tests)
+  - **Phase 130 (`e13192e`)**: `kg24`-style linear-`T` `MCX` synthesis (`VChainClean` `8n-9 T`, `OneClean`/`TwoClean`/`OneDirty`/`TwoDirty` linear-`T`, `ADR-0001` clean/dirty restoration `worst_err = 2.220e-16`, dropped-uncompute fault caught, `NoAncilla` exact `rz(±π/2^{n-1})` note; `6/6` tests)
+  - **Phase 131 (`fb9b123`)**: 2D lattice surgery compiler (`Surface`/`Color` floorplans, exact Heisenberg `PBC` `worst_err = 9.447e-16`, `VDP` Dijkstra router + movable patch option, independent validator `6/6` faults caught; `4/4` tests)
+  - **Phase 132 (`236b6f1`)**: Feature-quarantined `experimental-qldpc` (OFF by default, excluded from `v1.0.0` stability): GF(2) `H_X H_Z^T = 0` & `rank_gf2` (`steane_7_1_3`, `planar_surface_9_1_3`, `hgp_rep3_rep3`, `bb_72_12_6`, `bb_144_12_12_gross`), PCS lifted-surgery accounting (`300` vs `1,435` surface qubits on 5Q `mcx3_vchain`), `4/4` faults caught (`4/4` feature tests; `0` default)
+  - **Phase 133 (`v0.9.5`)**: 4-workspace bump to `0.9.5`, offline release rebuilds (`qcc`, `qcc-capi`, `qcc-ftqc` default + feature, `qcc-py`), docs refresh (`ADR-0015`, `README.md`, `S08_tasks.md`, `progress.md`), 4-Crate Tier 2 Release Gate, `cargo tree` isolation audit, local commit & annotated tag `v0.9.5`
+- **4-Crate Tier 2 Release Gate Evidence (All 11 Checks Passed)**:
+  - `cargo fmt --check` & `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root, `qcc-python`, `qcc-capi`, `qcc-ftqc` default + `--all-features`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps` (root, `qcc-ftqc` default + `--features experimental-qldpc`): **PASS** (zero warnings/errors)
+  - `cargo tree --offline` isolation audit: root `qcc` has zero `qcc-ftqc`/`qcc-python`/`qcc-capi`/`pyo3`; `qcc-ftqc` depends one-way on `qcc` only
+  - Rust tests: root **`1,803 passed / 0 failed / 0 ignored`** (`55` entries); `qcc-capi` **`5 passed / 0 failed / 0 ignored`**; `qcc-ftqc` default **`21 passed / 0 failed / 0 ignored`** (`0` experimental); `qcc-ftqc --features experimental-qldpc` **`25 passed / 0 failed / 0 ignored`**
+  - C99 ASan/UBSan/LSan (`test_capi.c`), `examples/c_api/` (`test` + `test-shared` + `nm -D` + `clean`), and `test_ctypes_smoke.py` (`2/2`): **PASS**
+  - `pytest crates/qcc-python/tests/ -v`: **`27 passed`** (`15.64s`)
+  - 4 independent oracles (`fractional`, `o3_nonlocal`, `dynamic`, `qir`): **`17 / 17 passed`** (`90.750s`)
+  - `ci_check.py --stage core`: **PASS** (`5` fixtures, `10/10` canonical, corpus regen `f865990ea401f717...`)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injections; `72` benchmark records)
+  - `unsafe` scan (`src/`, `crates/qcc-python/src/`, `crates/qcc-ftqc/src/`): **0 matches**; `./target/release/qcc --version`: **`qcc 0.9.5`**; `qcc_version()`: **`0.9.5`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST_OK`)
 
 
 

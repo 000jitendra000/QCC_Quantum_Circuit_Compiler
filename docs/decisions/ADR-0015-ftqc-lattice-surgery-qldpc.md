@@ -1,6 +1,6 @@
 # ADR-0015: Isolated FTQC Crate (`crates/qcc-ftqc/`), Lattice Surgery VDP & Quarantined `experimental-qldpc`
 
-- **Status**: Accepted (Stage `V4-S08`, `v0.9.5` — Phase 128 contract frozen; Phases 129–133 scheduled)
+- **Status**: Accepted & Implemented (`v0.9.5`, Stage `V4-S08`, Phases `128–133`)
 - **Date**: 2026-12-21
 - **Deciders**: QCC Core Engineering
 - **Extends**: Fault-tolerant compilation tooling strictly outside root `qcc` (mirroring `crates/qcc-python/` and `crates/qcc-capi/`). Preserves `ADR-0001` (clean ancillas), `ADR-0008` (root pure-Rust isolation), and Explicit Unknown Principle (`None` != `0.0`).
@@ -74,3 +74,27 @@ Through `v0.9.0` (`Stage V4-S07`), QCC ships a pure-Rust NISQ/dynamic/modular co
 ### Trade-offs
 - Arbitrary non-$k\pi/4$ rotations cannot receive exact `T`-counts until lowered via Phase 129 `SolovayKitaevDecomposition`; Phase 128 reports them explicitly via `non_clifford_t_angles` rather than guessing.
 - `WhileLoop` without an explicit `max_iterations` bound cannot bound static `T`-count or distillation rounds and sets `has_unbounded_loop = true`.
+
+---
+
+## 4. Verified Empirical Results (`v0.9.5`)
+
+- **Phase 128 (`5d1ee03`) — `Clifford+T` Resource, `MagicStateDemand` & `LogicalErrorBudget` Estimators**:
+  - `5/5` tests in `tests/ftqc_resources.rs` verifying parallel/causal `T`-depth, Amy et al. (2013) `CCX`/`CCZ` (`T=7, d=3`), non-`Clifford+T` angle tracking, conservative `ControlFlow` bounds, and Explicit Unknown `Option::None` enforcement.
+- **Phase 129 (`1a32835`) — Pure-Rust `SolovayKitaevDecomposition`**:
+  - Max group-commutator residual: **`7.049e-16`** (`< 1e-12`).
+  - Exact fast paths: **`24/24`** single-qubit Cliffords (`0` `T`, max error `0.000e0`) and **`24/24`** dihedral `k*π/4` rotations (`<= 1` `T`, max error `2.220e-16`).
+  - Monotonic Dawson–Nielsen convergence across `d = 0..3` (`rz(0.12345)`: `6.172e-2 -> 8.133e-4`, `ry(1.23456)`: `6.126e-2 -> 1.269e-3`, `rx(1.1)`: `7.037e-2 -> 3.951e-4`, `u3(0.7,1.1,2.3)`: `5.849e-2 -> 1.594e-3`).
+  - End-to-end statevector fidelity: **`0.99999920`** (3Q mixed) and **`0.99998565`** (QFT-4 vs. independent `rz`+`cx` reference), both reporting `is_exact_clifford_t = true`.
+  - *Honest trade-off*: Dawson–Nielsen recursion emits ~`449–517` `T` gates per arbitrary rotation at `d = 3`, higher than optimal Ross–Selinger / Gridsynth synthesis.
+- **Phase 130 (`e13192e`) — `kg24`-Style Linear-`T` `MCX` Synthesis**:
+  - Exhaustive computational-basis + superposition equivalence across all 5 ancilla-assisted modes (`VChainClean` exact `8n - 9` `T`, `OneClean`, `TwoClean`, `OneDirty`, `TwoDirty`): **`worst_err = 2.220e-16`** with `ADR-0001` clean-ancilla `|0⟩` restoration and arbitrary dirty-state preservation.
+  - Dropped-uncomputation fault injection caught (`leaked_prob = 1.000000`).
+  - *Mathematical disclosure*: On `>= 4` qubits, every gate in `{H, S, T, CX}` has determinant `+1`, whereas `det(MCX_n) = -1` for `n >= 3`; thus `NoAncilla` emits exact Gray-code `rz(±π/2^{n-1})` angles (`worst_err <= 9.992e-15` for `n = 3..6`) and truthfully reports `is_exact_clifford_t = false`.
+- **Phase 131 (`fb9b123`) — 2D Lattice Surgery Compiler (`Surface`/`Color`, `PBC`, `VDP`, Validator)**:
+  - Exact Heisenberg `PBC` equivalence: **`worst_err = 1.178e-16 .. 9.447e-16`** across all 14 circuits (including `bell_t`, `ghz4_t`, `toffoli_h`, `vchain_mcx3`, `rich_4q_ct`).
+  - `Surface` vs. `Color` (`allow_patch_moves = false/true`): `PASS` across all 16 configurations (`Color` saves 1 logical cycle on `mcx3_vchain`: `9 -> 8` and `rich_4q`: `3 -> 2`).
+  - Independent schedule validator caught **`6/6`** adversarial fault injections.
+- **Phase 132 (`236b6f1`) — Feature-Quarantined `experimental-qldpc` (OFF by Default)**:
+  - GF(2) `rank_gf2` + `H_X H_Z^T == 0 (mod 2)` verified on `steane_7_1_3`, `planar_surface_9_1_3`, `hgp_rep3_rep3` (`d = None`), `bb_72_12_6` (`n=72, rank=30, k=12, d=6, w=6`), and `bb_144_12_12_gross` (`n=144, rank=66, k=12, d=12, w=6`; `300` physical qubits vs. `1,435` surface-code equivalent on 5Q `mcx3_vchain` → `0.2091×` ratio).
+  - **`4/4`** adversarial CSS/dimension fault injections caught; default `qcc-ftqc` build compiles zero `experimental_qldpc` symbols (`0` tests run in `tests/experimental_qldpc.rs`).

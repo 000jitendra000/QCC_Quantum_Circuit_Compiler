@@ -21,8 +21,20 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.9.0`** (`qcc 0.9.0` Rust crate & CLI + isolated `qcc-capi 0.9.0` C99 ABI + isolated `qcc-py 0.9.0` PyO3/Qiskit plugin — Stage `V4-S07` complete)
-- **What's New in `v0.9.0` (Roadmap v4.0 Stage `V4-S07`, Phases 122–127, [`ADR-0014`](./docs/decisions/ADR-0014-capi-mlir-qir.md))**:
+- **Current Release**: **`v0.9.5`** (`qcc 0.9.5` Rust crate & CLI + isolated `qcc-capi 0.9.5` C99 ABI + isolated `qcc-py 0.9.5` PyO3/Qiskit plugin + isolated `qcc-ftqc 0.9.5` FTQC crate — Stage `V4-S08` complete)
+- **What's New in `v0.9.5` (Roadmap v4.0 Stage `V4-S08`, Phases 128–133, [`ADR-0015`](./docs/decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md))**:
+  - **Strict One-Way Isolation (`crates/qcc-ftqc/`)**: Standalone `[workspace]` (`qcc-ftqc -> qcc`, never reverse), `0` `unsafe`, zero new external crates (reuses the offline cache), leaving root `qcc` 100% pure Rust.
+  - **Summary Table**:
+
+| Module | Commit | Key Capabilities & Verified Results | Stability |
+|---|---|---|---|
+| Resource & Error Budget | `5d1ee03` | Exact `T`-count, causal DAG `T`-depth (`CCX`/`CCZ` `T=7, d=3`), `MagicStateDemand`, `LogicalErrorBudget` with Explicit Unknown `Option::None` (`5/5` tests) | Stable (`qcc-ftqc`) |
+| `SolovayKitaevDecomposition` | `1a32835` | Dawson–Nielsen balanced GC (`7.049e-16` max residual), `24/24` Cliffords (`0` `T`), `24/24` `kπ/4` dihedral (`≤1` `T`, `2.220e-16`), `d=0..3` monotonic convergence, QFT-4 fidelity `0.99998565` *(Dawson–Nielsen ~`449–517` `T` at `d=3`, higher than Ross–Selinger)* | Stable (`qcc-ftqc`) |
+| `kg24`-Style `MCX` | `e13192e` | `VChainClean` (`8n-9` `T`), `OneClean`/`TwoClean`/`OneDirty`/`TwoDirty` linear-`T`, `ADR-0001` clean `|0⟩` & dirty-state restoration (`worst_err = 2.220e-16`), dropped-uncompute fault caught; `NoAncilla` emits exact `rz(±π/2^{n-1})` (`det(MCX_n) = -1` for `n≥3`) | Stable (`qcc-ftqc`) |
+| 2D Lattice Surgery | `fb9b123` | `Surface`/`Color` floorplans, exact Heisenberg `PBC` (`worst_err = 9.447e-16`), `VDP` Dijkstra router + movable patch option, independent validator (`6/6` adversarial faults caught); Color saves 1 cycle on `mcx3_vchain`/`rich_4q` | Stable (`qcc-ftqc`) |
+| `experimental-qldpc` | `236b6f1` | Exact GF(2) `H_X H_Z^T = 0` & `rank_gf2` (`steane_7_1_3`, `planar_surface_9_1_3`, `hgp_rep3_rep3`, `bb_72_12_6`, `bb_144_12_12_gross`), PCS lifted-surgery accounting (`300` vs `1,435` surface qubits on 5Q `mcx3_vchain`), `4/4` faults caught | **Quarantined** (opt-in feature, OFF by default, excluded from `v1.0.0` stability) |
+
+- **Previously Shipped in `v0.9.0` (Roadmap v4.0 Stage `V4-S07`, Phases 122–127, [`ADR-0014`](./docs/decisions/ADR-0014-capi-mlir-qir.md))**:
   - **Isolated C99 ABI (`crates/qcc-capi/`, `cb30d70`, `a740bf7`)**: Standalone `[workspace]` (`cdylib` + `staticlib`, zero new external crates) exposing `46` `qcc_*` public symbols via opaque handles (`qcc_circuit_t`, `qcc_target_t`, `qcc_layout_t`, `qcc_compile_result_t`), `catch_unwind` panic firewall, thread-local `qcc_last_error_message()`, 1-for-1 synchronized [`include/qcc.h`](./crates/qcc-capi/include/qcc.h) + `cbindgen.toml`, standalone [`examples/c_api/`](./examples/c_api/) (`CMakeLists.txt` + offline `Makefile`), ASan/UBSan/LSan clean C99 tests, and stdlib `ctypes` portability verification.
   - **Pure-Rust Dual-Dialect Textual MLIR (`src/backend/mlir/`, `--emit-mlir <ref|value>`, `6b5f1f6`)**: Deterministic exporter supporting imperative resource-reference (`!qcc.qubit`) and strictly linear SSA value-semantic (`!qcc.val_qubit`) dialects with full dynamic `scf.if`/`scf.while`/`scf.index_switch` threading and an independent structural/dominance/no-cloning verifier (`16/16` emissions verified, `7/7` adversarial fault injections caught).
   - **Pure-Rust QIR 2.0 Opaque-`ptr` Emitter (`src/backend/qir/`, `--emit-qir <base|adaptive>`, `13fd13a`)**: Deterministic LLVM IR (`.ll`) with zero legacy typed pointers (`%Qubit*`/`%Result*`/`i8*`), Base Profile fail-closed checks (`10/10` rejected), full Adaptive Profile CFG lowering (`teleport`, `rus_while`, `switch_3arm`, `nested_if_while`, `mcmr_bv_5q_2q`), `qcc_circuit_to_qir` C ABI, and independent Rust `.ll` verifier (`8/8` faults caught).

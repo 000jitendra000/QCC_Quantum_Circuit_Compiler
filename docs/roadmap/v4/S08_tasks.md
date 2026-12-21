@@ -2,9 +2,9 @@
 
 - **Parent Roadmap**: [`docs/roadmap/roadmap-v4.0.md`](../roadmap-v4.0.md)
 - **Architecture Decision**: [`docs/decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md`](../../decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md)
-- **Baseline**: `main` at `d42705a` (`tag: v0.9.0`, Stage `V4-S07` complete, `1,803` root + `5` `qcc-capi` Rust tests, `27` `pytest`, `17` independent oracles, `0` `unsafe` in `src/` & `crates/qcc-python/src/`)
+- **Baseline**: `main` at `d42705a` (`tag: v0.9.0`, Stage `V4-S07` complete) → **`v0.9.5` Completed (`P128–P133` complete; commits `5d1ee03`, `1a32835`, `e13192e`, `fb9b123`, `236b6f1`, `v0.9.5` release commit & tag)**
 - **Structure**: `6` phases × `6` atomic tasks = **`36` tasks** × `4` verifiable checks = **`144` checks**
-- **Two-Tier Verification Policy**: Phases `128–132` use **Tier 1 Fast Iteration Gate** only; Phase `133` runs the full **Multi-Crate Tier 2 Release Gate** + `cargo tree` root isolation verification prior to tagging `v0.9.5`.
+- **Two-Tier Verification Policy**: Phases `128–132` passed **Tier 1 Fast Iteration Gate**; Phase `133` executes the full **4-Crate Tier 2 Release Gate** + `cargo tree` root isolation verification prior to tagging `v0.9.5`.
 
 ---
 
