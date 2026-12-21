@@ -82,4 +82,8 @@ pub enum FtqcError {
     /// Multi-controlled X (`MCX`) synthesis specification failed validation.
     #[error("invalid MCX synthesis specification: {0}")]
     InvalidMcxSpec(String),
+
+    /// Lattice surgery floorplan, PBC extraction, routing, or validation error.
+    #[error("lattice surgery error: {0}")]
+    LatticeSurgeryError(String),
 }

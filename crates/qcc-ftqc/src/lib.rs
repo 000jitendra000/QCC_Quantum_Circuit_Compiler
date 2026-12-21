@@ -9,10 +9,13 @@
 //!   and dihedral/`k * pi/4` fast paths.
 //! - Phase 130 (`V4-S08.P130`): `kg24`-style linear-depth/T-count `MCX` synthesis (`0`, `1`-clean,
 //!   `1`-dirty, `2`-clean, `2`-dirty, `V`-chain) with `ADR-0001` ancilla restoration.
+//! - Phase 131 (`V4-S08.P131`): 2D lattice surgery compiler (surface/color patch tiling, `PBC`,
+//!   `VDP` Dijkstra routing, movable patches, and independent schedule validator).
 //! - Quarantined `experimental-qldpc` feature is OFF by default (Phase 132).
 
 pub mod error;
 pub mod error_budget;
+pub mod lattice_surgery;
 pub mod magic_state;
 pub mod mcx;
 pub mod resources;
@@ -22,6 +25,12 @@ pub use error::FtqcError;
 pub use error_budget::{
     estimate_logical_error_budget, LogicalErrorBudget, SurfaceCodeModel,
     MAX_RECOMMENDED_CODE_DISTANCE,
+};
+pub use lattice_surgery::{
+    compile_lattice_surgery, extract_pbc, pbc_to_verification_circuit, route_pbc_vdp,
+    schedule_error_budget, validate_lattice_surgery_schedule, CodeFamily, DataPatchSpec, EdgeDir,
+    GridCoord, LatticeFloorplan, LatticeSurgeryConfig, LatticeSurgerySchedule, PatchKind,
+    PatchMove, PauliAxis, PauliTerm, PbcOp, PbcProgram, ScheduledSurgeryOp, SurgeryCycle,
 };
 pub use magic_state::{estimate_magic_state_demand, DistillationFactorySpec, MagicStateDemand};
 pub use mcx::{
