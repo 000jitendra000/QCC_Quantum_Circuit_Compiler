@@ -483,7 +483,7 @@ impl KakSynthesizer {
         }
 
         let decomp = self.decompose_u4(matrix)?;
-        let synth_target = build_local_synthesis_target(self.one_qubit_basis, self.has_native_x);
+        let synth_target = cached_local_synthesis_target(self.one_qubit_basis, self.has_native_x);
         let one_q_synth = SingleQubitSynthesizer::new().with_tolerance(self.unitary_tolerance);
 
         let initial_tier = match basis {
@@ -513,7 +513,7 @@ impl KakSynthesizer {
                     q0,
                     q1,
                     direction,
-                    &synth_target,
+                    synth_target,
                     &one_q_synth,
                 )?,
                 TwoQubitNativeBasis::Cz => self.build_cz_operations_for_tier(
@@ -521,7 +521,7 @@ impl KakSynthesizer {
                     tier,
                     q0,
                     q1,
-                    &synth_target,
+                    synth_target,
                     &one_q_synth,
                 )?,
                 TwoQubitNativeBasis::CzRzz {
@@ -532,7 +532,7 @@ impl KakSynthesizer {
                     q0,
                     q1,
                     prefer_cz_at_half_pi,
-                    &synth_target,
+                    synth_target,
                     &one_q_synth,
                 )?,
             };
@@ -956,6 +956,28 @@ impl KakSynthesizer {
 
         Ok(ops)
     }
+}
+
+use std::sync::OnceLock;
+
+/// Returns a cached canonical 1-qubit [`Target`] enabling `SingleQubitSynthesizer` lowering for `basis`.
+fn cached_local_synthesis_target(basis: SingleQubitBasis, has_native_x: bool) -> &'static Target {
+    static RZ_SX: OnceLock<Target> = OnceLock::new();
+    static RZ_SX_RX_NO_X: OnceLock<Target> = OnceLock::new();
+    static RZ_SX_RX_X: OnceLock<Target> = OnceLock::new();
+    static ZYZ: OnceLock<Target> = OnceLock::new();
+    static ZXZ: OnceLock<Target> = OnceLock::new();
+    static U3: OnceLock<Target> = OnceLock::new();
+
+    let cell = match (basis, has_native_x) {
+        (SingleQubitBasis::RzSx, _) => &RZ_SX,
+        (SingleQubitBasis::RzSxRx, false) => &RZ_SX_RX_NO_X,
+        (SingleQubitBasis::RzSxRx, true) => &RZ_SX_RX_X,
+        (SingleQubitBasis::Zyz, _) => &ZYZ,
+        (SingleQubitBasis::Zxz, _) => &ZXZ,
+        (SingleQubitBasis::U3, _) => &U3,
+    };
+    cell.get_or_init(|| build_local_synthesis_target(basis, has_native_x))
 }
 
 /// Builds a canonical 1-qubit [`Target`] enabling `SingleQubitSynthesizer` lowering for `basis`.

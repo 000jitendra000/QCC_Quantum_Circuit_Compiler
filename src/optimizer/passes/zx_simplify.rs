@@ -261,7 +261,9 @@ impl ZxSimplifyPass {
 
         let mut batch_replacements: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
             Vec::new();
-        let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>)> = Vec::new();
+        let mut batch_meta: Vec<(usize, f64)> = Vec::new();
+        let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>, usize, f64)> =
+            Vec::new();
         let mut net_phase_delta = 0.0_f64;
 
         for mut slice in slices {
@@ -312,20 +314,19 @@ impl ZxSimplifyPass {
                 continue;
             }
 
-            stats.slices_accepted += 1;
-            stats.vertices_removed += rw_stats
+            let verts_removed = rw_stats
                 .vertices_before
                 .saturating_sub(rw_stats.vertices_after);
-            net_phase_delta += cand_phase;
 
             if let Some(anchor_id) = find_safe_anchor(circuit, &slice.op_ids, &topo_idx) {
                 batch_replacements.push((slice.op_ids, anchor_id, cand_ops));
+                batch_meta.push((verts_removed, cand_phase));
             } else {
-                individual_replacements.push((slice.op_ids, cand_ops));
+                individual_replacements.push((slice.op_ids, cand_ops, verts_removed, cand_phase));
             }
         }
 
-        if stats.slices_accepted > 0 {
+        if !batch_replacements.is_empty() || !individual_replacements.is_empty() {
             let mut tx = CircuitTransaction::begin(circuit);
             if !batch_replacements.is_empty() {
                 tx.replace_sequences_batch(batch_replacements)
@@ -333,14 +334,26 @@ impl ZxSimplifyPass {
                         pass_id: self.id(),
                         reason: e.to_string(),
                     })?;
+                for (vr, ph) in batch_meta {
+                    stats.slices_accepted += 1;
+                    stats.vertices_removed += vr;
+                    net_phase_delta += ph;
+                }
             }
-            for (targets, repl_ops) in individual_replacements {
+            for (targets, repl_ops, vr, ph) in individual_replacements {
+                if !is_slice_convex(tx.circuit(), &targets) {
+                    stats.slices_aborted_by_budget += 1;
+                    continue;
+                }
                 tx.replace_sequence(&targets, repl_ops).map_err(|e| {
                     PassError::ExecutionFailed {
                         pass_id: self.id(),
                         reason: e.to_string(),
                     }
                 })?;
+                stats.slices_accepted += 1;
+                stats.vertices_removed += vr;
+                net_phase_delta += ph;
             }
             if net_phase_delta.abs() > 0.0 {
                 tx.add_global_phase(ParameterExpr::constant(net_phase_delta));

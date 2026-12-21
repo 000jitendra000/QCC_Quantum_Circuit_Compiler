@@ -226,9 +226,16 @@ impl PauliNetworkPass {
         let topo_idx: HashMap<OperationId, usize> =
             topo.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
+        struct PendingPauliReplacement {
+            targets: Vec<OperationId>,
+            repl_ops: Vec<Operation>,
+            phase_delta: f64,
+            gadgets_after: usize,
+            gadgets_merged: usize,
+        }
         let mut batch_replacements: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
             Vec::new();
-        let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>)> = Vec::new();
+        let mut individual_replacements: Vec<PendingPauliReplacement> = Vec::new();
         let mut net_phase_delta = 0.0_f64;
 
         for mut slice in slices {
@@ -268,19 +275,24 @@ impl PauliNetworkPass {
                 continue;
             }
 
-            stats.slices_accepted += 1;
-            stats.gadgets_after += simp.gadgets_after;
-            stats.gadgets_merged += simp.gadgets_merged;
-            net_phase_delta += cand_phase;
-
             if let Some(anchor_id) = find_safe_anchor(circuit, &slice.op_ids, &topo_idx) {
+                stats.slices_accepted += 1;
+                stats.gadgets_after += simp.gadgets_after;
+                stats.gadgets_merged += simp.gadgets_merged;
+                net_phase_delta += cand_phase;
                 batch_replacements.push((slice.op_ids, anchor_id, cand_ops));
             } else {
-                individual_replacements.push((slice.op_ids, cand_ops));
+                individual_replacements.push(PendingPauliReplacement {
+                    targets: slice.op_ids,
+                    repl_ops: cand_ops,
+                    phase_delta: cand_phase,
+                    gadgets_after: simp.gadgets_after,
+                    gadgets_merged: simp.gadgets_merged,
+                });
             }
         }
 
-        if stats.slices_accepted > 0 {
+        if !batch_replacements.is_empty() || !individual_replacements.is_empty() {
             let mut tx = CircuitTransaction::begin(circuit);
             if !batch_replacements.is_empty() {
                 tx.replace_sequences_batch(batch_replacements)
@@ -289,13 +301,20 @@ impl PauliNetworkPass {
                         reason: e.to_string(),
                     })?;
             }
-            for (targets, repl_ops) in individual_replacements {
-                tx.replace_sequence(&targets, repl_ops).map_err(|e| {
-                    PassError::ExecutionFailed {
+            for rep in individual_replacements {
+                if !is_slice_convex(tx.circuit(), &rep.targets) {
+                    stats.slices_rejected_by_cost += 1;
+                    continue;
+                }
+                tx.replace_sequence(&rep.targets, rep.repl_ops)
+                    .map_err(|e| PassError::ExecutionFailed {
                         pass_id: self.id(),
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
+                stats.slices_accepted += 1;
+                stats.gadgets_after += rep.gadgets_after;
+                stats.gadgets_merged += rep.gadgets_merged;
+                net_phase_delta += rep.phase_delta;
             }
             if net_phase_delta.abs() > 0.0 {
                 tx.add_global_phase(ParameterExpr::constant(net_phase_delta));

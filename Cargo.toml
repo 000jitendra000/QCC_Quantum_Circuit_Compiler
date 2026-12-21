@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "v4_s01_baseline"
 harness = false
+
+[[bench]]
+name = "v4_s09_profile"
+harness = false

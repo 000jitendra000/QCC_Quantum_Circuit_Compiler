@@ -148,11 +148,34 @@ impl KakResynthesisPass {
 
         let mut skipped_seed_2q_ids: HashSet<OperationId> = HashSet::new();
 
-        // Cache single-qubit basis compatibility per `(p0, p1)` pair across blocks.
-        let mut basis_cache: HashMap<
-            (u32, u32),
-            Option<crate::target::synthesis_basis::SingleQubitBasis>,
-        > = HashMap::new();
+        // Reusable scratch buffers shared across all blocks in every sweep (zero per-block allocs).
+        struct KakScratch {
+            block_set: HashSet<OperationId>,
+            block_ids: Vec<OperationId>,
+            block_2q_ids: Vec<OperationId>,
+            target_set: HashSet<OperationId>,
+            descendants: HashSet<OperationId>,
+            visited: HashSet<OperationId>,
+            queue: VecDeque<OperationId>,
+        }
+        let mut scratch = KakScratch {
+            block_set: HashSet::new(),
+            block_ids: Vec::new(),
+            block_2q_ids: Vec::new(),
+            target_set: HashSet::new(),
+            descendants: HashSet::new(),
+            visited: HashSet::new(),
+            queue: VecDeque::new(),
+        };
+
+        // Cache native 2Q/1Q legality and basis metadata per ordered physical pair `(p0, p1)`.
+        #[derive(Clone, Copy)]
+        struct PairTargetInfo {
+            native: Option<(TwoQubitNativeBasis, bool)>,
+            common_basis: Option<crate::target::synthesis_basis::SingleQubitBasis>,
+            has_native_x: bool,
+        }
+        let mut pair_cache: HashMap<(u32, u32), PairTargetInfo> = HashMap::new();
 
         type KakBatchEntry = (Vec<OperationId>, OperationId, Vec<Operation>);
         struct KakSweepPlan {
@@ -166,7 +189,8 @@ impl KakResynthesisPass {
 
         let mut collect_sweep = |current_graph: &CircuitGraph,
                                  stats: &mut KakResynthesisStats,
-                                 skipped_seed_2q_ids: &mut HashSet<OperationId>|
+                                 skipped_seed_2q_ids: &mut HashSet<OperationId>,
+                                 scratch: &mut KakScratch|
          -> Result<KakSweepPlan, String> {
             let order = current_graph
                 .deterministic_topological_order()
@@ -205,35 +229,43 @@ impl KakResynthesisPass {
                     (q_b, q_a)
                 };
 
-                let Some(mut block_ids) = collect_maximal_convex_2q_block(
+                if !collect_maximal_convex_2q_block_into(
                     current_graph,
                     node.id,
                     local_0,
                     local_1,
                     &self.config.symbol_env,
-                ) else {
+                    &mut scratch.block_set,
+                    &mut scratch.block_ids,
+                ) {
                     skipped_seed_2q_ids.insert(node.id);
-                    continue;
-                };
-
-                if block_ids.iter().any(|id| consumed_in_sweep.contains(id)) {
                     continue;
                 }
 
-                block_ids.sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
+                if scratch
+                    .block_ids
+                    .iter()
+                    .any(|id| consumed_in_sweep.contains(id))
+                {
+                    continue;
+                }
+
+                scratch
+                    .block_ids
+                    .sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
 
                 // Count 2Q unitary gates in the collected block and check >= 2.
-                let mut block_2q_ids = Vec::new();
-                for &id in &block_ids {
+                scratch.block_2q_ids.clear();
+                for &id in &scratch.block_ids {
                     if let Some(n) = current_graph.get_node(id) {
                         if n.operation.qubits().len() == 2 {
-                            block_2q_ids.push(id);
+                            scratch.block_2q_ids.push(id);
                         }
                     }
                 }
-                let block_2q_count = block_2q_ids.len();
+                let block_2q_count = scratch.block_2q_ids.len();
                 if block_2q_count < 2 {
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
@@ -242,57 +274,75 @@ impl KakResynthesisPass {
                 stats.blocks_examined += 1;
 
                 // Verify DAG convexity strictly within [min_topo, max_topo] window.
-                if !check_convexity_bounded(current_graph, &block_ids, &topo_pos) {
+                if !check_convexity_bounded_scratch(
+                    current_graph,
+                    &scratch.block_ids,
+                    &topo_pos,
+                    &mut scratch.target_set,
+                    &mut scratch.descendants,
+                    &mut scratch.visited,
+                    &mut scratch.queue,
+                ) {
                     stats.blocks_failed_verification += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
                 }
 
-                // Query Target for preferred native 2Q entangler:
+                // Query Target (cached per physical pair) for preferred native 2Q entangler:
                 // 1. CX first (preserves byte-identical v0.6.0 behavior on CX-native targets)
                 // 2. CZ + bounded RZZ (IBM Heron fractional targets)
                 // 3. Symmetric CZ-only
                 let p0 = PhysicalQubitId(local_0.0 as u32);
                 let p1 = PhysicalQubitId(local_1.0 as u32);
-                let cz_01 = target.check_operand_legality("cz", &[p0, p1]).is_ok();
-                let cz_10 = target.check_operand_legality("cz", &[p1, p0]).is_ok();
-                let rzz_01 = target.check_operand_legality("rzz", &[p0, p1]).is_ok();
-                let rzz_10 = target.check_operand_legality("rzz", &[p1, p0]).is_ok();
-                let (native_basis, flip_sym_2q_operands) =
-                    if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
-                        (TwoQubitNativeBasis::Cx(KakCxDirection::C0T1), false)
+                let pair_info = *pair_cache.entry((p0.0, p1.0)).or_insert_with(|| {
+                    let cz_01 = target.check_operand_legality("cz", &[p0, p1]).is_ok();
+                    let cz_10 = target.check_operand_legality("cz", &[p1, p0]).is_ok();
+                    let rzz_01 = target.check_operand_legality("rzz", &[p0, p1]).is_ok();
+                    let rzz_10 = target.check_operand_legality("rzz", &[p1, p0]).is_ok();
+                    let native = if target.check_operand_legality("cx", &[p0, p1]).is_ok() {
+                        Some((TwoQubitNativeBasis::Cx(KakCxDirection::C0T1), false))
                     } else if target.check_operand_legality("cx", &[p1, p0]).is_ok() {
-                        (TwoQubitNativeBasis::Cx(KakCxDirection::C1T0), false)
+                        Some((TwoQubitNativeBasis::Cx(KakCxDirection::C1T0), false))
                     } else if (cz_01 && rzz_01) || (cz_10 && rzz_10) {
-                        (
+                        Some((
                             TwoQubitNativeBasis::CzRzz {
                                 prefer_cz_at_half_pi: true,
                             },
                             !(cz_01 && rzz_01),
-                        )
+                        ))
                     } else if cz_01 {
-                        (TwoQubitNativeBasis::Cz, false)
+                        Some((TwoQubitNativeBasis::Cz, false))
                     } else if cz_10 {
-                        (TwoQubitNativeBasis::Cz, true)
+                        Some((TwoQubitNativeBasis::Cz, true))
                     } else {
-                        stats.blocks_skipped_illegal += 1;
-                        for id in block_2q_ids {
-                            skipped_seed_2q_ids.insert(id);
-                        }
-                        continue;
+                        None
                     };
-
-                let common_basis_opt = *basis_cache.entry((p0.0, p1.0)).or_insert_with(|| {
-                    target
+                    let common_basis = target
                         .supported_single_qubit_bases(p0)
                         .into_iter()
-                        .find(|b| b.is_supported_by(target, p1))
+                        .find(|b| b.is_supported_by(target, p1));
+                    let has_native_x = target.check_operand_legality("x", &[p0]).is_ok()
+                        && target.check_operand_legality("x", &[p1]).is_ok();
+                    PairTargetInfo {
+                        native,
+                        common_basis,
+                        has_native_x,
+                    }
                 });
-                let Some(common_basis) = common_basis_opt else {
+
+                let Some((native_basis, flip_sym_2q_operands)) = pair_info.native else {
                     stats.blocks_skipped_illegal += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
+                        skipped_seed_2q_ids.insert(id);
+                    }
+                    continue;
+                };
+
+                let Some(common_basis) = pair_info.common_basis else {
+                    stats.blocks_skipped_illegal += 1;
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
@@ -301,20 +351,19 @@ impl KakResynthesisPass {
                 // Accumulate exact 4x4 block unitary in topological left-multiplication order.
                 let Some(block_unitary) = accumulate_block_matrix(
                     current_graph,
-                    &block_ids,
+                    &scratch.block_ids,
                     local_0,
                     local_1,
                     &self.config.symbol_env,
                 ) else {
                     stats.blocks_failed_verification += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
                 };
 
-                let has_native_x = target.check_operand_legality("x", &[p0]).is_ok()
-                    && target.check_operand_legality("x", &[p1]).is_ok();
+                let has_native_x = pair_info.has_native_x;
                 let synth = KakSynthesizer::new()
                     .with_unitary_tolerance(self.config.unitary_tolerance)
                     .with_weyl_tolerance(self.config.weyl_tolerance)
@@ -326,7 +375,7 @@ impl KakResynthesisPass {
                     synth.synthesize_with_basis(&block_unitary, local_0, local_1, native_basis)
                 else {
                     stats.blocks_failed_verification += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
@@ -356,17 +405,18 @@ impl KakResynthesisPass {
                     TwoQubitNativeBasis::Cz | TwoQubitNativeBasis::CzRzz { .. } => {
                         let has_illegal_rzz =
                             matches!(native_basis, TwoQubitNativeBasis::CzRzz { .. })
-                                && block_2q_ids.iter().any(|id| {
+                                && scratch.block_2q_ids.iter().any(|id| {
                                     current_graph
                                         .get_node(*id)
                                         .map(|n| {
-                                            if n.operation.name().eq_ignore_ascii_case("rzz") {
-                                                let phys: Vec<PhysicalQubitId> = n
-                                                    .operation
-                                                    .qubits()
-                                                    .iter()
-                                                    .map(|q| PhysicalQubitId(q.0 as u32))
-                                                    .collect();
+                                            if n.operation.name().eq_ignore_ascii_case("rzz")
+                                                && n.operation.qubits().len() == 2
+                                            {
+                                                let qs = n.operation.qubits();
+                                                let phys = [
+                                                    PhysicalQubitId(qs[0].0 as u32),
+                                                    PhysicalQubitId(qs[1].0 as u32),
+                                                ];
                                                 check_operation_legality_with_exprs(
                                                     target,
                                                     n.operation.name(),
@@ -383,14 +433,15 @@ impl KakResynthesisPass {
                         if has_illegal_rzz || kak_2q_count < block_2q_count {
                             true
                         } else if kak_2q_count == block_2q_count {
-                            let block_sx_count = count_sx_in_block(current_graph, &block_ids);
+                            let block_sx_count =
+                                count_sx_in_block(current_graph, &scratch.block_ids);
                             let kak_sx_count = kak_res
                                 .operations
                                 .iter()
                                 .filter(|op| op.name().eq_ignore_ascii_case("sx"))
                                 .count();
                             (kak_res.operations.len(), kak_sx_count)
-                                < (block_ids.len(), block_sx_count)
+                                < (scratch.block_ids.len(), block_sx_count)
                         } else {
                             false
                         }
@@ -398,7 +449,7 @@ impl KakResynthesisPass {
                 };
                 if !should_replace {
                     stats.blocks_skipped_no_gain += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
@@ -407,18 +458,18 @@ impl KakResynthesisPass {
                 // Verify every emitted operation is legal on `target` before committing.
                 if !all_operations_legal(target, &kak_res.operations) {
                     stats.blocks_skipped_illegal += 1;
-                    for id in block_2q_ids {
+                    for &id in &scratch.block_2q_ids {
                         skipped_seed_2q_ids.insert(id);
                     }
                     continue;
                 }
 
-                let rem_count = block_ids.len();
+                let rem_count = scratch.block_ids.len();
                 let add_count = kak_res.operations.len();
                 let phase_rad = kak_res.global_phase.angle().radians();
-                let anchor_id = block_2q_ids[0];
+                let anchor_id = scratch.block_2q_ids[0];
 
-                for &id in &block_ids {
+                for &id in &scratch.block_ids {
                     consumed_in_sweep.insert(id);
                 }
 
@@ -435,7 +486,7 @@ impl KakResynthesisPass {
                 if kak_2q_count == 0 {
                     created_zero_cx_hole = true;
                 }
-                pending_batches.push((block_ids, anchor_id, kak_res.operations));
+                pending_batches.push((scratch.block_ids.clone(), anchor_id, kak_res.operations));
             }
 
             Ok(KakSweepPlan {
@@ -448,7 +499,12 @@ impl KakResynthesisPass {
             })
         };
 
-        let mut plan = collect_sweep(&circuit.graph, &mut stats, &mut skipped_seed_2q_ids)?;
+        let mut plan = collect_sweep(
+            &circuit.graph,
+            &mut stats,
+            &mut skipped_seed_2q_ids,
+            &mut scratch,
+        )?;
 
         if plan.batches.is_empty() {
             stats.cx_after = stats.cx_before;
@@ -475,7 +531,12 @@ impl KakResynthesisPass {
                 skipped_seed_2q_ids.clear();
             }
 
-            plan = collect_sweep(&tx.circuit().graph, &mut stats, &mut skipped_seed_2q_ids)?;
+            plan = collect_sweep(
+                &tx.circuit().graph,
+                &mut stats,
+                &mut skipped_seed_2q_ids,
+                &mut scratch,
+            )?;
             if plan.batches.is_empty() {
                 break;
             }
@@ -491,12 +552,16 @@ impl KakResynthesisPass {
     }
 }
 
-/// Verifies DAG convexity of `targets` strictly within `[min_topo, max_topo]`, avoiding
-/// full-circuit ancestor/descendant traversals on large DAGs.
-fn check_convexity_bounded(
+/// Verifies DAG convexity of `targets` strictly within `[min_topo, max_topo]`, reusing
+/// caller-owned scratch buffers to avoid per-block heap allocations.
+fn check_convexity_bounded_scratch(
     graph: &CircuitGraph,
     targets: &[OperationId],
     topo_pos: &HashMap<OperationId, usize>,
+    target_set: &mut HashSet<OperationId>,
+    descendants: &mut HashSet<OperationId>,
+    visited: &mut HashSet<OperationId>,
+    queue: &mut VecDeque<OperationId>,
 ) -> bool {
     if targets.len() <= 1 {
         return !targets.is_empty();
@@ -504,7 +569,7 @@ fn check_convexity_bounded(
 
     let mut min_pos = usize::MAX;
     let mut max_pos = 0usize;
-    let mut target_set = HashSet::with_capacity(targets.len());
+    target_set.clear();
     for &id in targets {
         if !target_set.insert(id) {
             return false;
@@ -520,9 +585,10 @@ fn check_convexity_bounded(
         }
     }
 
-    let mut descendants = HashSet::new();
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<OperationId> = targets.iter().copied().collect();
+    descendants.clear();
+    visited.clear();
+    queue.clear();
+    queue.extend(targets.iter().copied());
     while let Some(curr) = queue.pop_front() {
         graph.for_each_successor_id(curr, |succ| {
             if topo_pos.get(&succ).copied().unwrap_or(usize::MAX) <= max_pos && visited.insert(succ)
@@ -536,6 +602,7 @@ fn check_convexity_bounded(
     }
 
     visited.clear();
+    queue.clear();
     queue.extend(targets.iter().copied());
     while let Some(curr) = queue.pop_front() {
         let mut violates = false;
@@ -647,20 +714,25 @@ fn is_eligible_block_node(
     }
 }
 
-/// Collects a maximal convex contiguous 2-qubit block on `{local_0, local_1}` seeded at `seed_id`.
-fn collect_maximal_convex_2q_block(
+/// Collects a maximal convex contiguous 2-qubit block on `{local_0, local_1}` seeded at `seed_id`,
+/// reusing caller-owned `block_set` and `out_ids` buffers.
+fn collect_maximal_convex_2q_block_into(
     graph: &CircuitGraph,
     seed_id: OperationId,
     local_0: QubitId,
     local_1: QubitId,
     symbol_env: &HashMap<String, f64>,
-) -> Option<Vec<OperationId>> {
+    block_set: &mut HashSet<OperationId>,
+    out_ids: &mut Vec<OperationId>,
+) -> bool {
     if !is_eligible_block_node(graph, seed_id, local_0, local_1, symbol_env) {
-        return None;
+        return false;
     }
 
-    let mut block_set: HashSet<OperationId> = HashSet::new();
+    block_set.clear();
+    out_ids.clear();
     block_set.insert(seed_id);
+    out_ids.push(seed_id);
 
     // 1. Absorb contiguous 1Q gates immediately preceding `seed_id` on `local_0` and `local_1`.
     for wire_q in [local_0, local_1] {
@@ -678,6 +750,7 @@ fn collect_maximal_convex_2q_block(
                 break;
             }
             block_set.insert(pred_id);
+            out_ids.push(pred_id);
             curr = pred_id;
         }
     }
@@ -701,6 +774,7 @@ fn collect_maximal_convex_2q_block(
                 && is_eligible_block_node(graph, succ_0, local_0, local_1, symbol_env)
             {
                 block_set.insert(succ_0);
+                out_ids.push(succ_0);
                 tail_0 = succ_0;
                 progressed = true;
             } else {
@@ -719,6 +793,7 @@ fn collect_maximal_convex_2q_block(
                 && is_eligible_block_node(graph, succ_1, local_0, local_1, symbol_env)
             {
                 block_set.insert(succ_1);
+                out_ids.push(succ_1);
                 tail_1 = succ_1;
                 progressed = true;
             } else {
@@ -734,6 +809,7 @@ fn collect_maximal_convex_2q_block(
                 && is_eligible_block_node(graph, n0, local_0, local_1, symbol_env)
             {
                 block_set.insert(n0);
+                out_ids.push(n0);
                 tail_0 = n0;
                 tail_1 = n0;
                 progressed = true;
@@ -745,7 +821,7 @@ fn collect_maximal_convex_2q_block(
         }
     }
 
-    Some(block_set.into_iter().collect())
+    true
 }
 
 #[inline]
@@ -830,18 +906,32 @@ fn accumulate_block_matrix(
             return None;
         };
 
-        let mut params = Vec::with_capacity(parameters.len());
-        for p in parameters {
-            let val = p.eval(symbol_env).ok()?;
-            if !val.is_finite() {
-                return None;
+        let mut stack_params = [0.0f64; 4];
+        let mut heap_params = Vec::new();
+        let params: &[f64] = if parameters.len() <= 4 {
+            for (i, p) in parameters.iter().enumerate() {
+                let val = p.eval(symbol_env).ok()?;
+                if !val.is_finite() {
+                    return None;
+                }
+                stack_params[i] = val;
             }
-            params.push(val);
-        }
+            &stack_params[..parameters.len()]
+        } else {
+            heap_params.reserve(parameters.len());
+            for p in parameters {
+                let val = p.eval(symbol_env).ok()?;
+                if !val.is_finite() {
+                    return None;
+                }
+                heap_params.push(val);
+            }
+            &heap_params
+        };
 
         let op_mat = match qubits.len() {
             1 => {
-                let m2 = eval_1q_matrix(gate_name, &params)?;
+                let m2 = eval_1q_matrix(gate_name, params)?;
                 if qubits[0] == local_0 {
                     kron_2x2(&Matrix2x2::identity(), &m2)
                 } else if qubits[0] == local_1 {
@@ -850,7 +940,7 @@ fn accumulate_block_matrix(
                     return None;
                 }
             }
-            2 => eval_2q_matrix(gate_name, &params, qubits[0], qubits[1], local_0, local_1)?,
+            2 => eval_2q_matrix(gate_name, params, qubits[0], qubits[1], local_0, local_1)?,
             _ => return None,
         };
         acc = op_mat.matmul(&acc);
@@ -859,13 +949,21 @@ fn accumulate_block_matrix(
 }
 
 fn all_operations_legal(target: &Target, operations: &[Operation]) -> bool {
+    let mut stack_phys = [PhysicalQubitId(0); 4];
+    let mut heap_phys = Vec::new();
     for op in operations {
-        let phys: Vec<PhysicalQubitId> = op
-            .qubits()
-            .iter()
-            .map(|q| PhysicalQubitId(q.0 as u32))
-            .collect();
-        if check_operation_legality_with_exprs(target, op.name(), &phys, op.parameters()).is_err() {
+        let qubits = op.qubits();
+        let phys: &[PhysicalQubitId] = if qubits.len() <= 4 {
+            for (i, q) in qubits.iter().enumerate() {
+                stack_phys[i] = PhysicalQubitId(q.0 as u32);
+            }
+            &stack_phys[..qubits.len()]
+        } else {
+            heap_phys.clear();
+            heap_phys.extend(qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)));
+            &heap_phys
+        };
+        if check_operation_legality_with_exprs(target, op.name(), phys, op.parameters()).is_err() {
             return false;
         }
     }

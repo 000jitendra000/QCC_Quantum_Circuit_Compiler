@@ -226,7 +226,7 @@ impl PhasePolynomialPass {
 
         let mut batch_replacements: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
             Vec::new();
-        let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>)> = Vec::new();
+        let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>, f64)> = Vec::new();
         let mut net_phase_delta = 0.0_f64;
 
         for slice in slices {
@@ -263,17 +263,16 @@ impl PhasePolynomialPass {
                 continue;
             }
 
-            stats.slices_accepted += 1;
-            net_phase_delta += cand_phase;
-
             if let Some(anchor_id) = find_safe_anchor(circuit, &slice.op_ids, &topo_idx) {
+                stats.slices_accepted += 1;
+                net_phase_delta += cand_phase;
                 batch_replacements.push((slice.op_ids, anchor_id, cand_ops));
             } else {
-                individual_replacements.push((slice.op_ids, cand_ops));
+                individual_replacements.push((slice.op_ids, cand_ops, cand_phase));
             }
         }
 
-        if stats.slices_accepted > 0 {
+        if !batch_replacements.is_empty() || !individual_replacements.is_empty() {
             let mut tx = CircuitTransaction::begin(circuit);
             if !batch_replacements.is_empty() {
                 tx.replace_sequences_batch(batch_replacements)
@@ -282,13 +281,19 @@ impl PhasePolynomialPass {
                         reason: e.to_string(),
                     })?;
             }
-            for (targets, repl_ops) in individual_replacements {
+            for (targets, repl_ops, phase_delta) in individual_replacements {
+                if !is_slice_convex(tx.circuit(), &targets) {
+                    stats.slices_rejected_by_cost += 1;
+                    continue;
+                }
                 tx.replace_sequence(&targets, repl_ops).map_err(|e| {
                     PassError::ExecutionFailed {
                         pass_id: self.id(),
                         reason: e.to_string(),
                     }
                 })?;
+                stats.slices_accepted += 1;
+                net_phase_delta += phase_delta;
             }
             if net_phase_delta.abs() > 0.0 {
                 tx.add_global_phase(ParameterExpr::constant(net_phase_delta));

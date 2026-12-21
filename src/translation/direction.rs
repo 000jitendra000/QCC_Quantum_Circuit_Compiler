@@ -436,6 +436,8 @@ impl TwoQubitDirectionCorrector {
             .ordered_nodes()
             .map_err(|e| DirectionError::Legality(format!("failed to order circuit nodes: {e}")))?;
 
+        let mut stack_phys = [PhysicalQubitId(0); 4];
+        let mut heap_phys = Vec::new();
         for node in &ordered_nodes {
             operations_examined += 1;
             let op = &node.operation;
@@ -451,18 +453,24 @@ impl TwoQubitDirectionCorrector {
                     })?;
                 continue;
             }
-            let phys: Vec<PhysicalQubitId> = op
-                .qubits()
-                .iter()
-                .map(|q| PhysicalQubitId(q.0 as u32))
-                .collect();
+            let qubits = op.qubits();
+            let phys: &[PhysicalQubitId] = if qubits.len() <= 4 {
+                for (i, q) in qubits.iter().enumerate() {
+                    stack_phys[i] = PhysicalQubitId(q.0 as u32);
+                }
+                &stack_phys[..qubits.len()]
+            } else {
+                heap_phys.clear();
+                heap_phys.extend(qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)));
+                &heap_phys
+            };
 
             // 1. If single-qubit, non-unitary, or already legal on target: preserve untouched
-            if op.qubits().len() != 2
+            if qubits.len() != 2
                 || check_operation_legality_with_exprs(
                     &self.target,
                     op.name(),
-                    &phys,
+                    phys,
                     op.parameters(),
                 )
                 .is_ok()
@@ -605,7 +613,9 @@ impl TwoQubitDirectionCorrector {
             .validate()
             .map_err(|e| DirectionError::Legality(format!("DAG validation failed: {e}")))?;
 
-        // 7. Validate target legality on all emitted operations
+        // 7. Validate target legality on all emitted operations (stack buffer avoids per-op Vec allocs)
+        let mut val_stack = [PhysicalQubitId(0); 4];
+        let mut val_heap = Vec::new();
         for node in corrected.graph.ordered_nodes().map_err(|e| {
             DirectionError::Legality(format!("failed to traverse nodes for legality: {e}"))
         })? {
@@ -613,12 +623,18 @@ impl TwoQubitDirectionCorrector {
             if matches!(op, Operation::ControlFlow { .. }) {
                 continue;
             }
-            let phys: Vec<PhysicalQubitId> = op
-                .qubits()
-                .iter()
-                .map(|q| PhysicalQubitId(q.0 as u32))
-                .collect();
-            check_operation_legality_with_exprs(&self.target, op.name(), &phys, op.parameters())
+            let qubits = op.qubits();
+            let phys: &[PhysicalQubitId] = if qubits.len() <= 4 {
+                for (i, q) in qubits.iter().enumerate() {
+                    val_stack[i] = PhysicalQubitId(q.0 as u32);
+                }
+                &val_stack[..qubits.len()]
+            } else {
+                val_heap.clear();
+                val_heap.extend(qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)));
+                &val_heap
+            };
+            check_operation_legality_with_exprs(&self.target, op.name(), phys, op.parameters())
                 .map_err(|e| {
                     DirectionError::Legality(format!(
                         "operation '{op_name}' failed target legality check after direction correction: {e}",

@@ -327,23 +327,33 @@ impl TargetLegalityValidator {
         let id = node.id;
         let seq = node.sequence_number;
         let op_name = op.name();
-        let operands: Vec<PhysicalQubitId> = op
-            .qubits()
-            .iter()
-            .map(|q| PhysicalQubitId(q.0 as u32))
-            .collect();
+        let qubits = op.qubits();
+        let mut stack_operands = [PhysicalQubitId(0); 4];
+        let mut heap_operands = Vec::new();
+        let operands: &[PhysicalQubitId] = if qubits.len() <= 4 {
+            for (i, q) in qubits.iter().enumerate() {
+                stack_operands[i] = PhysicalQubitId(q.0 as u32);
+            }
+            &stack_operands[..qubits.len()]
+        } else {
+            heap_operands.reserve(qubits.len());
+            for q in qubits {
+                heap_operands.push(PhysicalQubitId(q.0 as u32));
+            }
+            &heap_operands
+        };
 
         // 1. Check for compiler barriers
         if op_name.eq_ignore_ascii_case("barrier") {
             if self.allow_barriers {
                 // Check physical qubit bounds for barrier operands
-                for &q in &operands {
+                for &q in operands {
                     if q.index() >= self.target.num_qubits {
                         let err = LegalityError::QubitOutOfBounds {
                             qubit: q,
                             capacity: self.target.num_qubits,
                         };
-                        return Err(self.make_violation(id, seq, op_name, operands, err));
+                        return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
                     }
                 }
                 // Check duplicate qubits in barrier
@@ -352,16 +362,22 @@ impl TargetLegalityValidator {
                         if operands[i] == operands[j] {
                             let err = LegalityError::DuplicateOperandQubit {
                                 qubit: operands[i],
-                                operands: operands.clone(),
+                                operands: operands.to_vec(),
                             };
-                            return Err(self.make_violation(id, seq, op_name, operands, err));
+                            return Err(self.make_violation(
+                                id,
+                                seq,
+                                op_name,
+                                operands.to_vec(),
+                                err,
+                            ));
                         }
                     }
                 }
                 return Ok(());
             } else if !self.target.supports_operation("barrier") {
                 let err = LegalityError::UnsupportedOperation("barrier".to_string());
-                return Err(self.make_violation(id, seq, op_name, operands, err));
+                return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
             }
         }
 
@@ -384,7 +400,7 @@ impl TargetLegalityValidator {
                 &mut nested_violations,
             ) {
                 let err = LegalityError::UnsupportedOperation(format!("control_flow: {e}"));
-                return Err(self.make_violation(id, seq, "control_flow", operands, err));
+                return Err(self.make_violation(id, seq, "control_flow", operands.to_vec(), err));
             }
             if let Some(first) = nested_violations.into_iter().next() {
                 return Err(Box::new(first));
@@ -397,7 +413,7 @@ impl TargetLegalityValidator {
             Some(d) => d,
             None => {
                 let err = LegalityError::UnsupportedOperation(op_name.to_string());
-                return Err(self.make_violation(id, seq, op_name, operands, err));
+                return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
             }
         };
 
@@ -408,17 +424,17 @@ impl TargetLegalityValidator {
                 expected: desc.quantum_arity,
                 actual: operands.len(),
             };
-            return Err(self.make_violation(id, seq, op_name, operands, err));
+            return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
         }
 
         // 5. Validate physical qubit bounds
-        for &q in &operands {
+        for &q in operands {
             if q.index() >= self.target.num_qubits {
                 let err = LegalityError::QubitOutOfBounds {
                     qubit: q,
                     capacity: self.target.num_qubits,
                 };
-                return Err(self.make_violation(id, seq, op_name, operands, err));
+                return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
             }
         }
 
@@ -428,20 +444,20 @@ impl TargetLegalityValidator {
                 if operands[i] == operands[j] {
                     let err = LegalityError::DuplicateOperandQubit {
                         qubit: operands[i],
-                        operands: operands.clone(),
+                        operands: operands.to_vec(),
                     };
-                    return Err(self.make_violation(id, seq, op_name, operands, err));
+                    return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
                 }
             }
         }
 
         // 7. Validate physical coupling and directionality
-        if !desc.connectivity.is_valid_operands(&operands) {
+        if !desc.connectivity.is_valid_operands(operands) {
             let err = LegalityError::IllegalCoupling {
                 operation: op_name.to_string(),
-                operands: operands.clone(),
+                operands: operands.to_vec(),
             };
-            return Err(self.make_violation(id, seq, op_name, operands, err));
+            return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
         }
 
         // 8. Validate parameter count and domain constraints
@@ -452,7 +468,7 @@ impl TargetLegalityValidator {
                 expected: desc.parameter_count(),
                 actual: params.len(),
             };
-            return Err(self.make_violation(id, seq, op_name, operands, err));
+            return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
         }
 
         for (i, (param_expr, &domain)) in params.iter().zip(&desc.parameter_domains).enumerate() {
@@ -462,7 +478,7 @@ impl TargetLegalityValidator {
                         index: i,
                         value: val,
                     };
-                    return Err(self.make_violation(id, seq, op_name, operands, err));
+                    return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
                 }
 
                 match domain {
@@ -478,7 +494,13 @@ impl TargetLegalityValidator {
                                 domain,
                                 value: val,
                             };
-                            return Err(self.make_violation(id, seq, op_name, operands, err));
+                            return Err(self.make_violation(
+                                id,
+                                seq,
+                                op_name,
+                                operands.to_vec(),
+                                err,
+                            ));
                         }
                     }
                 }
@@ -489,7 +511,7 @@ impl TargetLegalityValidator {
                     index: i,
                     domain,
                 };
-                return Err(self.make_violation(id, seq, op_name, operands, err));
+                return Err(self.make_violation(id, seq, op_name, operands.to_vec(), err));
             }
         }
 

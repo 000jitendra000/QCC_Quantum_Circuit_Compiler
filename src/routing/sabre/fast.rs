@@ -1100,94 +1100,161 @@ fn evaluate_metrics_from_events(
                 let op_id = indexed.op_ids[orig_slot as usize];
                 let op = circuit.graph.get_operation(op_id).unwrap();
                 let name = op.name();
-                *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                if let Some(count) = gate_counts.get_mut(name) {
+                    *count += 1;
+                } else {
+                    gate_counts.insert(name.to_string(), 1);
+                }
                 total_gates += 1;
 
-                let effects = op.wire_effects();
-                let arity = effects.quantum_writes.len();
-                let is_2q = arity == 2;
-                if arity == 1 {
-                    single_qubit_gates += 1;
-                } else if arity == 2 {
-                    two_qubit_gates += 1;
-                    original_entanglers_count += 1;
-                } else if arity > 2 {
-                    multi_qubit_gates += 1;
-                }
-
+                // Fast stack path for common 1Q/Measure/Reset operations (avoids 3 Vec allocs from wire_effects).
+                let mut stack_phys = [PhysicalQubitId::new(0); 4];
+                let mut heap_phys = Vec::new();
                 let mut max_d = 0usize;
                 let mut max_d2 = 0usize;
                 let mut max_t = 0.0f64;
-                let mut phys_ops = Vec::with_capacity(arity);
-                for &q in &effects.quantum_writes {
-                    let p = cur_phys_map[q.0];
-                    phys_ops.push(PhysicalQubitId::new(p as u32));
-                    max_d = max_d.max(q_depth[p]);
-                    max_d2 = max_d2.max(q_2q_depth[p]);
-                    max_t = max_t.max(q_end[p]);
-                }
-                if indexed.has_classical {
-                    for &b in &effects.classical_reads {
-                        let idx = b.0;
-                        if idx < num_clbits {
-                            max_d = max_d.max(c_writer_depth[idx]);
-                            max_d2 = max_d2.max(c_writer_2q_depth[idx]);
-                            max_t = max_t.max(c_writer_end[idx]);
-                        }
+                let (arity, is_2q, new_d, new_d2, new_t) = match op {
+                    Operation::Gate { qubits, .. } if qubits.len() == 1 => {
+                        let p = cur_phys_map[qubits[0].0];
+                        stack_phys[0] = PhysicalQubitId::new(p as u32);
+                        single_qubit_gates += 1;
+                        let dur = record_duration(name, &stack_phys[..1]);
+                        let nd = q_depth[p] + 1;
+                        let nd2 = q_2q_depth[p];
+                        let nt = q_end[p] + dur;
+                        q_depth[p] = nd;
+                        q_2q_depth[p] = nd2;
+                        q_end[p] = nt;
+                        (1usize, false, nd, nd2, nt)
                     }
-                    for &b in &effects.classical_writes {
-                        let idx = b.0;
-                        if idx < num_clbits {
-                            max_d = max_d.max(c_writer_depth[idx]).max(c_reader_depth[idx]);
-                            max_d2 = max_d2
-                                .max(c_writer_2q_depth[idx])
-                                .max(c_reader_2q_depth[idx]);
-                            max_t = max_t.max(c_writer_end[idx]).max(c_reader_end[idx]);
+                    Operation::Gate { qubits, .. } if qubits.len() <= 4 => {
+                        let a = qubits.len();
+                        let i2 = a == 2;
+                        if i2 {
+                            two_qubit_gates += 1;
+                            original_entanglers_count += 1;
+                        } else if a > 2 {
+                            multi_qubit_gates += 1;
                         }
+                        for (i, q) in qubits.iter().enumerate() {
+                            let p = cur_phys_map[q.0];
+                            stack_phys[i] = PhysicalQubitId::new(p as u32);
+                            max_d = max_d.max(q_depth[p]);
+                            max_d2 = max_d2.max(q_2q_depth[p]);
+                            max_t = max_t.max(q_end[p]);
+                        }
+                        let dur = record_duration(name, &stack_phys[..a]);
+                        let nd = max_d + 1;
+                        let nd2 = max_d2 + usize::from(i2);
+                        let nt = max_t + dur;
+                        for phys in &stack_phys[..a] {
+                            let idx = phys.index();
+                            q_depth[idx] = nd;
+                            q_2q_depth[idx] = nd2;
+                            q_end[idx] = nt;
+                        }
+                        (a, i2, nd, nd2, nt)
                     }
-                }
-
-                let dur = record_duration(name, &phys_ops);
-                let new_d = max_d + 1;
-                let new_d2 = max_d2 + usize::from(is_2q);
-                let new_t = max_t + dur;
+                    _ => {
+                        let effects = op.wire_effects();
+                        let a = effects.quantum_writes.len();
+                        let i2 = a == 2;
+                        if a == 1 {
+                            single_qubit_gates += 1;
+                        } else if i2 {
+                            two_qubit_gates += 1;
+                            original_entanglers_count += 1;
+                        } else if a > 2 {
+                            multi_qubit_gates += 1;
+                        }
+                        let phys_slice: &[PhysicalQubitId] = if a <= 4 {
+                            for (i, &q) in effects.quantum_writes.iter().enumerate() {
+                                let p = cur_phys_map[q.0];
+                                stack_phys[i] = PhysicalQubitId::new(p as u32);
+                                max_d = max_d.max(q_depth[p]);
+                                max_d2 = max_d2.max(q_2q_depth[p]);
+                                max_t = max_t.max(q_end[p]);
+                            }
+                            &stack_phys[..a]
+                        } else {
+                            heap_phys.reserve(a);
+                            for &q in &effects.quantum_writes {
+                                let p = cur_phys_map[q.0];
+                                heap_phys.push(PhysicalQubitId::new(p as u32));
+                                max_d = max_d.max(q_depth[p]);
+                                max_d2 = max_d2.max(q_2q_depth[p]);
+                                max_t = max_t.max(q_end[p]);
+                            }
+                            &heap_phys
+                        };
+                        if indexed.has_classical {
+                            for &b in &effects.classical_reads {
+                                let idx = b.0;
+                                if idx < num_clbits {
+                                    max_d = max_d.max(c_writer_depth[idx]);
+                                    max_d2 = max_d2.max(c_writer_2q_depth[idx]);
+                                    max_t = max_t.max(c_writer_end[idx]);
+                                }
+                            }
+                            for &b in &effects.classical_writes {
+                                let idx = b.0;
+                                if idx < num_clbits {
+                                    max_d = max_d.max(c_writer_depth[idx]).max(c_reader_depth[idx]);
+                                    max_d2 = max_d2
+                                        .max(c_writer_2q_depth[idx])
+                                        .max(c_reader_2q_depth[idx]);
+                                    max_t = max_t.max(c_writer_end[idx]).max(c_reader_end[idx]);
+                                }
+                            }
+                        }
+                        let dur = record_duration(name, phys_slice);
+                        let nd = max_d + 1;
+                        let nd2 = max_d2 + usize::from(i2);
+                        let nt = max_t + dur;
+                        for p in phys_slice {
+                            let idx = p.index();
+                            q_depth[idx] = nd;
+                            q_2q_depth[idx] = nd2;
+                            q_end[idx] = nt;
+                        }
+                        if indexed.has_classical {
+                            for &b in &effects.classical_reads {
+                                let idx = b.0;
+                                if idx < num_clbits {
+                                    c_reader_depth[idx] = c_reader_depth[idx].max(nd);
+                                    c_reader_2q_depth[idx] = c_reader_2q_depth[idx].max(nd2);
+                                    c_reader_end[idx] = c_reader_end[idx].max(nt);
+                                }
+                            }
+                            for &b in &effects.classical_writes {
+                                let idx = b.0;
+                                if idx < num_clbits {
+                                    c_writer_depth[idx] = nd;
+                                    c_writer_2q_depth[idx] = nd2;
+                                    c_writer_end[idx] = nt;
+                                    c_reader_depth[idx] = 0;
+                                    c_reader_2q_depth[idx] = 0;
+                                    c_reader_end[idx] = 0.0;
+                                }
+                            }
+                        }
+                        (a, i2, nd, nd2, nt)
+                    }
+                };
+                let _ = (arity, is_2q);
                 max_op_depth = max_op_depth.max(new_d);
                 max_op_2q_depth = max_op_2q_depth.max(new_d2);
                 max_op_end = max_op_end.max(new_t);
-
-                for p in &phys_ops {
-                    let idx = p.index();
-                    q_depth[idx] = new_d;
-                    q_2q_depth[idx] = new_d2;
-                    q_end[idx] = new_t;
-                }
-                if indexed.has_classical {
-                    for &b in &effects.classical_reads {
-                        let idx = b.0;
-                        if idx < num_clbits {
-                            c_reader_depth[idx] = c_reader_depth[idx].max(new_d);
-                            c_reader_2q_depth[idx] = c_reader_2q_depth[idx].max(new_d2);
-                            c_reader_end[idx] = c_reader_end[idx].max(new_t);
-                        }
-                    }
-                    for &b in &effects.classical_writes {
-                        let idx = b.0;
-                        if idx < num_clbits {
-                            c_writer_depth[idx] = new_d;
-                            c_writer_2q_depth[idx] = new_d2;
-                            c_writer_end[idx] = new_t;
-                            c_reader_depth[idx] = 0;
-                            c_reader_2q_depth[idx] = 0;
-                            c_reader_end[idx] = 0.0;
-                        }
-                    }
-                }
             }
             RoutedEvent::TwoQ { orig_slot, p1, p2 } => {
                 let op_id = indexed.op_ids[orig_slot as usize];
                 let op = circuit.graph.get_operation(op_id).unwrap();
                 let name = op.name();
-                *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                if let Some(count) = gate_counts.get_mut(name) {
+                    *count += 1;
+                } else {
+                    gate_counts.insert(name.to_string(), 1);
+                }
                 total_gates += 1;
                 two_qubit_gates += 1;
                 original_entanglers_count += 1;
@@ -1434,29 +1501,33 @@ pub(crate) fn materialize_routed_circuit(
     }
 
     let pi_2 = ParameterExpr::constant(PI / 2.0);
-    let emit_hadamard_fast = |routed_c: &mut Circuit, p: usize, prov: &[OperationId]| {
+    let mut inserted_ids = Vec::with_capacity(24);
+    let emit_hadamard_fast = |routed_c: &mut Circuit,
+                              p: usize,
+                              prov: &[OperationId],
+                              out_ids: &mut Vec<OperationId>|
+     -> Result<(), RoutingError> {
         let q = QubitId(p);
         if !cache.h_supported && cache.rz_sx_supported {
-            let id1 = routed_c.add_operation_with_provenance(
+            out_ids.push(routed_c.add_operation_with_provenance(
                 Operation::custom_gate("rz", vec![q], vec![pi_2.clone()]),
                 prov.to_vec(),
-            )?;
-            let id2 = routed_c.add_operation_with_provenance(
+            )?);
+            out_ids.push(routed_c.add_operation_with_provenance(
                 Operation::custom_gate("sx", vec![q], vec![]),
                 prov.to_vec(),
-            )?;
-            let id3 = routed_c.add_operation_with_provenance(
+            )?);
+            out_ids.push(routed_c.add_operation_with_provenance(
                 Operation::custom_gate("rz", vec![q], vec![pi_2.clone()]),
                 prov.to_vec(),
-            )?;
-            Ok::<Vec<OperationId>, RoutingError>(vec![id1, id2, id3])
+            )?);
         } else {
-            let id = routed_c.add_operation_with_provenance(
+            out_ids.push(routed_c.add_operation_with_provenance(
                 Operation::custom_gate("h", vec![q], vec![]),
                 prov.to_vec(),
-            )?;
-            Ok(vec![id])
+            )?);
         }
+        Ok(())
     };
 
     for &ev in events {
@@ -1601,7 +1672,7 @@ pub(crate) fn materialize_routed_circuit(
                 let prov: Vec<OperationId> = caused_by.into_iter().collect();
                 let qu = QubitId(u);
                 let qv = QubitId(v);
-                let mut inserted_ids = Vec::with_capacity(7);
+                inserted_ids.clear();
 
                 if cache.swap_supported && (cache.swap_legal(u, v) || cache.swap_legal(v, u)) {
                     let (qa, qb) = if cache.swap_legal(u, v) {
@@ -1640,14 +1711,14 @@ pub(crate) fn materialize_routed_circuit(
                             Operation::custom_gate("cx", vec![qa, qb], vec![]),
                             prov.clone(),
                         )?);
-                        inserted_ids.extend(emit_hadamard_fast(&mut routed, a, &prov)?);
-                        inserted_ids.extend(emit_hadamard_fast(&mut routed, b, &prov)?);
+                        emit_hadamard_fast(&mut routed, a, &prov, &mut inserted_ids)?;
+                        emit_hadamard_fast(&mut routed, b, &prov, &mut inserted_ids)?;
                         inserted_ids.push(routed.add_operation_with_provenance(
                             Operation::custom_gate("cx", vec![qa, qb], vec![]),
                             prov.clone(),
                         )?);
-                        inserted_ids.extend(emit_hadamard_fast(&mut routed, a, &prov)?);
-                        inserted_ids.extend(emit_hadamard_fast(&mut routed, b, &prov)?);
+                        emit_hadamard_fast(&mut routed, a, &prov, &mut inserted_ids)?;
+                        emit_hadamard_fast(&mut routed, b, &prov, &mut inserted_ids)?;
                         inserted_ids.push(routed.add_operation_with_provenance(
                             Operation::custom_gate("cx", vec![qa, qb], vec![]),
                             prov,
@@ -1667,24 +1738,24 @@ pub(crate) fn materialize_routed_circuit(
                     let h_as_rz_sx = !cache.h_supported && cache.rz_sx_supported;
                     // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
                     // Each H lowered to rz(pi/2); sx; rz(pi/2) shifts global phase by +pi/4.
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
                     inserted_ids.push(routed.add_operation_with_provenance(
                         Operation::custom_gate("cz", vec![qa, qb], vec![]),
                         prov.clone(),
                     )?);
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, u, &prov)?);
+                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
+                    emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
                     inserted_ids.push(routed.add_operation_with_provenance(
                         Operation::custom_gate("cz", vec![qa, qb], vec![]),
                         prov.clone(),
                     )?);
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, u, &prov)?);
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
+                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
                     inserted_ids.push(routed.add_operation_with_provenance(
                         Operation::custom_gate("cz", vec![qa, qb], vec![]),
                         prov.clone(),
                     )?);
-                    inserted_ids.extend(emit_hadamard_fast(&mut routed, v, &prov)?);
+                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
                     if h_as_rz_sx {
                         routed
                             .add_global_phase(ParameterExpr::constant(1.5 * std::f64::consts::PI));
