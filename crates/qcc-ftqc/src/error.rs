@@ -78,4 +78,8 @@ pub enum FtqcError {
         /// Recursion depth attempted.
         depth: usize,
     },
+
+    /// Multi-controlled X (`MCX`) synthesis specification failed validation.
+    #[error("invalid MCX synthesis specification: {0}")]
+    InvalidMcxSpec(String),
 }
