@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "qcc-ftqc"
+version = "0.9.0"
+edition = "2021"
+description = "Isolated fault-tolerant quantum computing (FTQC) compilation and resource estimation crate for QCC"
+license = "MIT"
+
+[features]
+default = []
+experimental-qldpc = []
+
+[dependencies]
+qcc = { path = "../.." }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
