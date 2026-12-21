@@ -1,6 +1,6 @@
 # ADR-0014: Isolated C ABI (`crates/qcc-capi/`), Dual-Dialect MLIR Export & QIR 2.0 Lowering
 
-- **Status**: Accepted (Stage `V4-S07`, `v0.9.0` — Phase 122 contract frozen; Phases 123–127 scheduled)
+- **Status**: Accepted & Implemented (Stage `V4-S07`, `v0.9.0` — Phases 122–127 complete)
 - **Date**: 2026-12-20
 - **Deciders**: QCC Core Engineering
 - **Extends**: FFI isolation (`crates/qcc-capi/` mirroring `crates/qcc-python/`), backend emitters (`src/backend/`), and independent verification (`tools/independent_oracle/`). Preserves `ADR-0001` (clean ancillas), `ADR-0008` (root pure-Rust isolation), and Explicit Unknown Principle (`None` != `0.0`).
@@ -78,3 +78,21 @@ Through `v0.8.5` (`Stage V4-S06`), QCC exposes a pure-Rust library/CLI and an is
 
 ### Trade-offs
 - Offline environment lacks `cbindgen`, `cmake`, `clang`, and `qir-runner`; Phase 122 uses an audited 1-for-1 `include/qcc.h` + `cbindgen.toml`, Phase 125 reports transparently when running the independent Python QIR simulator fallback, and Phase 126 verifies `examples/c_api/` via `Makefile` alongside `CMakeLists.txt`.
+
+---
+
+## 4. Verified Implementation Results (`v0.9.0`, Phases 122–127)
+
+- **Isolated C99 ABI (`cb30d70`, `a740bf7`)**:
+  - `46` exported `qcc_*` public symbols verified 1-for-1 against `crates/qcc-capi/include/qcc.h` (unit test) and `nm -D --defined-only libqcc_capi.so`.
+  - Clean ASan + UBSan + LSan verification on both `crates/qcc-capi/tests/test_capi.c` and `examples/c_api/main.c` (`-std=c99 -Wall -Wextra -Werror`, zero leaks, zero UB); byte-identical static-vs-shared output; `2/2` stdlib `ctypes` portability tests PASS.
+  - **5-Trial Apples-to-Apples Release Benchmark (`target/v4_s07_bench/v090_capi_bench.json`, `O2`, `threads=1`, `verify=false`, 100% `cx`/`depth`/`swaps`/`legal` parity)**:
+    - `qft_4` (`linear:4`, `cx=17, d=42, sw=3`): Native Rust `1.80 ms` | C static `1.81 ms` (`+0.0064 ms` overhead) | C shared `1.87 ms` (`+0.0079 ms`) | Python `qcc-py` `1.89 ms` (`+0.1122 ms` overhead).
+    - `heavy_hex_27` (`cx=1,418, d=590, sw=426`): Native Rust `44.97 ms` | C static `44.97 ms` (`+0.0076 ms`) | C shared `41.57 ms` (`+0.0097 ms`) | Python `qcc-py` `49.18 ms` (`+2.4371 ms` overhead).
+    - `heavy_hex_65` (`cx=6,541, d=1,424, sw=2,053`): Native Rust `179.77 ms` | C static `179.78 ms` (`+0.0126 ms`) | C shared `177.60 ms` (`+0.0150 ms`) | Python `qcc-py` `199.47 ms` (`+6.9277 ms` overhead).
+    - `heavy_hex_127` (`cx=19,559, d=3,488, sw=6,274`): Native Rust `669.14 ms` | C static `669.16 ms` (`+0.0187 ms`) | C shared `653.68 ms` (`+0.0323 ms`) | Python `qcc-py` `738.37 ms` (`+18.8645 ms` overhead).
+- **Dual-Dialect Textual MLIR (`6b5f1f6`)**: `16/16` positive emissions verified (8 circuits × `{imperative_ref, ssa_value}` with byte-identical SHA-256 determinism) + `7/7` adversarial verifier fault injections caught (`QubitCloned`, `LeakedQubit`, `UseBeforeDef`, `DuplicateSsaDef`, `YieldMismatch`, `UnbalancedBraces`, asymmetric branch consumption).
+- **QIR 2.0 Emitter & Independent `.ll` Oracle (`13fd13a`, `c06403f`)**:
+  - Rust emitter + `.ll` verifier: `5/5` Base Profile + `5/5` Adaptive Profile verified (incl. `mcmr_bv_5q_2q`), `10/10` Base Profile fail-closed rejections, and `8/8` adversarial Rust `.ll` verifier mutations caught.
+  - Independent Python oracle (`tools/independent_oracle/qir_verify.py`, `execution_backend = "python_qiskit_qir_interpreter"`, `qir_runner_available = False`): `6/6` Base Profile (`worst_sv_diff = 1.241e-16` on real `heron_line_5_fractional` `rzz`+`cz`+`rx`+`sx`+`rz`, `5.551e-17` on `spare_ancilla_3q`), `7/7` Adaptive Profile (`teleport` `1-TVD = 0.9915–1.0000`, `rus_while`/`switch_3arm`/`mcmr_bv_5q_2q` `1-TVD = 1.0000`), and `7/7` adversarial oracle fault injections caught.
+- **Offline Environment Disclosures**: `cbindgen`, `cmake`, `clang`, and `qir-runner` are absent in this offline environment; `include/qcc.h`, `Makefile`, and `python_qiskit_qir_interpreter` provide the verified offline paths while `cbindgen.toml`, `CMakeLists.txt`, and `qir-runner` auto-detection remain ready when installed.

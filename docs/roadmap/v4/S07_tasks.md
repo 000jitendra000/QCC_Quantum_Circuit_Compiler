@@ -462,3 +462,16 @@
   - `V4-S07.P127.T06.C02`: Annotated tag `v0.9.0` points to release commit.
   - `V4-S07.P127.T06.C03`: Commit/tag messages accurately summarize `V4-S07`.
   - `V4-S07.P127.T06.C04`: No unrequested `git push` executed.
+
+---
+
+## Stage `V4-S07` Completion Ledger (`v0.9.0`)
+
+| Phase | Commit | Summary | Status |
+|:---:|:---:|---|:---:|
+| `V4-S07.P122` | `cb30d70` | `ADR-0014`, `S07_tasks.md` (`36` tasks / `144` checks), isolated `crates/qcc-capi/`, `include/qcc.h`, `catch_unwind` guards, ASan/UBSan C99 suite | **Completed** |
+| `V4-S07.P123` | `6b5f1f6` | Pure-Rust dual-dialect MLIR exporter (`!qcc.qubit` & linear `!qcc.val_qubit`), verifier (`16/16` positive, `7/7` faults caught), `--emit-mlir`, `qcc_circuit_to_mlir` | **Completed** |
+| `V4-S07.P124` | `13fd13a` | Pure-Rust QIR 2.0 opaque-`ptr` Base/Adaptive `.ll` emitter, verifier (`10/10` Base fail-closed, `8/8` faults caught), `--emit-qir`, `qcc_circuit_to_qir` | **Completed** |
+| `V4-S07.P125` | `c06403f` | Independent Python QIR 2.0 oracle (`qir_verify.py` + `test_qir_oracle.py`, `6/6` Base `< 1e-12`, `7/7` Adaptive `1-TVD >= 0.9915`, `7/7` faults caught) | **Completed** |
+| `V4-S07.P126` | `a740bf7` | Standalone `examples/c_api/` (`CMakeLists.txt` + offline `Makefile`), `test_ctypes_smoke.py`, and 5-trial release C ABI vs. Rust vs. Python benchmark | **Completed** |
+| `V4-S07.P127` | `v0.9.0` | Multi-crate bump `0.9.0`, docs refresh, 10-check Tier 2 Gate (`1,803/0/0` root + `5/0/0` `qcc-capi`, `27/27` `pytest`, `17/17` oracles, C ASan/UBSan + shared + `ctypes`, `core`/`campaign` PASS), local tag `v0.9.0` | **Completed** |

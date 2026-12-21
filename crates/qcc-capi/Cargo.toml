@@ -2,7 +2,7 @@
 
 [package]
 name = "qcc-capi"
-version = "0.8.5"
+version = "0.9.0"
 edition = "2021"
 description = "Isolated C99 ABI bindings for the Quantum Circuit Compiler (QCC)"
 license = "MIT"

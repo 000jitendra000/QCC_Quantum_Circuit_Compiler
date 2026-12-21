@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S06 Phases 86–121 Complete -> v0.8.5; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S06 (v0.8.5) Released Locally — Ready for Review / Stage V4-S07 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S07 Phases 86–127 Complete -> v0.9.0; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S07 (v0.9.0) Released Locally — Ready for Review / Stage V4-S08 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S06 (v0.8.5) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S06` (`v0.8.5`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 121 (`v0.8.5`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, Stage `V4-S01` `Phases 86–91`, Stage `V4-S02` `Phases 92–97`, Stage `V4-S03` `Phases 98–103`, Stage `V4-S04` `Phases 104–109`, Stage `V4-S05` `Phases 110–115`, and Stage `V4-S06` `Phases 116–121` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S07` (`v0.9.0`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 127 (`v0.9.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S07` `Phases 86–127` complete; Milestone M11 skipped).
 
 ---
 
@@ -1428,6 +1428,34 @@ Active Next Task: Stage V4-S06 (v0.8.5) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full Python oracle unittest suite)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injection; `72` benchmark records)
   - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.8.5`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
+
+---
+
+## Roadmap v4.0 — Stage `V4-S07` (`Phases 122–127`, Release `v0.9.0`)
+
+- **Completion Date**: 2026-12-21
+- **Status**: Completed & Verified Locally (Annotated tag `v0.9.0`)
+- **Commit Ledger**:
+  - **Phase 122 (`cb30d70`)**: `ADR-0014` (`docs/decisions/ADR-0014-capi-mlir-qir.md`), `docs/roadmap/v4/S07_tasks.md` (`36` tasks / `144` checks), isolated `crates/qcc-capi/` (`cdylib` + `staticlib`, zero new external crates), `include/qcc.h`, `catch_unwind` FFI guards, and ASan/UBSan C99 test suite
+  - **Phase 123 (`6b5f1f6`)**: Pure-Rust dual-dialect textual MLIR exporter (`src/backend/mlir/`, `!qcc.qubit` & strictly linear `!qcc.val_qubit` with `scf.if`/`scf.while`/`scf.index_switch` threading), independent verifier (`16/16` positive, `7/7` faults caught), `--emit-mlir <ref|value>`, and `qcc_circuit_to_mlir`
+  - **Phase 124 (`13fd13a`)**: Pure-Rust QIR 2.0 opaque-`ptr` `.ll` emitter (`src/backend/qir/`, Base & Adaptive Profiles, `10/10` Base fail-closed), independent `.ll` verifier (`8/8` faults caught), `--emit-qir <base|adaptive>`, and `qcc_circuit_to_qir`
+  - **Phase 125 (`c06403f`)**: Independent Python QIR 2.0 oracle (`tools/independent_oracle/qir_verify.py` + `tests/test_qir_oracle.py`, `qir-runner` auto-detect with explicit `python_qiskit_qir_interpreter` fallback; `6/6` Base `worst_sv_diff = 1.241e-16`, `7/7` Adaptive `1-TVD = 0.9915–1.0000`, `7/7` fault injections caught)
+  - **Phase 126 (`a740bf7`)**: Standalone `examples/c_api/` (`main.c`, `bench_capi.c`, `CMakeLists.txt`, offline `Makefile`, `README.md`), `crates/qcc-capi/tests/test_ctypes_smoke.py`, and 5-trial apples-to-apples release benchmark (`target/v4_s07_bench/v090_capi_bench.json`, `46` `qcc_*` symbols verified via `nm -D`)
+  - **Phase 127 (`v0.9.0`)**: Version bump across all 3 workspaces (`qcc 0.9.0`, `qcc-capi 0.9.0`, `qcc-py 0.9.0`) + hardcoded version assertions, offline release rebuilds, docs refresh (`ADR-0014`, `README.md`, `S07_tasks.md`, `progress.md`), 10-check Multi-Crate Tier 2 Release Gate, local commit & annotated tag `v0.9.0`
+- **Apples-to-Apples Release Benchmark Evidence (`target/v4_s07_bench/v090_capi_bench.json`, 5 trials, `O2`, `threads=1`, 100% `cx`/`depth`/`swaps` parity)**:
+  - `qft_4` (`linear:4`, `cx=17, d=42, sw=3`): Native Rust `1.80 ms` | C static `1.81 / 1.89 ms` (`+0.0064 ms`) | C shared `1.87 / 1.97 ms` (`+0.0079 ms`) | Python `qcc-py` `1.89 ms` (`+0.1122 ms`)
+  - `heavy_hex_27` (`cx=1,418, d=590, sw=426`): Native Rust `44.97 ms` | C static `44.97 / 47.18 ms` (`+0.0076 ms`) | C shared `41.57 / 44.36 ms` (`+0.0097 ms`) | Python `qcc-py` `49.18 ms` (`+2.4371 ms`)
+  - `heavy_hex_65` (`cx=6,541, d=1,424, sw=2,053`): Native Rust `179.77 ms` | C static `179.78 / 187.81 ms` (`+0.0126 ms`) | C shared `177.60 / 186.17 ms` (`+0.0150 ms`) | Python `qcc-py` `199.47 ms` (`+6.9277 ms`)
+  - `heavy_hex_127` (`cx=19,559, d=3,488, sw=6,274`): Native Rust `669.14 ms` | C static `669.16 / 694.89 ms` (`+0.0187 ms`) | C shared `653.68 / 682.73 ms` (`+0.0323 ms`) | Python `qcc-py` `738.37 ms` (`+18.8645 ms`)
+- **Multi-Crate Tier 2 Release Gate Evidence (All 10 Checks Passed)**:
+  - `cargo fmt --check` & `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root, `crates/qcc-python/`, `crates/qcc-capi/`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps`: **PASS** (zero warnings/errors)
+  - Root `cargo test --offline`: **1,803 passed / 0 failed / 0 ignored** across **55** entries (test binaries + doc-tests); `qcc-capi`: **5 passed / 0 failed / 0 ignored**
+  - C99 ASan/UBSan/LSan (`test_capi.c`), `examples/c_api/` (`test` + `test-shared` byte-identical diff + `nm -D` + `clean`), and `test_ctypes_smoke.py`: **PASS** (`2/2` `ctypes`, zero leaks/UB)
+  - `pytest crates/qcc-python/tests/ -v`: **27 / 27 passed** (`10.81s`)
+  - 4 independent oracles (`fractional`, `o3_nonlocal`, `dynamic`, `qir`): **17 / 17 passed** (`76.877s`; QIR `6/6` Base `worst_sv_diff=1.241e-16`, `7/7` Adaptive `1-TVD=0.9915–1.0000`, `7/7` faults caught)
+  - `ci_check.py --stage core`: **PASS** (5 Session 2 fixtures, 10/10 canonical, corpus regen `f865990ea401f717...`, full unittest suite)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injections; `72` benchmark records)
+  - `grep -rn "unsafe" src/ crates/qcc-python/src/`: **0 matches**; `./target/release/qcc --version`: **`qcc 0.9.0`**; `qcc_version()`: **`0.9.0`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST`)
 
 
 
