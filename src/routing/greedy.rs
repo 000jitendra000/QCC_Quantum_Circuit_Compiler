@@ -131,7 +131,7 @@ impl BaselineRouter {
         target: &Target,
         initial_layout: Option<LayoutMap>,
     ) -> Result<(Circuit, BaselineRouterReport), RoutingError> {
-        let run_start = std::time::Instant::now();
+        let run_start = crate::portable_time::MonotonicInstant::now();
         let num_logical = circuit.num_qubits();
         let num_physical = target.num_qubits();
 

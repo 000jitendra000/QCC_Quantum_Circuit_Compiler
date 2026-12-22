@@ -1,6 +1,6 @@
 //! Pass manager orchestrating deterministic compiler-pass execution pipelines.
 
-use std::time::Instant;
+use crate::portable_time::MonotonicInstant as Instant;
 
 use crate::compiler::pass_diagnostic::{
     build_failed_pass_report, build_ran_pass_report, build_skipped_pass_report,

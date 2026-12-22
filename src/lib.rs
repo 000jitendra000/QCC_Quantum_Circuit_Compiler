@@ -33,6 +33,7 @@ pub mod gate_signature;
 pub mod ir;
 pub mod opt;
 pub mod optimizer;
+pub(crate) mod portable_time;
 pub mod quantum;
 pub mod routing;
 pub mod scheduler;

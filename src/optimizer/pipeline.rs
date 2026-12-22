@@ -1,6 +1,6 @@
 //! Integrated optimization pipeline composition, pass orchestration, and audit reporting.
 
-use std::time::Instant;
+use crate::portable_time::MonotonicInstant as Instant;
 
 use thiserror::Error;
 

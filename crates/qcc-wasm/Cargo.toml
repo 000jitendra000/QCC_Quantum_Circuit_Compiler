@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "qcc-wasm"
+version = "0.9.8"
+edition = "2021"
+rust-version = "1.80"
+description = "Isolated WebAssembly/JSON facade for the Quantum Circuit Compiler (QCC)"
+repository = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
+homepage = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
+license = "MIT"
+keywords = ["quantum", "compiler", "wasm", "qcc"]
+categories = ["compilers", "wasm", "science"]
+exclude = ["target/**", "pkg/**"]
+
+[lib]
+name = "qcc_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qcc = { path = "../..", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

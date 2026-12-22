@@ -4,8 +4,8 @@
 //! circuit routing, final target-specific translation, final target legality validation,
 //! post-routing physical scheduling, and layout-aware semantic verification.
 
+use crate::portable_time::MonotonicInstant as Instant;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use thiserror::Error;
 

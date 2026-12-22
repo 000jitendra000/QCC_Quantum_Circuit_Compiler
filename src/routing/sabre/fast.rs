@@ -5,9 +5,10 @@
 //! during bidirectional dry runs while preserving exact deterministic selection,
 //! provenance, target legality, and tie-breaking semantics.
 
+use crate::portable_time::MonotonicInstant as Instant;
 use std::collections::{BTreeMap, VecDeque};
 use std::f64::consts::PI;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::ir::circuit::Circuit;
 use crate::ir::node::OperationId;

@@ -81,3 +81,21 @@ jobs:
 
       - name: CLI version smoke verification
         run: cargo run --bin qcc -- --version
+
+  wasm32-check:
+    name: WASM32 Portability Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust with wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Check root qcc library (--no-default-features)
+        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+
+      - name: Check isolated crates/qcc-wasm
+        run: cargo check --target wasm32-unknown-unknown --manifest-path crates/qcc-wasm/Cargo.toml

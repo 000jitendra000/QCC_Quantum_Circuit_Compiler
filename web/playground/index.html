@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>QCC Browser Playground (Static Preview)</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>QCC Playground</h1>
+        <p class="subtitle">Quantum Circuit Compiler — OpenQASM 3, MLIR &amp; QIR 2.0 (static zero-bundler UI)</p>
+      </div>
+      <span id="wasm-status" class="badge badge-warn">WASM bundle not loaded</span>
+    </header>
+
+    <main class="layout">
+      <section class="panel">
+        <div class="controls">
+          <label>
+            Sample
+            <select id="sample-select">
+              <option value="bell">Bell (2q)</option>
+              <option value="ghz4">GHZ (4q)</option>
+              <option value="qft4">QFT (4q)</option>
+              <option value="teleport">Teleportation (dynamic)</option>
+            </select>
+          </label>
+          <label>
+            Target
+            <select id="target-select">
+              <option value="linear:5">linear:5</option>
+              <option value="ring:5">ring:5</option>
+              <option value="grid:2x2">grid:2x2</option>
+              <option value="heavy_hex_27">heavy_hex_27</option>
+              <option value="heron_line_5_fractional">heron_line_5_fractional</option>
+            </select>
+          </label>
+          <label>
+            Opt Level
+            <select id="opt-select">
+              <option value="0">O0</option>
+              <option value="1">O1</option>
+              <option value="2" selected>O2</option>
+              <option value="3">O3</option>
+            </select>
+          </label>
+          <button id="compile-btn" type="button">Compile</button>
+        </div>
+
+        <label class="editor-label" for="qasm-input">OpenQASM 3 Input</label>
+        <textarea id="qasm-input" spellcheck="false"></textarea>
+      </section>
+
+      <section class="panel">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="qasm" type="button">OpenQASM 3</button>
+          <button class="tab" data-tab="mlir" type="button">MLIR</button>
+          <button class="tab" data-tab="qir" type="button">QIR 2.0</button>
+          <button class="tab" data-tab="metrics" type="button">Metrics JSON</button>
+        </div>
+        <pre id="output-view" class="output"></pre>
+      </section>
+    </main>
+
+    <footer class="footer">
+      Zero external CDNs, zero bundlers. Build <code>./pkg/qcc_wasm.js</code> with
+      <code>wasm-pack</code> on an online host (see <code>web/playground/README.md</code>).
+    </footer>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

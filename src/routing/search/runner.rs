@@ -4,7 +4,8 @@
 //! and initial layout configurations with candidate isolation, cumulative budget enforcement,
 //! independent validation evidence, and fallback handling.
 
-use std::time::{Duration, Instant};
+use crate::portable_time::MonotonicInstant as Instant;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
