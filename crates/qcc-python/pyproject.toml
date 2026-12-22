@@ -16,4 +16,4 @@ qcc = "qcc_py.qiskit_plugin:QccRoutingStagePlugin"
 [tool.maturin]
 python-source = "python"
 module-name = "qcc_py._qcc_py"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]

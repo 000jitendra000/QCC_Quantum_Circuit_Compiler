@@ -1,0 +1,118 @@
+name: Build abi3 Wheels
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/qcc-python/**'
+      - '.github/workflows/wheels.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux manylinux (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/qcc-python
+          target: ${{ matrix.target }}
+          args: --release --out dist --compatibility manylinux2014
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: crates/qcc-python/dist/*.whl
+
+  macos:
+    name: macOS (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64
+          - os: macos-14
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/qcc-python
+          target: ${{ matrix.target }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: crates/qcc-python/dist/*.whl
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/qcc-python
+          target: x64
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64
+          path: crates/qcc-python/dist/*.whl
+
+  smoke-test:
+    name: Clean-Room Blank-venv Smoke (${{ matrix.artifact }})
+    needs: [linux, macos, windows]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: wheels-linux-x86_64
+          - os: ubuntu-24.04-arm
+            artifact: wheels-linux-aarch64
+          - os: macos-15-intel
+            artifact: wheels-macos-x86_64
+          - os: macos-14
+            artifact: wheels-macos-aarch64
+          - os: windows-latest
+            artifact: wheels-windows-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            crates/qcc-python/tests/test_wheel_smoke.py
+            .github/workflows/wheels.yml
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/wheels
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify abi3-py310 wheel in blank venv (zero Rust toolchain)
+        env:
+          CARGO_HOME: /nonexistent-cargo-home
+          RUSTUP_HOME: /nonexistent-rustup-home
+          QCC_WHEEL_DIR: target/wheels
+        run: python -m unittest crates/qcc-python/tests/test_wheel_smoke.py -v
