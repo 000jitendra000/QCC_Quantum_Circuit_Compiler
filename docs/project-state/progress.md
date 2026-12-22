@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S09 Phases 86–139 Complete -> v0.9.8; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S09 (v0.9.8) Released Locally — Ready for Review / Stage V4-S10 JIT Expansion
+Active Roadmap: Roadmap v4.0 COMPLETE (Stages V4-S01..V4-S10 Phases 86–145 Complete -> v1.0.0; v3.1 Phases 60–85 Complete)
+Active Next Task: v1.0.0 Released Locally — Awaiting Explicit Push Authorization
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S09 (v0.9.8) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S09` (`v0.9.8`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 139 (`v0.9.8`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S09` `Phases 86–139` complete; Milestone M11 skipped).
+- **Active Next Action**: **Roadmap v4.0 (`v1.0.0`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 145 (`v1.0.0`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S10` `Phases 86–145` complete; Milestone M11 skipped).
 
 ---
 
@@ -1516,3 +1516,28 @@ Active Next Task: Stage V4-S09 (v0.9.8) Released Locally — Ready for Review / 
   - `ci_check.py --stage core`: **PASS** (`5` fixtures, `10/10` canonical, corpus regen `f865990ea401f717...`)
   - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injections; `72` benchmark records)
   - Non-comment `unsafe` scan (`src/`, `crates/qcc-python/src/`, `crates/qcc-ftqc/src/`): **0 matches (`ZERO_UNSAFE_CODE`)**; `./target/release/qcc --version`: **`qcc 0.9.8`**; `ctypes qcc_version()`: **`0.9.8`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST_OK`)
+
+---
+
+## Roadmap v4.0 — Stage `V4-S10` (`Phases 140–145`, Release `v1.0.0` — Roadmap `v4.0` Complete)
+
+- **Completion Date**: 2026-12-22
+- **Status**: Completed & Verified Locally (Annotated tag `v1.0.0`, awaiting explicit push authorization)
+- **Commit Ledger**:
+  - **Phase 140 (`5e57ae0`)**: `ADR-0017` (`docs/decisions/ADR-0017-v1-packaging-abi-semver.md`), `docs/roadmap/v4/S10_tasks.md` (`36` tasks / `144` checks), `abi3-py310` wheels (`crates/qcc-python/`), PEP 562 lazy Qiskit exports (`qcc_py/__init__.py`), blank-`venv` smoke test (`test_wheel_smoke.py`), and multi-OS `.github/workflows/wheels.yml`
+  - **Phase 141 (`f39781b`)**: OIDC PyPI/TestPyPI Trusted Publishing (`id-token: write`, `attestations: true`, zero tokens), crates.io metadata/excludes (`qcc` & `qcc-ftqc`), feature-matrix CI (`.github/workflows/ci.yml`), `test_release_packaging.py`, and `docs/RELEASING.md`
+  - **Phase 142 (`3c3db5d`)**: `src/portable_time.rs` (`MonotonicInstant` `wasm32` guards across 6 `src/` modules), isolated `crates/qcc-wasm/` (`default-features = false`, zero `rayon`, zero `unsafe`), zero-bundler/zero-CDN static `web/playground/`, and `.github/workflows/wasm.yml`
+  - **Phase 143 (`245cd7d`)**: `docs/SEMVER_POLICY.md`, `qcc-py` `kak_resynthesis: Option<bool> = None` (`O0` parity), MSRV `1.80` aligned across all 5 manifests, runnable doctests (`qcc` `3`, `qcc-ftqc` `2`, `qcc-wasm` `1`), `serde 1.0.230` across all 5 lockfiles, zero missing-metadata warnings, and `46/46` `qcc.h` ↔ `libqcc_capi.so` parity
+  - **Phase 144 (`34447ae`)**: Clean-checkout 5-workspace `v1.0.0` acceptance rehearsal (`git clone --local /tmp/qcc_v1_rehearsal`, `0` P0/P1 blockers; `docs/benchmarks/v1_0_0_acceptance_report.md`)
+  - **Phase 145 (`v1.0.0`)**: 5-workspace bump to `1.0.0`, live-measured `README.md` hero showcase (`examples/commutative_cancellation.qasm` `linear -O2`: `Gates 4 → 2`, `Depth 4 → 1`; `examples/showcase.qasm` `heavy_hex_27 -O2`: `Original SWAPs 2 → 0`), `CHANGELOG.md`, `ADR-0017`/`S10_tasks.md`/`roadmap-v4.0.md`/`progress.md` closeout, Final 5-Workspace Tier 2 Release Gate, local commit & annotated tag `v1.0.0`
+- **Final 5-Workspace Tier 2 Release Gate Evidence (All 10 Gates Passed)**:
+  - Gate 1 `cargo fmt --check` (all 5 workspaces): **PASS (`GATE_1_FMT_OK`)**
+  - Gate 2 `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root `--no-default-features` / default / `--all-features`, `qcc-python` `abi3-py310`, `qcc-capi`, `qcc-ftqc` default / `--all-features`, `qcc-wasm`): **PASS (`GATE_2_CLIPPY_OK`)**
+  - Gate 3 `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps` (root, `qcc-ftqc` default + `experimental-qldpc`, `qcc-wasm`): **PASS (`0` warnings, `GATE_3_RUSTDOC_OK`)**
+  - Gate 4 `cargo tree --offline` isolation audit (root pure Rust, root `--no-default-features` zero `rayon`, `qcc-ftqc` one-way -> `qcc`, `qcc-wasm` one-way -> `qcc` & zero `rayon`): **PASS (`GATE_4_TREE_OK`)**
+  - Gate 5 Full Rust test & doctest suites: root **`1,808 passed / 0 failed / 0 ignored`** (`56` entries: `1,805` tests + `3` doctests); root `--no-default-features` targeted **`321 / 321`** (`backend_mlir` `4`, `backend_qir` `5`, `compiler_end_to_end` `63`, `routing` `249`); `qcc-capi` **`5 passed`**; `qcc-ftqc` default **`21` + `2` doctests = `23`** (`0` experimental); `qcc-ftqc --features experimental-qldpc` **`25` + `2` doctests = `27`** (`4` experimental); `qcc-wasm` **`3` + `1` doctest = `4`** (`GATE_5_RUST_TESTS_OK`)
+  - Gate 6 C99 ABI `1.0.0`: `qcc.h` ↔ `libqcc_capi.so` **`46/46` symbols** (`diff_hdr=[]`, `diff_so=[]`), `test_capi.c` ASan/UBSan **PASS**, `examples/c_api/` (`test`, `test-shared`, `clean`) **PASS**, `test_ctypes_smoke.py` **`2/2 OK`** (`GATE_6_CAPI_OK`)
+  - Gate 7 Packaging, `1.0.0` `abi3` wheel/`sdist` & `pytest`: root `cargo package --offline --allow-dirty` **`459` files (`6.2 MiB` / `1.2 MiB`)**, `0` yanked-`serde` warnings; `qcc-ftqc --list` **`33` files**; `test_wheel_smoke` + `test_release_packaging` + `test_playground_assets` **`8 / 8 OK`** (`0.308s`); `pytest crates/qcc-python/tests/ -v` **`34 passed`** (`13.88s`) (`GATE_7_PACKAGING_PYTEST_OK`)
+  - Gate 8 Independent oracles, fuzz suites & 200-iter `morphq --seed 145`: `fractional`/`o3_nonlocal`/`dynamic`/`qir`/`s09_benchmark_smoke` **`20 / 20 OK`** (`72.951s`); `test_qdiff_runner`/`test_morphq_mutator`/`test_dynamic_fuzzer` **`9 / 9 OK`** (`18.482s`); `morphq_mutator.py --seed 145 --iterations 200` **`200 / 200`** (`20/20` `>16q`, `worst=4.349e-11`, `3.18s`) (`GATE_8_ORACLES_FUZZ_OK`)
+  - Gate 9 `ci_check.py`: `--stage core` **PASS** (`f865990ea401f717...`); `--stage campaign --benchmark-trials 2` **PASS** (`1,080` corpus, `40/40` faults, `72` bench records) (`GATE_9_CI_OK`)
+  - Gate 10 Safety, versions, doc links & root isolation: **`ZERO_UNSAFE_CODE`**, `./target/release/qcc --version` == **`qcc 1.0.0`**, `ctypes qcc_version` == **`1.0.0`**, `qcc-py` metadata == **`1.0.0`**, **`ROOT_PURE_RUST_OK`**, **`DOCS_LINKS_OK (9 files checked)`** (`GATE_10_SAFETY_VERSIONS_DOCS_OK`)

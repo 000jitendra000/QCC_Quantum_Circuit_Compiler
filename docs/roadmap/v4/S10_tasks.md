@@ -465,3 +465,16 @@
   - `V4-S10.P145.T06.C02`: Annotated tag `v1.0.0` points to release commit.
   - `V4-S10.P145.T06.C03`: Accurate release commit & tag messages.
   - `V4-S10.P145.T06.C04`: No unrequested `git push`.
+
+---
+
+## Stage `V4-S10` Completion Ledger (`v1.0.0` — Roadmap `v4.0` Complete Locally)
+
+| Phase | Commit | Key Deliverable | Status |
+|---|---|---|---|
+| **P140** | `5e57ae0` | `ADR-0017`, `S10_tasks.md` (`36`/`144`), `abi3-py310` wheels, PEP 562 lazy Qiskit exports & `.github/workflows/wheels.yml` | **Completed** |
+| **P141** | `f39781b` | OIDC PyPI/TestPyPI Trusted Publishing, crates.io metadata/excludes (`qcc` & `qcc-ftqc`), feature-matrix CI & `docs/RELEASING.md` | **Completed** |
+| **P142** | `3c3db5d` | `src/portable_time.rs` `wasm32` guards, isolated `crates/qcc-wasm/`, static `web/playground/` & `.github/workflows/wasm.yml` | **Completed** |
+| **P143** | `245cd7d` | `docs/SEMVER_POLICY.md`, `qcc-py` `kak_resynthesis: Option<bool> = None` (`O0` parity), MSRV `1.80`, doctests, `serde 1.0.230` & `qcc.h` `46/46` parity | **Completed** |
+| **P144** | `34447ae` | Clean-checkout 5-workspace `v1.0.0` acceptance rehearsal (`docs/benchmarks/v1_0_0_acceptance_report.md`, `0` P0/P1 blockers) | **Completed** |
+| **P145** | `tag: v1.0.0` | 5-workspace bump to `1.0.0`, new `README.md` hero showcase, `CHANGELOG.md`, Final 5-Workspace Tier 2 Release Gate & local annotated tag `v1.0.0` | **Completed** |

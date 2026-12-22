@@ -2,7 +2,7 @@
 
 [package]
 name = "qcc-ftqc"
-version = "0.9.8"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Isolated fault-tolerant quantum computing (FTQC) compilation and resource estimation crate for QCC"
@@ -20,7 +20,7 @@ default = []
 experimental-qldpc = []
 
 [dependencies]
-qcc = { version = "0.9.8", path = "../.." }
+qcc = { version = "1.0.0", path = "../.." }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

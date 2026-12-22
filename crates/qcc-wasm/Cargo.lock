@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "qcc"
-version = "0.9.8"
+version = "1.0.0"
 dependencies = [
  "num-complex",
  "petgraph",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "qcc-wasm"
-version = "0.9.8"
+version = "1.0.0"
 dependencies = [
  "qcc",
  "serde",

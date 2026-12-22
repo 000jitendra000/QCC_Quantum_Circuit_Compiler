@@ -1,28 +1,55 @@
 # QCC — Quantum Circuit Compiler
 
-Compiles OpenQASM 3 circuits for a target device: optimizes, translates to
-native gates, routes around limited connectivity, and exports verified QASM.
+A pure-safe-Rust quantum circuit compiler (`qcc`), C99 ABI (`qcc-capi`), Python
+`abi3-py310` / Qiskit 2.6 plugin (`qcc-py`), fault-tolerant compilation crate
+(`qcc-ftqc`), and isolated WebAssembly/JSON facade (`qcc-wasm`). Compiles
+OpenQASM 3 circuits through optimization, native basis synthesis (`{rz, sx, cx}`,
+`{rz, sx, cz, rzz(θ), rx}`), SABRE/`VF2Layout` routing, KAK resynthesis, and
+OpenQASM 3 / MLIR / QIR 2.0 emission.
 
 ```bash
-cargo run -- compile --target linear --stats examples/routing.qasm
+# Default -O2 optimization & routing (live v1.0.0 output)
+./target/release/qcc compile --target linear -O2 --stats examples/commutative_cancellation.qasm
 ```
 
-| | Before | After |
-|---|---|---|
-| Gates | 6 | 9 |
-| Depth | 6 | 9 |
-| Router SWAPs inserted | 0 | 1 |
+| Metric (`examples/commutative_cancellation.qasm`, `linear`, `-O2`) | Before | After |
+|---|---:|---:|
+| Gates | 4 | **2** (-50%) |
+| Depth | 4 | **1** (-75%) |
+| Original SWAPs | 0 | 0 |
+| Router SWAPs inserted | 0 | 0 |
 
-Every optimization pass is checked for unitary equivalence (up to global phase)
-by the built-in simulator, and physical outputs can be independently verified
-against Qiskit via the independent verification oracle.
+On a 27-qubit Heavy-Hex target (`examples/showcase.qasm`, 4-qubit QFT, `-O2`),
+QCC elides both input logical SWAPs (`ADR-0006`) and lowers into native
+`{rz, sx, cx}`: `Original SWAPs: 2 → 0`, `Router SWAPs inserted: 0 → 2`,
+`Gates: 36 → 58`, `Depth: 23 → 38`.
+
+```bash
+# Emit verified QIR 2.0 (opaque ptr, pure Rust)
+./target/release/qcc compile --target linear -O2 --emit-qir base examples/commutative_cancellation.qasm
+
+# In-process Python (cp310-abi3 wheel, zero required runtime dependencies)
+python3 -c 'import qcc_py; _, r = qcc_py.compile_qasm(open("examples/commutative_cancellation.qasm").read(), target="linear", opt_level=2); print(r.is_legal, r.cx_count, r.depth)'
+# True 1 1
+```
+
+Every optimization pass is checked for unitary equivalence (up to one common
+global phase) with strict `ADR-0001` clean-ancilla enforcement, and physical
+outputs can be independently verified against Qiskit `2.6.2` via the
+independent verification oracle.
 
 ---
 
 ## Project Status
 
-- **Current Release**: **`v0.9.8`** (`qcc 0.9.8` Rust crate & CLI + isolated `qcc-capi 0.9.8` C99 ABI + isolated `qcc-py 0.9.8` PyO3/Qiskit plugin + isolated `qcc-ftqc 0.9.8` FTQC crate — Stage `V4-S09` complete; see [`SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md), [`RELEASING.md`](./docs/RELEASING.md), and [`web/playground/`](./web/playground/README.md))
-- **What's New in `v0.9.8` (Roadmap v4.0 Stage `V4-S09`, Phases 134–139, [`ADR-0016`](./docs/decisions/ADR-0016-fuzzing-pgo-benchmarking.md))**:
+- **Current Release**: **`v1.0.0`** (Roadmap v4.0 **COMPLETE** — Stages `V4-S01`–`V4-S10`, Phases `86–145`, across **5 isolated workspaces**: `qcc`, `qcc-py` `abi3-py310`, `qcc-capi` C99 ABI, `qcc-ftqc`, and `qcc-wasm` + static `web/playground/`). See [`CHANGELOG.md`](./CHANGELOG.md), [`SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md), [`RELEASING.md`](./docs/RELEASING.md), and [`v1_0_0_acceptance_report.md`](./docs/benchmarks/v1_0_0_acceptance_report.md).
+- **What's New in `v1.0.0` (Roadmap v4.0 Stage `V4-S10`, Phases 140–145, [`ADR-0017`](./docs/decisions/ADR-0017-v1-packaging-abi-semver.md))**:
+  - **`abi3-py310` Wheels & Lazy Qiskit Exports (`5e57ae0`)**: Forward-compatible `cp310-abi3` wheel (`2.3 MB`) + `sdist` (`1.3 MB`), `dependencies = []`, PEP 562 lazy Qiskit imports (blank `venv --without-pip` zero-Rust/zero-Qiskit smoke verified), and multi-OS [`.github/workflows/wheels.yml`](./.github/workflows/wheels.yml).
+  - **OIDC PyPI Trusted Publishing & Crates.io Metadata (`f39781b`)**: Token-free `id-token: write` PyPI/TestPyPI publishing gated by smoke tests, `qcc` tarball trimmed `643 → 458` files (`1.2 MiB` compressed), `qcc-ftqc` metadata complete (`qcc` → `qcc-ftqc` publish order), feature-matrix CI, and [`docs/RELEASING.md`](./docs/RELEASING.md).
+  - **`wasm32` Portability, `crates/qcc-wasm/` & Static Playground (`3c3db5d`)**: Zero-overhead `MonotonicInstant` guarding all `std::time::Instant` callsites in `src/`, isolated `qcc-wasm` (`default-features = false`, zero `rayon`, zero `unsafe`), zero-bundler/zero-CDN [`web/playground/`](./web/playground/README.md), and [`.github/workflows/wasm.yml`](./.github/workflows/wasm.yml). *(Honest disclosure: `wasm32-unknown-unknown`, `wasm-bindgen`, `wasm-pack`, and Linux `node` are absent offline; native `.wasm` execution runs on online CI.)*
+  - **Public API Freeze, `O0` `kak_resynthesis` Parity & Doctests (`245cd7d`)**: Aligned `qcc-py` `kak_resynthesis` default to `Option<bool> = None` (`O0` skips KAK by default; `O1–O3` enabled), published [`docs/SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md) (MSRV `1.80`, `experimental-qldpc` quarantined), upgraded all 5 lockfiles to `serde 1.0.230` (zero yanked warnings), added runnable doctests across `qcc`/`qcc-ftqc`/`qcc-wasm`, and verified `46/46` `qcc.h` ↔ `libqcc_capi.so` parity.
+  - **Clean-Checkout `v1.0.0` Acceptance Rehearsal (`34447ae`)**: Zero P0/P1 blockers across all 5 workspaces in a fresh `git clone --local` (`1,808` root + `5` `qcc-capi` + `23`/`27` `qcc-ftqc` + `4` `qcc-wasm` Rust tests & doctests, `34/34` `pytest`, `20/20` oracles/`s09_smoke`, `9/9` fuzz unit + `200/200` `morphq`, `1,080` corpus, `40/40` faults, `ZERO_UNSAFE_CODE`, `ROOT_PURE_RUST_OK`).
+- **Previously Shipped in `v0.9.8` (Roadmap v4.0 Stage `V4-S09`, Phases 134–139, [`ADR-0016`](./docs/decisions/ADR-0016-fuzzing-pgo-benchmarking.md))**:
   - **12,892-Iteration Deterministic Fuzzing Suite ([`v4_s09_fuzz_report.md`](./docs/benchmarks/v4_s09_fuzz_report.md))**: Differential `O0–O3` vs. Qiskit `2.6.2` fuzzer + Zeller–Hildebrandt `ddmin` shrinker (`tests/fuzz/qdiff_runner.py`), 10-relation `MorphQ` metamorphic mutator covering `>16q` `StabilizerState` (`tests/fuzz/morphq_mutator.py`, `--ci-smoke`), dynamic CFG/MCMR/QIR 2.0 fuzzer (`tests/fuzz/dynamic_fuzzer.py`), pure-Rust KAK `U(4)` (`2,400` cases), `fuzz_lexer`/`fuzz_parser` (`8,000` cases), and C99 ASan/UBSan/LSan fuzzing (`2,000` cases) — **`0` crashes/leaks/UB, `11/11` fault injections caught**.
   - **`127q`/`156q` Hotspot Speedups & CI PGO Guide ([`v4_s09_profile_and_pgo.md`](./docs/benchmarks/v4_s09_profile_and_pgo.md))**: Zero-dep bench-local counting allocator (`benches/v4_s09_profile.rs`), cached KAK synthesis targets, reused SABRE SWAP buffers (**`-93.3%` reallocs** on `156q`), and 3 non-local convexity fixes — **`-14.4%` to `-23.0%` wall time**, up to **`-594 MB`** allocated bytes, byte-identical SHA-256 parity across all 6/6 configs, plus a ready-to-run 4-step CI PGO recipe (`llvm-profdata` absent offline).
   - **Zero-`rz` Heron `CZ+SX` SWAP & Default Fast-Fail `VF2Layout`**: Exact identity `((SX ⊗ SX) · CZ)^3 · e^{+i3π/2} = SWAP` cuts Heron `hh133_routed_ising_200` `rz` gates by **`~93%`** (`6,472 → 437`) and depth by **`-42.5%` to `-44.2%`**; fast-fail `VF2Layout` (default ON at `O2`/`O3`, `Option<bool>` override via `--[no-]vf2-layout` / `use_vf2_layout`) achieves **`0` SWAPs** on `mapped_random_9q_grid3x3`; batched disjoint swaps in `CommutationReorderPass` cut `hh27 O3` `-56.0%`, `hh65 O3` `-57.4%`, and `hh127 O3` `-40.4%`.

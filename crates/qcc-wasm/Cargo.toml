@@ -2,7 +2,7 @@
 
 [package]
 name = "qcc-wasm"
-version = "0.9.8"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Isolated WebAssembly/JSON facade for the Quantum Circuit Compiler (QCC)"

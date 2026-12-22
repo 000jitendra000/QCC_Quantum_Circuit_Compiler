@@ -1,9 +1,9 @@
 # ADR-0017: `v1.0.0` Packaging, `abi3-py310` Wheels, Trusted Publishing, `wasm32` Core & SemVer Stability
 
-- **Status**: Accepted (Stage `V4-S10`, `v1.0.0` — Phase 140 contract frozen; Phases 141–145 scheduled)
+- **Status**: Accepted & Implemented (`v1.0.0`, Stage `V4-S10`, Phases `140–145` complete)
 - **Date**: 2026-12-22
 - **Deciders**: QCC Core Engineering
-- **Extends**: `ADR-0001`..`ADR-0016` across the 4 isolated workspaces (`qcc`, `qcc-python`, `qcc-capi`, `qcc-ftqc`).
+- **Extends**: `ADR-0001`..`ADR-0016` across the 5 isolated workspaces (`qcc`, `qcc-python`, `qcc-capi`, `qcc-ftqc`, `qcc-wasm`).
 
 ---
 
