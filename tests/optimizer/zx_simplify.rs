@@ -146,8 +146,8 @@ fn eval_zx_matrix_small(g: &ZxGraph) -> Vec<Vec<Complex64>> {
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
 
     let mut edges: Vec<(usize, usize, ZxEdgeType)> = Vec::new();
-    for u in 0..g.vertices.len() {
-        if let Some(vx) = &g.vertices[u] {
+    for (u, slot) in g.vertices.iter().enumerate() {
+        if let Some(vx) = slot {
             for (&v, &e) in &vx.neighbors {
                 if u < v {
                     edges.push((u, v, e));
