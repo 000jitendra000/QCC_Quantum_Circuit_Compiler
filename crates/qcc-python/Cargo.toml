@@ -4,7 +4,11 @@
 name = "qcc-python"
 version = "0.9.8"
 edition = "2021"
+rust-version = "1.80"
 description = "Isolated PyO3 FFI bindings and Qiskit 2.6 transpiler plugin for QCC"
+repository = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
+homepage = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
+documentation = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler#readme"
 license = "MIT"
 
 [lib]

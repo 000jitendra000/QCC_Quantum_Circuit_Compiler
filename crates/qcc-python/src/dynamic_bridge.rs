@@ -675,7 +675,7 @@ pub fn simulate_dynamic_circuit_spec(
     dynamic_capabilities = None,
     basis_mode = None,
     opt_level = 2,
-    kak_resynthesis = true,
+    kak_resynthesis = None,
     simulate_shots = None,
     seed = 42,
     max_while_iterations = 1024,
@@ -690,7 +690,7 @@ pub fn compile_dynamic_circuit(
     dynamic_capabilities: Option<&Bound<'_, PyDict>>,
     basis_mode: Option<&str>,
     opt_level: u8,
-    kak_resynthesis: bool,
+    kak_resynthesis: Option<bool>,
     simulate_shots: Option<usize>,
     seed: u64,
     max_while_iterations: u32,
@@ -712,7 +712,9 @@ pub fn compile_dynamic_circuit(
         _ => return Err(PyValueError::new_err("opt_level must be 0, 1, 2, or 3")),
     };
     let mut cfg = CompilerConfig::for_level(level);
-    cfg.kak_resynthesis = kak_resynthesis;
+    if let Some(v) = kak_resynthesis {
+        cfg.kak_resynthesis = v;
+    }
 
     let sim_cfg = DynamicSimulationConfig {
         max_while_iterations,

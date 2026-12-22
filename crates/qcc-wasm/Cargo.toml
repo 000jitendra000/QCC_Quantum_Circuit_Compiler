@@ -8,6 +8,7 @@ rust-version = "1.80"
 description = "Isolated WebAssembly/JSON facade for the Quantum Circuit Compiler (QCC)"
 repository = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
 homepage = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
+documentation = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler#readme"
 license = "MIT"
 keywords = ["quantum", "compiler", "wasm", "qcc"]
 categories = ["compilers", "wasm", "science"]

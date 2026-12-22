@@ -465,7 +465,7 @@ def compile_dynamic_with_qcc(
     dynamic_capabilities: Mapping[str, Any] | None = None,
     basis_mode: str | None = None,
     opt_level: int = 2,
-    kak_resynthesis: bool = True,
+    kak_resynthesis: bool | None = None,
     simulate_shots: int | None = None,
     seed: int = 42,
     max_while_iterations: int = 1024,
@@ -536,7 +536,7 @@ def run_dynamic_dag_pass(
     target: Target | None,
     basis_mode: str | None,
     opt_level: int,
-    kak_resynthesis: bool,
+    kak_resynthesis: bool | None,
 ) -> tuple[DAGCircuit, dict[str, Any]]:
     """Run dynamic QCC compilation inside `QccTranspilePass.run` when `dag` contains `ControlFlowOp`."""
     from qiskit.converters import circuit_to_dag, dag_to_circuit

@@ -4,6 +4,19 @@
 //! zero `unsafe`, zero Python/C/FTQC dependencies). Every public entrypoint returns
 //! deterministic JSON with fail-closed `{"ok": false, "error": "..."}` envelopes and
 //! never panics on malformed inputs.
+//!
+//! ## Quick Start
+//!
+//! ```
+//! use qcc_wasm::{compile_qasm_json, emit_mlir_json, emit_qir_json, qcc_wasm_version};
+//!
+//! assert!(!qcc_wasm_version().is_empty());
+//! let qasm = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n";
+//! let compiled = compile_qasm_json(qasm, "linear:5", 2);
+//! assert!(compiled.contains("\"legal\":true"));
+//! assert!(emit_mlir_json(qasm, "ref").contains("!qcc.qubit"));
+//! assert!(emit_qir_json(qasm, "base").contains("ptr"));
+//! ```
 
 use qcc::backend::mlir::{emit_mlir, MlirDialect, MlirEmitOptions};
 use qcc::backend::openqasm::emit_openqasm;

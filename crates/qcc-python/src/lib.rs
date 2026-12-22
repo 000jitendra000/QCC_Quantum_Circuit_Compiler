@@ -467,7 +467,7 @@ fn apply_non_unitary_routing_policy(cfg: &mut CompilerConfig, has_non_unitary: b
 fn build_compiler_config(
     opt_level: u8,
     elide_swaps: bool,
-    kak_resynthesis: bool,
+    kak_resynthesis: Option<bool>,
     routing_candidates: usize,
     routing_objective: &str,
     verification_enabled: bool,
@@ -499,7 +499,9 @@ fn build_compiler_config(
     let mut cfg = CompilerConfig::for_level(level);
     cfg.elide_swaps = elide_swaps;
     cfg.optimization.elide_swaps = elide_swaps;
-    cfg.kak_resynthesis = kak_resynthesis;
+    if let Some(v) = kak_resynthesis {
+        cfg.kak_resynthesis = v;
+    }
     cfg.verification.enabled = verification_enabled;
     cfg.threads = threads;
     if let Some(v) = use_vf2_layout {
@@ -1017,7 +1019,7 @@ fn extract_compiled_result(
     *,
     opt_level = 2,
     elide_swaps = true,
-    kak_resynthesis = true,
+    kak_resynthesis = None,
     routing_candidates = 1,
     routing_objective = "min-swaps",
     global_phase = 0.0,
@@ -1047,7 +1049,7 @@ fn compile_circuit(
     num_physical_qubits: usize,
     opt_level: u8,
     elide_swaps: bool,
-    kak_resynthesis: bool,
+    kak_resynthesis: Option<bool>,
     routing_candidates: usize,
     routing_objective: &str,
     global_phase: f64,
@@ -1400,7 +1402,7 @@ fn compile_circuit(
     directed_coupling = false,
     opt_level = 2,
     elide_swaps = true,
-    kak_resynthesis = true,
+    kak_resynthesis = None,
     routing_candidates = 1,
     routing_objective = "min-swaps",
     verification_enabled = true,
@@ -1426,7 +1428,7 @@ fn compile_qasm(
     directed_coupling: bool,
     opt_level: u8,
     elide_swaps: bool,
-    kak_resynthesis: bool,
+    kak_resynthesis: Option<bool>,
     routing_candidates: usize,
     routing_objective: &str,
     verification_enabled: bool,
@@ -2010,7 +2012,7 @@ fn extract_batched_result(
     *,
     opt_level = 2,
     elide_swaps = true,
-    kak_resynthesis = true,
+    kak_resynthesis = None,
     routing_candidates = 1,
     routing_objective = "min-swaps",
     global_phase = 0.0,
@@ -2046,7 +2048,7 @@ fn compile_circuit_batched(
     num_physical_qubits: usize,
     opt_level: u8,
     elide_swaps: bool,
-    kak_resynthesis: bool,
+    kak_resynthesis: Option<bool>,
     routing_candidates: usize,
     routing_objective: &str,
     global_phase: f64,

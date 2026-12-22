@@ -559,7 +559,7 @@ class QccTranspilePass(TransformationPass):
         *,
         opt_level: int = 2,
         elide_swaps: bool = True,
-        kak_resynthesis: bool = True,
+        kak_resynthesis: bool | None = None,
         routing_candidates: int = 1,
         routing_objective: str = "min-swaps",
         verification_enabled: bool = True,
@@ -583,7 +583,7 @@ class QccTranspilePass(TransformationPass):
         self.target = target
         self.opt_level = int(opt_level)
         self.elide_swaps = bool(elide_swaps)
-        self.kak_resynthesis = bool(kak_resynthesis)
+        self.kak_resynthesis = None if kak_resynthesis is None else bool(kak_resynthesis)
         self.routing_candidates = int(routing_candidates)
         self.routing_objective = str(routing_objective)
         self.verification_enabled = bool(verification_enabled)
@@ -737,7 +737,7 @@ def compile_with_qcc(
     target: Target | None = None,
     opt_level: int = 2,
     elide_swaps: bool = True,
-    kak_resynthesis: bool = True,
+    kak_resynthesis: bool | None = None,
     routing_candidates: int = 1,
     routing_objective: str = "min-swaps",
     verification_enabled: bool = True,

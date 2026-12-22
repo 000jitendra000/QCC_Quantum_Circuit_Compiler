@@ -18,6 +18,56 @@
 //! - [`testkit`]: Random circuit and normalized statevector generators for property testing.
 //! - [`errors`]: Top-level typed error categories and standard [`Result`] type.
 //! - [`diagnostics`]: Source span representations, diagnostic levels, and deterministic formatting.
+//!
+//! ## Quick Start
+//!
+//! Parse OpenQASM 3, compile to a built-in target preset, and emit OpenQASM 3:
+//!
+//! ```
+//! use qcc::{
+//!     emit_openqasm, lower_qasm_str,
+//!     target::grid_target,
+//!     CompilerConfig, CompilerPipeline, OptimizationLevel,
+//! };
+//!
+//! let qasm = r#"OPENQASM 3.0;
+//! include "stdgates.inc";
+//! qubit[2] q;
+//! h q[0];
+//! cx q[0], q[1];
+//! "#;
+//! let parsed = lower_qasm_str(qasm, Some("bell"), None);
+//! let circuit = parsed.output.expect("valid OpenQASM 3");
+//! let target = grid_target(2, 2).expect("valid 2x2 grid target");
+//! let result = CompilerPipeline::new(CompilerConfig::for_level(OptimizationLevel::O2))
+//!     .compile(&circuit, &target)
+//!     .expect("compilation succeeds");
+//! assert!(result.report.legality.is_legal);
+//! let emitted = emit_openqasm(&result.physical_circuit).expect("emit OpenQASM 3");
+//! assert!(emitted.contains("OPENQASM 3.0"));
+//! ```
+//!
+//! Emit deterministic textual MLIR (`!qcc.qubit`) and QIR 2.0 opaque-`ptr` LLVM IR:
+//!
+//! ```
+//! use qcc::{emit_mlir, emit_qir, lower_qasm_str, MlirDialect, MlirEmitOptions, QirEmitOptions, QirProfile};
+//!
+//! let qasm = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nh q[0];\ncx q[0], q[1];\n";
+//! let circuit = lower_qasm_str(qasm, Some("ir_demo"), None).output.unwrap();
+//! let mlir = emit_mlir(&circuit, &MlirEmitOptions::for_dialect(MlirDialect::ImperativeRef)).unwrap();
+//! let qir = emit_qir(&circuit, &QirEmitOptions::for_profile(QirProfile::Base)).unwrap();
+//! assert!(mlir.contains("!qcc.qubit"));
+//! assert!(qir.contains("ptr"));
+//! ```
+//!
+//! Construct a 27-qubit Heavy-Hex topology preset (`heavy_hex_27`):
+//!
+//! ```
+//! use qcc::target::heavy_hex_27;
+//!
+//! let target = heavy_hex_27();
+//! assert_eq!(target.num_qubits(), 27);
+//! ```
 
 pub mod backend;
 pub mod builder;

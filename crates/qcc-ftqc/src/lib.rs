@@ -13,6 +13,44 @@
 //!   `VDP` Dijkstra routing, movable patches, and independent schedule validator).
 //! - Phase 132 (`V4-S08.P132`): quarantined `experimental_qldpc` module behind opt-in feature
 //!   `experimental-qldpc` (OFF by default, excluded from `v1.0.0` stability guarantees).
+//!
+//! ## Quick Start
+//!
+//! Estimate exact Clifford+`T` resources on a QCC circuit:
+//!
+//! ```
+//! use qcc::lower_qasm_str;
+//! use qcc_ftqc::estimate_ftqc_resources;
+//!
+//! let qasm = "OPENQASM 3.0;\ninclude \"stdgates.inc\";\nqubit[2] q;\nt q[0];\ncx q[0], q[1];\n";
+//! let circuit = lower_qasm_str(qasm, Some("t_demo"), None).output.unwrap();
+//! let res = estimate_ftqc_resources(&circuit).unwrap();
+//! assert_eq!(res.t_count, 1);
+//! assert_eq!(res.t_depth, 1);
+//! ```
+//!
+//! Synthesize a `V`-chain clean-ancilla `MCX` gate and compile a small 2D lattice surgery plan:
+//!
+//! ```
+//! use qcc::ir::wire::QubitId;
+//! use qcc_ftqc::{
+//!     compile_lattice_surgery, synthesize_mcx, CodeFamily, LatticeFloorplan,
+//!     LatticeSurgeryConfig, McxAncillaMode, McxConfig, McxSpec,
+//! };
+//!
+//! let spec = McxSpec {
+//!     num_qubits: 5,
+//!     controls: vec![QubitId(0), QubitId(1), QubitId(2)],
+//!     target: QubitId(3),
+//!     ancillas: vec![QubitId(4)],
+//!     mode: McxAncillaMode::VChainClean,
+//! };
+//! let mcx = synthesize_mcx(&spec, &McxConfig::default()).unwrap();
+//! assert!(mcx.resources.t_count > 0);
+//! let fp = LatticeFloorplan::standard(mcx.circuit.num_qubits(), CodeFamily::Surface).unwrap();
+//! let schedule = compile_lattice_surgery(&mcx.circuit, &fp, &LatticeSurgeryConfig::default()).unwrap();
+//! assert!(schedule.logical_cycles > 0);
+//! ```
 
 pub mod error;
 pub mod error_budget;

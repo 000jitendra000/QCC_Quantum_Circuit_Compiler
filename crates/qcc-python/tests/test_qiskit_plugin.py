@@ -843,3 +843,29 @@ c[3] = measure q[3];
     assert q_after == 2
     assert resets == 3
     assert res_on.is_legal is True
+
+
+def test_kak_resynthesis_o0_default_parity():
+    # Exact Clifford cz;cx block where KAK 1-CX gauge freedom introduces non-Clifford-looking rz
+    # angles when enabled, whereas O0 default (kak_resynthesis=None) must skip KAK cleanly.
+    qasm = """OPENQASM 3.0;
+include "stdgates.inc";
+qubit[2] q;
+cz q[0], q[1];
+cx q[0], q[1];
+"""
+    q_o0_def, r_o0_def = compile_qasm(qasm, target="linear", opt_level=0)
+    q_o0_off, r_o0_off = compile_qasm(qasm, target="linear", opt_level=0, kak_resynthesis=False)
+    q_o0_on, r_o0_on = compile_qasm(qasm, target="linear", opt_level=0, kak_resynthesis=True)
+    q_o2_def, r_o2_def = compile_qasm(qasm, target="linear", opt_level=2)
+    q_o2_on, r_o2_on = compile_qasm(qasm, target="linear", opt_level=2, kak_resynthesis=True)
+
+    assert q_o0_def == q_o0_off
+    assert r_o0_def.cx_count == r_o0_off.cx_count
+    assert r_o0_def.is_legal and r_o0_on.is_legal
+    # Explicit override True at O0 reduces cz+cx -> 1 CX.
+    assert r_o0_on.cx_count < r_o0_def.cx_count
+    assert q_o0_on != q_o0_def
+    # O2 default (None) enables KAK identically to explicit True.
+    assert q_o2_def == q_o2_on
+    assert r_o2_def.cx_count == r_o2_on.cx_count
