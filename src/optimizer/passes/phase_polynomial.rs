@@ -27,6 +27,8 @@ use crate::optimizer::nonlocal::{
 pub struct PhasePolynomialConfig {
     /// Extraction parameters (qubit cap, `include_x`, angle tolerance, symbol env).
     pub extract: PhasePolyExtractConfig,
+    /// When `true` (used by pre-routing `O3`), reject tie-breaks that do not strictly reduce `cx`.
+    pub require_strict_2q_reduction: bool,
 }
 
 impl PhasePolynomialConfig {
@@ -50,6 +52,12 @@ impl PhasePolynomialConfig {
     /// Sets whether `X` gates are included in affine parity slices.
     pub fn with_include_x(mut self, include_x: bool) -> Self {
         self.extract = self.extract.with_include_x(include_x);
+        self
+    }
+
+    /// Requires strict `new_cx < orig_cx` to accept a rewrite (recommended pre-routing).
+    pub fn with_require_strict_2q_reduction(mut self, strict: bool) -> Self {
+        self.require_strict_2q_reduction = strict;
         self
     }
 }
@@ -256,8 +264,13 @@ impl PhasePolynomialPass {
             };
             let (new_cx, new_non_cx) = count_slice_cx_and_non_cx(cand_ops.iter());
 
-            // Hard ADR-0011 cost gate: strictly non-increasing CX; on ties require strictly fewer non-CX gates.
-            let accepted = new_cx < orig_cx || (new_cx == orig_cx && new_non_cx < orig_non_cx);
+            // Hard ADR-0011 cost gate: strictly non-increasing CX; in pre-routing O3 mode require
+            // strict CX reduction to avoid scrambling 2Q interaction locality for 1Q-only savings.
+            let accepted = if self.config.require_strict_2q_reduction {
+                new_cx < orig_cx
+            } else {
+                new_cx < orig_cx || (new_cx == orig_cx && new_non_cx < orig_non_cx)
+            };
             if !accepted {
                 stats.slices_rejected_by_cost += 1;
                 continue;

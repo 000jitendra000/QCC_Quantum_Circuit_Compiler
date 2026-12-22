@@ -565,7 +565,7 @@ class QccTranspilePass(TransformationPass):
         verification_enabled: bool = True,
         routing_stage_mode: bool = False,
         threads: int | None = None,
-        use_vf2_layout: bool = False,
+        use_vf2_layout: bool | None = None,
         vf2_post_layout: bool = False,
         score_after_kak: bool = False,
         post_kak_top_k: int = 4,
@@ -589,7 +589,7 @@ class QccTranspilePass(TransformationPass):
         self.verification_enabled = bool(verification_enabled)
         self.routing_stage_mode = bool(routing_stage_mode)
         self.threads = None if threads is None else int(threads)
-        self.use_vf2_layout = bool(use_vf2_layout)
+        self.use_vf2_layout = None if use_vf2_layout is None else bool(use_vf2_layout)
         self.vf2_post_layout = bool(vf2_post_layout)
         self.score_after_kak = bool(score_after_kak)
         self.post_kak_top_k = int(post_kak_top_k)
@@ -742,7 +742,7 @@ def compile_with_qcc(
     routing_objective: str = "min-swaps",
     verification_enabled: bool = True,
     threads: int | None = None,
-    use_vf2_layout: bool = False,
+    use_vf2_layout: bool | None = None,
     vf2_post_layout: bool = False,
     score_after_kak: bool = False,
     post_kak_top_k: int = 4,

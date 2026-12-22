@@ -166,7 +166,7 @@ impl Default for CompilerConfig {
             verify_each_stage: false,
             elide_swaps: true,
             kak_resynthesis: true,
-            use_vf2_layout: false,
+            use_vf2_layout: true,
             vf2_post_layout: false,
             vf2_call_limit: DEFAULT_VF2_CALL_LIMIT,
             score_after_kak: false,
@@ -185,6 +185,7 @@ impl CompilerConfig {
         Self {
             optimization: OptimizerConfig::new(level),
             kak_resynthesis: level != OptimizationLevel::O0,
+            use_vf2_layout: matches!(level, OptimizationLevel::O2 | OptimizationLevel::O3),
             ..Default::default()
         }
     }

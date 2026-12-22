@@ -50,6 +50,7 @@ pub(crate) struct FastTargetCache {
     cz_supported: bool,
     cz_legal_uv: Vec<bool>,
     h_supported: bool,
+    sx_supported: bool,
     rz_sx_supported: bool,
     pub(crate) has_duration_metadata: bool,
 }
@@ -130,8 +131,8 @@ impl FastTargetCache {
         };
 
         let h_supported = target.is_operation_supported("h");
-        let rz_sx_supported =
-            target.is_operation_supported("rz") && target.is_operation_supported("sx");
+        let sx_supported = target.is_operation_supported("sx");
+        let rz_sx_supported = target.is_operation_supported("rz") && sx_supported;
 
         let has_duration_metadata = target.timing.is_some()
             || target.calibration.is_some()
@@ -153,6 +154,7 @@ impl FastTargetCache {
             cz_supported,
             cz_legal_uv,
             h_supported,
+            sx_supported,
             rz_sx_supported,
             has_duration_metadata,
         }
@@ -1369,37 +1371,46 @@ fn evaluate_metrics_from_events(
                     }
                 } else if cache.cz_supported && (cache.cz_legal(u, v) || cache.cz_legal(v, u)) {
                     let (a, b) = if cache.cz_legal(u, v) { (u, v) } else { (v, u) };
-                    let h_seq: [usize; 6] = [v, v, u, u, v, v];
-                    // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
-                    for idx in 0..3 {
-                        let p0 = h_seq[2 * idx];
-                        let p1 = h_seq[2 * idx + 1];
-                        if !cache.h_supported && cache.rz_sx_supported {
-                            if idx > 0 {
-                                for p in [p0, p1] {
-                                    push_swap_gate("rz", &[p]);
-                                    push_swap_gate("sx", &[p]);
-                                    push_swap_gate("rz", &[p]);
-                                }
-                            } else {
-                                push_swap_gate("rz", &[p0]);
-                                push_swap_gate("sx", &[p0]);
-                                push_swap_gate("rz", &[p0]);
-                            }
-                        } else if idx > 0 {
-                            push_swap_gate("h", &[p0]);
-                            push_swap_gate("h", &[p1]);
-                        } else {
-                            push_swap_gate("h", &[p0]);
+                    if cache.sx_supported {
+                        // Exact zero-rz Heron SWAP: (CZ(a, b) ; SX(a) ; SX(b))^3 = i * SWAP(a, b)
+                        for _ in 0..3 {
+                            push_swap_gate("cz", &[a, b]);
+                            push_swap_gate("sx", &[a]);
+                            push_swap_gate("sx", &[b]);
                         }
-                        push_swap_gate("cz", &[a, b]);
-                    }
-                    if !cache.h_supported && cache.rz_sx_supported {
-                        push_swap_gate("rz", &[v]);
-                        push_swap_gate("sx", &[v]);
-                        push_swap_gate("rz", &[v]);
                     } else {
-                        push_swap_gate("h", &[v]);
+                        let h_seq: [usize; 6] = [v, v, u, u, v, v];
+                        // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+                        for idx in 0..3 {
+                            let p0 = h_seq[2 * idx];
+                            let p1 = h_seq[2 * idx + 1];
+                            if !cache.h_supported && cache.rz_sx_supported {
+                                if idx > 0 {
+                                    for p in [p0, p1] {
+                                        push_swap_gate("rz", &[p]);
+                                        push_swap_gate("sx", &[p]);
+                                        push_swap_gate("rz", &[p]);
+                                    }
+                                } else {
+                                    push_swap_gate("rz", &[p0]);
+                                    push_swap_gate("sx", &[p0]);
+                                    push_swap_gate("rz", &[p0]);
+                                }
+                            } else if idx > 0 {
+                                push_swap_gate("h", &[p0]);
+                                push_swap_gate("h", &[p1]);
+                            } else {
+                                push_swap_gate("h", &[p0]);
+                            }
+                            push_swap_gate("cz", &[a, b]);
+                        }
+                        if !cache.h_supported && cache.rz_sx_supported {
+                            push_swap_gate("rz", &[v]);
+                            push_swap_gate("sx", &[v]);
+                            push_swap_gate("rz", &[v]);
+                        } else {
+                            push_swap_gate("h", &[v]);
+                        }
                     }
                 } else {
                     push_swap_gate("swap", &[u, v]);
@@ -1735,30 +1746,53 @@ pub(crate) fn materialize_routed_circuit(
                     } else {
                         (qv, qu)
                     };
-                    let h_as_rz_sx = !cache.h_supported && cache.rz_sx_supported;
-                    // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
-                    // Each H lowered to rz(pi/2); sx; rz(pi/2) shifts global phase by +pi/4.
-                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
-                    inserted_ids.push(routed.add_operation_with_provenance(
-                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                        prov.clone(),
-                    )?);
-                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
-                    emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
-                    inserted_ids.push(routed.add_operation_with_provenance(
-                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                        prov.clone(),
-                    )?);
-                    emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
-                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
-                    inserted_ids.push(routed.add_operation_with_provenance(
-                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                        prov.clone(),
-                    )?);
-                    emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
-                    if h_as_rz_sx {
+                    if cache.sx_supported {
+                        // Exact zero-rz Heron SWAP:
+                        // (CZ(a, b) ; SX(a) ; SX(b))^3 = e^{+i pi/2} * SWAP(a, b) (max diff = 0.0).
+                        // Compensate with global phase +3*pi/2 so overall unitary equals SWAP(a, b).
+                        for _ in 0..3 {
+                            inserted_ids.push(routed.add_operation_with_provenance(
+                                Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                                prov.clone(),
+                            )?);
+                            inserted_ids.push(routed.add_operation_with_provenance(
+                                Operation::custom_gate("sx", vec![qa], vec![]),
+                                prov.clone(),
+                            )?);
+                            inserted_ids.push(routed.add_operation_with_provenance(
+                                Operation::custom_gate("sx", vec![qb], vec![]),
+                                prov.clone(),
+                            )?);
+                        }
                         routed
                             .add_global_phase(ParameterExpr::constant(1.5 * std::f64::consts::PI));
+                    } else {
+                        let h_as_rz_sx = !cache.h_supported && cache.rz_sx_supported;
+                        // SWAP = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+                        // Each H lowered to rz(pi/2); sx; rz(pi/2) shifts global phase by +pi/4.
+                        emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                            prov.clone(),
+                        )?);
+                        emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
+                        emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                            prov.clone(),
+                        )?);
+                        emit_hadamard_fast(&mut routed, u, &prov, &mut inserted_ids)?;
+                        emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
+                        inserted_ids.push(routed.add_operation_with_provenance(
+                            Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                            prov.clone(),
+                        )?);
+                        emit_hadamard_fast(&mut routed, v, &prov, &mut inserted_ids)?;
+                        if h_as_rz_sx {
+                            routed.add_global_phase(ParameterExpr::constant(
+                                1.5 * std::f64::consts::PI,
+                            ));
+                        }
                     }
                 } else {
                     inserted_ids.push(routed.add_operation_with_provenance(
@@ -2142,5 +2176,25 @@ mod tests {
                 assert_eq!(fast_ops, ref_ops, "{tname} seed={seed:?} emitted ops");
             }
         }
+    }
+
+    #[test]
+    fn test_cz_sx_zero_rz_swap_exact_unitary_and_phase() {
+        use crate::quantum::gate_matrix::{kron_2x2, matrix_cz, matrix_swap, matrix_sx};
+        use num_complex::Complex64;
+
+        let cz = matrix_cz();
+        let sx = matrix_sx();
+        let sxsx = kron_2x2(&sx, &sx);
+        // Column-vector left multiplication: (SX ⊗ SX) · CZ repeated 3 times
+        let step = sxsx.matmul(&cz);
+        let prod = step.matmul(&step).matmul(&step);
+        let phase = Complex64::from_polar(1.0, 1.5 * std::f64::consts::PI);
+        let expected = matrix_swap();
+        let diff = prod.scale(phase).max_difference(&expected);
+        assert!(
+            diff < 1e-15,
+            "CZ+SX SWAP mismatch including global phase: diff={diff:.3e}"
+        );
     }
 }

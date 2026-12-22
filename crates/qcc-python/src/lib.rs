@@ -472,7 +472,7 @@ fn build_compiler_config(
     routing_objective: &str,
     verification_enabled: bool,
     threads: Option<usize>,
-    use_vf2_layout: bool,
+    use_vf2_layout: Option<bool>,
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
@@ -502,7 +502,9 @@ fn build_compiler_config(
     cfg.kak_resynthesis = kak_resynthesis;
     cfg.verification.enabled = verification_enabled;
     cfg.threads = threads;
-    cfg.use_vf2_layout = use_vf2_layout;
+    if let Some(v) = use_vf2_layout {
+        cfg.use_vf2_layout = v;
+    }
     cfg.vf2_post_layout = vf2_post_layout;
     cfg.score_after_kak = score_after_kak;
     cfg.post_kak_top_k = post_kak_top_k;
@@ -1023,7 +1025,7 @@ fn extract_compiled_result(
     directed_coupling = false,
     verification_enabled = true,
     threads = None,
-    use_vf2_layout = false,
+    use_vf2_layout = None,
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
@@ -1053,7 +1055,7 @@ fn compile_circuit(
     directed_coupling: bool,
     verification_enabled: bool,
     threads: Option<usize>,
-    use_vf2_layout: bool,
+    use_vf2_layout: Option<bool>,
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
@@ -1403,7 +1405,7 @@ fn compile_circuit(
     routing_objective = "min-swaps",
     verification_enabled = true,
     threads = None,
-    use_vf2_layout = false,
+    use_vf2_layout = None,
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
@@ -1429,7 +1431,7 @@ fn compile_qasm(
     routing_objective: &str,
     verification_enabled: bool,
     threads: Option<usize>,
-    use_vf2_layout: bool,
+    use_vf2_layout: Option<bool>,
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,
@@ -2016,7 +2018,7 @@ fn extract_batched_result(
     directed_coupling = false,
     verification_enabled = true,
     threads = None,
-    use_vf2_layout = false,
+    use_vf2_layout = None,
     vf2_post_layout = false,
     score_after_kak = false,
     post_kak_top_k = 4,
@@ -2052,7 +2054,7 @@ fn compile_circuit_batched(
     directed_coupling: bool,
     verification_enabled: bool,
     threads: Option<usize>,
-    use_vf2_layout: bool,
+    use_vf2_layout: Option<bool>,
     vf2_post_layout: bool,
     score_after_kak: bool,
     post_kak_top_k: usize,

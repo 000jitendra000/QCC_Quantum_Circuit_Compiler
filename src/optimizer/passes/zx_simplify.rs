@@ -37,6 +37,8 @@ pub struct ZxSimplifyConfig {
     pub max_extract_steps: usize,
     /// Symbol environment for resolving concrete parameter expressions.
     pub symbol_env: HashMap<String, f64>,
+    /// When `true` (used by pre-routing `O3`), reject tie-breaks that do not strictly reduce `2Q`.
+    pub require_strict_2q_reduction: bool,
 }
 
 impl Default for ZxSimplifyConfig {
@@ -47,6 +49,7 @@ impl Default for ZxSimplifyConfig {
             max_rewrite_steps: DEFAULT_ZX_MAX_REWRITE_STEPS,
             max_extract_steps: DEFAULT_ZX_MAX_EXTRACT_STEPS,
             symbol_env: HashMap::new(),
+            require_strict_2q_reduction: false,
         }
     }
 }
@@ -84,6 +87,12 @@ impl ZxSimplifyConfig {
     /// Sets the symbol evaluation environment.
     pub fn with_symbol_env(mut self, env: HashMap<String, f64>) -> Self {
         self.symbol_env = env;
+        self
+    }
+
+    /// Requires strict `new_2q < orig_2q` to accept a rewrite (recommended pre-routing).
+    pub fn with_require_strict_2q_reduction(mut self, strict: bool) -> Self {
+        self.require_strict_2q_reduction = strict;
         self
     }
 }
@@ -307,8 +316,13 @@ impl ZxSimplifyPass {
             };
             let (new_2q, new_non_2q) = count_slice_2q_and_non_2q(cand_ops.iter());
 
-            // Hard ADR-0011 cost gate: strictly non-increasing 2Q count; on ties require fewer non-2Q gates.
-            let accepted = new_2q < orig_2q || (new_2q == orig_2q && new_non_2q < orig_non_2q);
+            // Hard ADR-0011 cost gate: strictly non-increasing 2Q count; in pre-routing O3 mode require
+            // strict 2Q reduction to avoid scrambling 2Q interaction locality for 1Q-only savings.
+            let accepted = if self.config.require_strict_2q_reduction {
+                new_2q < orig_2q
+            } else {
+                new_2q < orig_2q || (new_2q == orig_2q && new_non_2q < orig_non_2q)
+            };
             if !accepted {
                 stats.slices_rejected_by_cost += 1;
                 continue;

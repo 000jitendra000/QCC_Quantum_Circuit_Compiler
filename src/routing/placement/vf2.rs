@@ -461,6 +461,9 @@ pub fn find_vf2_layout(
 
 /// Searches for a bounded exact `0`-SWAP embedding of `circuit` onto `target`.
 ///
+/// Performs an $O(E)$ trivial-identity check first and $O(V + E)$ edge-count/degree-sequence
+/// pre-pruning before allocating any $n \times n$ adjacency matrix or backtracking.
+///
 /// When `config.strict_direction` is `true`, every directed two-qubit gate `(u, v)` in
 /// `circuit` must map to a physical pair `(p_u, p_v)` accepted by [`Target::is_valid_operand_tuple`].
 pub fn find_vf2_layout_for_circuit(
@@ -480,6 +483,217 @@ pub fn find_vf2_layout_for_circuit(
         });
     }
 
+    // 1. Fast O(E) trivial identity check: avoid all graph allocation if `q[i] -> p[i]` is already legal.
+    if is_identity_zero_swap_on_target(circuit, target, config.strict_direction) {
+        let layout = Layout::identity(num_logical, num_physical)?;
+        return Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: 0,
+            exhausted_limit: false,
+        }));
+    }
+
+    let (raw_edges, gate_names) = collect_circuit_2q_edges(circuit, num_logical);
+    let pattern = PatternGraph::from_edges(num_logical, &raw_edges);
+    if pattern.active_ids.is_empty() {
+        let layout = Layout::identity(num_logical, num_physical)?;
+        return Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: 0,
+            exhausted_limit: false,
+        }));
+    }
+
+    // 2. Fast O(V + E) structural reject before building the n × n TargetGraph matrix.
+    if !target_can_embed_pattern_undir(target, &pattern) {
+        return Ok(Vf2Outcome::NotEmbeddable { calls_used: 0 });
+    }
+
+    let target_graph = TargetGraph::from_target(target, config.strict_direction, &gate_names);
+    let multi = find_vf2_matches(&pattern, &target_graph, config.call_limit, 1);
+
+    if let Some(active_map) = multi.matches.into_iter().next() {
+        let layout = complete_layout_from_active(
+            num_logical,
+            num_physical,
+            &pattern.active_ids,
+            &active_map,
+        )?;
+        Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: multi.calls_used,
+            exhausted_limit: false,
+        }))
+    } else if multi.exhausted_limit {
+        Ok(Vf2Outcome::CallLimitReached {
+            calls_used: multi.calls_used,
+        })
+    } else {
+        Ok(Vf2Outcome::NotEmbeddable {
+            calls_used: multi.calls_used,
+        })
+    }
+}
+
+/// Fast-path variant reusing precomputed [`TopologyDistances`] for undirected VF2 layout checks
+/// (avoids `target.combined_coupling_graph()` and $n \times n$ matrix allocation on unembeddable
+/// large circuits such as `127q`/`156q`).
+pub(crate) fn find_vf2_layout_for_circuit_with_distances(
+    circuit: &Circuit,
+    distances: &TopologyDistances,
+    config: &Vf2Config,
+) -> Result<Vf2Outcome, PlacementError> {
+    let num_logical = circuit.num_qubits();
+    let num_physical = distances.num_qubits();
+    if num_physical == 0 {
+        return Err(PlacementError::ZeroPhysicalQubits);
+    }
+    if num_logical > num_physical {
+        return Err(PlacementError::InsufficientCapacity {
+            required: num_logical,
+            available: num_physical,
+        });
+    }
+
+    // 1. O(E) trivial identity check against precomputed distances.
+    let mut has_multi_qubit = false;
+    let mut identity_ok = true;
+    for node in circuit.graph.nodes() {
+        if let Operation::Gate { qubits, .. } = &node.operation {
+            if qubits.len() == 2 {
+                let u = qubits[0].0;
+                let v = qubits[1].0;
+                if u >= num_physical || v >= num_physical {
+                    identity_ok = false;
+                    break;
+                }
+                if distances.distance(
+                    PhysicalQubitId::new(u as u32),
+                    PhysicalQubitId::new(v as u32),
+                ) != Some(1)
+                {
+                    identity_ok = false;
+                }
+            } else if qubits.len() > 2 {
+                has_multi_qubit = true;
+                identity_ok = false;
+            }
+        }
+    }
+    if identity_ok && !has_multi_qubit {
+        let layout = Layout::identity(num_logical, num_physical)?;
+        return Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: 0,
+            exhausted_limit: false,
+        }));
+    }
+
+    let (raw_edges, _) = collect_circuit_2q_edges(circuit, num_logical);
+    let pattern = PatternGraph::from_edges(num_logical, &raw_edges);
+    if pattern.active_ids.is_empty() {
+        let layout = Layout::identity(num_logical, num_physical)?;
+        return Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: 0,
+            exhausted_limit: false,
+        }));
+    }
+
+    // 2. O(V + E) fast structural reject using precomputed physical degrees (zero n × n alloc).
+    let mut phys_deg = Vec::with_capacity(num_physical);
+    let mut phys_deg_sum = 0usize;
+    let mut max_phys_deg = 0usize;
+    for u in 0..num_physical {
+        let d = distances.degree(PhysicalQubitId::new(u as u32));
+        phys_deg.push(d);
+        phys_deg_sum += d;
+        if d > max_phys_deg {
+            max_phys_deg = d;
+        }
+    }
+    let num_phys_edges = phys_deg_sum / 2;
+    let max_pat_deg = pattern.undir_deg.iter().copied().max().unwrap_or(0);
+    if pattern.active_ids.len() > num_physical
+        || pattern.num_undir_edges > num_phys_edges
+        || max_pat_deg > max_phys_deg
+        || !degree_sequence_dominates(&pattern.undir_deg, &phys_deg)
+    {
+        return Ok(Vf2Outcome::NotEmbeddable { calls_used: 0 });
+    }
+
+    let target_graph = TargetGraph::from_distances(distances, None);
+    let multi = find_vf2_matches(&pattern, &target_graph, config.call_limit, 1);
+
+    if let Some(active_map) = multi.matches.into_iter().next() {
+        let layout = complete_layout_from_active(
+            num_logical,
+            num_physical,
+            &pattern.active_ids,
+            &active_map,
+        )?;
+        Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: multi.calls_used,
+            exhausted_limit: false,
+        }))
+    } else if multi.exhausted_limit {
+        Ok(Vf2Outcome::CallLimitReached {
+            calls_used: multi.calls_used,
+        })
+    } else {
+        Ok(Vf2Outcome::NotEmbeddable {
+            calls_used: multi.calls_used,
+        })
+    }
+}
+
+fn is_identity_zero_swap_on_target(
+    circuit: &Circuit,
+    target: &Target,
+    strict_direction: bool,
+) -> bool {
+    let n_phys = target.num_qubits();
+    for node in circuit.graph.nodes() {
+        if let Operation::Gate {
+            gate_name, qubits, ..
+        } = &node.operation
+        {
+            if qubits.len() == 2 {
+                let u = qubits[0].0;
+                let v = qubits[1].0;
+                if u == v || u >= n_phys || v >= n_phys {
+                    return false;
+                }
+                let pu = PhysicalQubitId::new(u as u32);
+                let pv = PhysicalQubitId::new(v as u32);
+                let fwd = target.is_valid_operand_tuple(gate_name, &[pu, pv]);
+                let ok = if strict_direction {
+                    fwd
+                } else {
+                    fwd || target.is_valid_operand_tuple(gate_name, &[pv, pu])
+                };
+                if !ok {
+                    return false;
+                }
+            } else if qubits.len() > 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_circuit_2q_edges(
+    circuit: &Circuit,
+    num_logical: usize,
+) -> (Vec<(usize, usize)>, Vec<String>) {
     let mut raw_edges = Vec::new();
     let mut gate_names: Vec<String> = Vec::new();
     for node in circuit.graph.nodes() {
@@ -510,43 +724,36 @@ pub fn find_vf2_layout_for_circuit(
         }
     }
     gate_names.sort();
+    (raw_edges, gate_names)
+}
 
-    let pattern = PatternGraph::from_edges(num_logical, &raw_edges);
-    if pattern.active_ids.is_empty() {
-        let layout = Layout::identity(num_logical, num_physical)?;
-        return Ok(Vf2Outcome::Found(Vf2MatchResult {
-            layout,
-            is_exact: true,
-            calls_used: 0,
-            exhausted_limit: false,
-        }));
+fn target_can_embed_pattern_undir(target: &Target, pattern: &PatternGraph) -> bool {
+    let n = target.num_qubits();
+    if pattern.active_ids.len() > n {
+        return false;
     }
-
-    let target_graph = TargetGraph::from_target(target, config.strict_direction, &gate_names);
-    let multi = find_vf2_matches(&pattern, &target_graph, config.call_limit, 1);
-
-    if let Some(active_map) = multi.matches.into_iter().next() {
-        let layout = complete_layout_from_active(
-            num_logical,
-            num_physical,
-            &pattern.active_ids,
-            &active_map,
-        )?;
-        Ok(Vf2Outcome::Found(Vf2MatchResult {
-            layout,
-            is_exact: true,
-            calls_used: multi.calls_used,
-            exhausted_limit: false,
-        }))
-    } else if multi.exhausted_limit {
-        Ok(Vf2Outcome::CallLimitReached {
-            calls_used: multi.calls_used,
-        })
-    } else {
-        Ok(Vf2Outcome::NotEmbeddable {
-            calls_used: multi.calls_used,
-        })
+    let coupling = target.combined_coupling_graph();
+    let mut undir_edges: Vec<(usize, usize)> = Vec::with_capacity(coupling.edges.len());
+    for &(pu, pv) in &coupling.edges {
+        let u = pu.index();
+        let v = pv.index();
+        if u < n && v < n && u != v {
+            undir_edges.push(if u < v { (u, v) } else { (v, u) });
+        }
     }
+    undir_edges.sort_unstable();
+    undir_edges.dedup();
+    if pattern.num_undir_edges > undir_edges.len() {
+        return false;
+    }
+    let mut phys_deg = vec![0usize; n];
+    for &(u, v) in &undir_edges {
+        phys_deg[u] += 1;
+        phys_deg[v] += 1;
+    }
+    let max_pat_deg = pattern.undir_deg.iter().copied().max().unwrap_or(0);
+    let max_phys_deg = phys_deg.iter().copied().max().unwrap_or(0);
+    max_pat_deg <= max_phys_deg && degree_sequence_dominates(&pattern.undir_deg, &phys_deg)
 }
 
 /// Checks whether a candidate `layout` places every two-qubit operation in `circuit`

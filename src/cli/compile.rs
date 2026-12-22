@@ -85,8 +85,8 @@ pub struct CompileOptions {
     pub elide_swaps: bool,
     /// Whether post-routing KAK two-qubit block consolidation is enabled (ADR-0007, default: true).
     pub kak_resynthesis: bool,
-    /// Whether to attempt bounded `VF2Layout` exact 0-SWAP placement before `WeightedPlacer` (default: false).
-    pub use_vf2_layout: bool,
+    /// Optional override for bounded `VF2Layout` exact 0-SWAP placement (`None` = on in `O2`/`O3`).
+    pub use_vf2_layout: Option<bool>,
     /// Whether to run post-routing `VF2PostLayout` subgraph remapping before legality validation (default: false).
     pub vf2_post_layout: bool,
     /// Whether to re-score top-K routing candidates after Stage 4/4.5 KAK consolidation (default: false).
@@ -138,7 +138,7 @@ impl Default for CompileOptions {
             enable_commutative_cancellation: false,
             elide_swaps: true,
             kak_resynthesis: true,
-            use_vf2_layout: false,
+            use_vf2_layout: None,
             vf2_post_layout: false,
             score_after_kak: false,
             post_kak_top_k: 4,
@@ -230,9 +230,9 @@ pub fn print_compile_help() {
     );
     println!("      --no-mcmr-reuse          Disable causal-cone MCMR active qubit reuse");
     println!(
-        "      --vf2-layout             Try bounded VF2Layout exact 0-SWAP placement before WeightedPlacer"
+        "      --vf2-layout             Try bounded VF2Layout exact 0-SWAP placement before WeightedPlacer (default: on in O2/O3)"
     );
-    println!("      --no-vf2-layout          Disable VF2Layout pre-routing placement (default)");
+    println!("      --no-vf2-layout          Disable VF2Layout pre-routing placement");
     println!(
         "      --vf2-post-layout        Run post-routing VF2PostLayout physical subgraph remapping"
     );
@@ -857,10 +857,10 @@ pub fn parse_compile_args(args: &[String]) -> Result<CompileOptions, (String, Cl
                 opts.mcmr_reuse = false;
             }
             "--vf2-layout" => {
-                opts.use_vf2_layout = true;
+                opts.use_vf2_layout = Some(true);
             }
             "--no-vf2-layout" => {
-                opts.use_vf2_layout = false;
+                opts.use_vf2_layout = Some(false);
             }
             "--vf2-post-layout" => {
                 opts.vf2_post_layout = true;
@@ -1114,7 +1114,9 @@ pub fn execute_compile(opts: &CompileOptions) -> CliExitCode {
             compiler_config.optimization.elide_swaps = opts.elide_swaps;
             compiler_config.kak_resynthesis = opts.kak_resynthesis;
             compiler_config.mcmr_reuse = opts.mcmr_reuse;
-            compiler_config.use_vf2_layout = opts.use_vf2_layout;
+            if let Some(v) = opts.use_vf2_layout {
+                compiler_config.use_vf2_layout = v;
+            }
             compiler_config.vf2_post_layout = opts.vf2_post_layout;
             compiler_config.score_after_kak = opts.score_after_kak;
             compiler_config.post_kak_top_k = opts.post_kak_top_k;

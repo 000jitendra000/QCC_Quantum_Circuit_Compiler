@@ -259,110 +259,109 @@ impl CompilerPass for CommutationReorderPass {
         let mut iteration = 0;
         let mut modified = false;
 
-        'outer: while iteration < self.config.max_iterations {
-            iteration += 1;
-            let mut made_progress = false;
+        let mut ordered_nodes =
+            tx.circuit()
+                .graph
+                .ordered_nodes()
+                .map_err(|source| PassError::Ir {
+                    pass_id: self.id(),
+                    source,
+                })?;
 
-            let ordered_nodes =
-                tx.circuit()
-                    .graph
-                    .ordered_nodes()
-                    .map_err(|source| PassError::Ir {
-                        pass_id: self.id(),
-                        source,
-                    })?;
+        let n_nodes = ordered_nodes.len();
+        if n_nodes >= 2 {
+            // Perform disjoint adjacent commuting swaps in-place within each sweep and commit
+            // a single DAG rebuild at the end (eliminating O(swaps * (V + E)) re-sorts/rebuilds).
+            'outer: while iteration < self.config.max_iterations {
+                iteration += 1;
+                let mut made_progress = false;
+                let mut i = 0usize;
 
-            let n_nodes = ordered_nodes.len();
-            if n_nodes < 2 {
-                break;
-            }
-
-            for i in 0..(n_nodes - 1) {
-                if stats.rewrites_applied >= self.config.max_rewrites {
-                    stats.budget_exhausted = true;
-                    break 'outer;
-                }
-
-                let node_a = &ordered_nodes[i];
-                let node_b = &ordered_nodes[i + 1];
-
-                // 1. Strict unitary gate boundary check
-                if !matches!(node_a.operation, Operation::Gate { .. })
-                    || !matches!(node_b.operation, Operation::Gate { .. })
-                {
-                    continue;
-                }
-
-                // 2. Anti-oscillation guard: prevent undoing a previous swap
-                if swapped_pairs.contains(&(node_b.id, node_a.id)) {
-                    stats.rewrites_prevented_by_anti_oscillation += 1;
-                    continue;
-                }
-
-                // Skip if this exact swap was already recorded
-                if swapped_pairs.contains(&(node_a.id, node_b.id)) {
-                    continue;
-                }
-
-                stats.candidate_pairs_examined += 1;
-
-                // 3. Phase 33 Commutation Registry authority check
-                let comm_res = self.registry.check_commutation(
-                    &node_a.operation,
-                    &node_b.operation,
-                    &self.config.symbol_env,
-                );
-
-                if !comm_res.is_commuting() {
-                    stats.commutation_checks_rejected += 1;
-                    continue;
-                }
-
-                stats.commutation_checks_approved += 1;
-
-                // 4. Strategy evaluation
-                let approve_reorder = match self.config.strategy {
-                    ReorderStrategy::AllCommuting => true,
-                    ReorderStrategy::SingleQubitFirst => {
-                        node_a.operation.qubits().len() > 1 && node_b.operation.qubits().len() == 1
+                while i + 1 < n_nodes {
+                    if stats.rewrites_applied >= self.config.max_rewrites {
+                        stats.budget_exhausted = true;
+                        break 'outer;
                     }
-                    ReorderStrategy::TwoQubitFirst => {
-                        node_a.operation.qubits().len() == 1 && node_b.operation.qubits().len() > 1
+
+                    let id_a = ordered_nodes[i].id;
+                    let id_b = ordered_nodes[i + 1].id;
+
+                    // 1. Strict unitary gate boundary check
+                    if !matches!(ordered_nodes[i].operation, Operation::Gate { .. })
+                        || !matches!(ordered_nodes[i + 1].operation, Operation::Gate { .. })
+                    {
+                        i += 1;
+                        continue;
                     }
-                    ReorderStrategy::ExposeOpportunities => should_swap_to_expose_opportunity(
-                        &ordered_nodes,
-                        i,
-                        self.config.window_size,
-                        self.config.tolerance,
+
+                    // 2. Anti-oscillation guard: prevent undoing a previous swap
+                    if swapped_pairs.contains(&(id_b, id_a)) {
+                        stats.rewrites_prevented_by_anti_oscillation += 1;
+                        i += 1;
+                        continue;
+                    }
+
+                    // Skip if this exact swap was already recorded
+                    if swapped_pairs.contains(&(id_a, id_b)) {
+                        i += 1;
+                        continue;
+                    }
+
+                    stats.candidate_pairs_examined += 1;
+
+                    // 3. Phase 33 Commutation Registry authority check
+                    let comm_res = self.registry.check_commutation(
+                        &ordered_nodes[i].operation,
+                        &ordered_nodes[i + 1].operation,
                         &self.config.symbol_env,
-                        &self.registry,
-                    ),
-                };
+                    );
 
-                if approve_reorder {
-                    // 5. Transactional graph swap
-                    tx.swap_adjacent_operations(node_a.id, node_b.id)
-                        .map_err(|err| PassError::ExecutionFailed {
-                            pass_id: self.id(),
-                            reason: format!(
-                                "failed to swap operations {:?} and {:?}: {err}",
-                                node_a.id, node_b.id
-                            ),
-                        })?;
+                    if !comm_res.is_commuting() {
+                        stats.commutation_checks_rejected += 1;
+                        i += 1;
+                        continue;
+                    }
 
-                    swapped_pairs.insert((node_a.id, node_b.id));
-                    stats.rewrites_applied += 1;
-                    modified = true;
-                    made_progress = true;
+                    stats.commutation_checks_approved += 1;
 
-                    // Break inner loop to reload fresh topological ordering for next rewrite
+                    // 4. Strategy evaluation
+                    let approve_reorder = match self.config.strategy {
+                        ReorderStrategy::AllCommuting => true,
+                        ReorderStrategy::SingleQubitFirst => {
+                            ordered_nodes[i].operation.qubits().len() > 1
+                                && ordered_nodes[i + 1].operation.qubits().len() == 1
+                        }
+                        ReorderStrategy::TwoQubitFirst => {
+                            ordered_nodes[i].operation.qubits().len() == 1
+                                && ordered_nodes[i + 1].operation.qubits().len() > 1
+                        }
+                        ReorderStrategy::ExposeOpportunities => should_swap_to_expose_opportunity(
+                            &ordered_nodes,
+                            i,
+                            self.config.window_size,
+                            self.config.tolerance,
+                            &self.config.symbol_env,
+                            &self.registry,
+                        ),
+                    };
+
+                    if approve_reorder {
+                        ordered_nodes.swap(i, i + 1);
+                        swapped_pairs.insert((id_a, id_b));
+                        stats.rewrites_applied += 1;
+                        modified = true;
+                        made_progress = true;
+                        // Advance past the swapped pair so swaps in the same sweep are disjoint.
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                if !made_progress {
+                    // Fixed point reached: no further commuting rewrites approved
                     break;
                 }
-            }
-
-            if !made_progress {
-                // Fixed point reached: no further commuting rewrites approved
-                break;
             }
         }
 
@@ -372,6 +371,13 @@ impl CompilerPass for CommutationReorderPass {
             self.last_stats = Some(stats);
             return Ok(PassResult::unmodified());
         }
+
+        let new_order: Vec<OperationId> = ordered_nodes.iter().map(|n| n.id).collect();
+        tx.reorder_operations(&new_order)
+            .map_err(|err| PassError::ExecutionFailed {
+                pass_id: self.id(),
+                reason: format!("failed to apply batched commutation reorder: {err}"),
+            })?;
 
         tx.commit().map_err(|err| PassError::ExecutionFailed {
             pass_id: self.id(),

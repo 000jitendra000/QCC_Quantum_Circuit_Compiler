@@ -381,12 +381,21 @@ impl OptimizerPipeline {
         while iteration < self.config.max_iterations {
             iteration += 1;
             let mut any_modified_in_iteration = false;
+            let mut any_non_reorder_modified = false;
+            let mut reorder_modified = false;
+            let iter_start_gates = circuit.num_operations();
+            let iter_start_2q = circuit
+                .graph
+                .nodes()
+                .filter(|n| n.operation.qubits().len() == 2)
+                .count();
 
             // Construct fresh pass instances for this iteration
             let mut passes = self.build_passes_for_level();
 
             for pass in passes.iter_mut() {
                 total_passes_executed += 1;
+                let is_reorder = pass.id().0 == "commutation_reorder";
                 let report = self.execute_single_pass(
                     pass.as_mut(),
                     circuit,
@@ -401,6 +410,11 @@ impl OptimizerPipeline {
                 if report.modified {
                     any_modified_in_iteration = true;
                     total_passes_modified += 1;
+                    if is_reorder {
+                        reorder_modified = true;
+                    } else {
+                        any_non_reorder_modified = true;
+                    }
                 }
                 reports.push(report);
                 step_index += 1;
@@ -415,6 +429,23 @@ impl OptimizerPipeline {
             if !any_modified_in_iteration {
                 termination = PipelineTermination::Converged;
                 break;
+            }
+
+            // Prevent O3 thrashing when `commutation_reorder` swaps pairs with zero subsequent
+            // gate/2Q reduction (no-op reordering would otherwise spin all max_iterations).
+            if reorder_modified {
+                let iter_end_gates = circuit.num_operations();
+                let iter_end_2q = circuit
+                    .graph
+                    .nodes()
+                    .filter(|n| n.operation.qubits().len() == 2)
+                    .count();
+                let made_reduction =
+                    iter_end_gates < iter_start_gates || iter_end_2q < iter_start_2q;
+                if !any_non_reorder_modified || (iteration >= 2 && !made_reduction) {
+                    termination = PipelineTermination::Converged;
+                    break;
+                }
             }
         }
 
@@ -939,17 +970,23 @@ impl OptimizerPipeline {
         let mut passes: Vec<Box<dyn CompilerPass>> = Vec::new();
         if self.config.enable_phase_polynomial {
             passes.push(Box::new(PhasePolynomialPass::with_config(
-                PhasePolynomialConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+                PhasePolynomialConfig::new()
+                    .with_symbol_env(self.config.symbol_env.clone())
+                    .with_require_strict_2q_reduction(true),
             )));
         }
         if self.config.enable_pauli_network {
             passes.push(Box::new(PauliNetworkPass::with_config(
-                PauliNetworkConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+                PauliNetworkConfig::new()
+                    .with_symbol_env(self.config.symbol_env.clone())
+                    .with_require_strict_2q_reduction(true),
             )));
         }
         if self.config.enable_zx_opt {
             passes.push(Box::new(ZxSimplifyPass::with_config(
-                ZxSimplifyConfig::new().with_symbol_env(self.config.symbol_env.clone()),
+                ZxSimplifyConfig::new()
+                    .with_symbol_env(self.config.symbol_env.clone())
+                    .with_require_strict_2q_reduction(true),
             )));
         }
         passes

@@ -216,32 +216,54 @@ pub fn emit_physical_swap_with_provenance(
         let vu_legal = target.is_valid_operand_tuple("cz", &[v, u]);
         if uv_legal || vu_legal {
             let (qa, qb) = if uv_legal { (qu, qv) } else { (qv, qu) };
-            let h_as_rz_sx = !target.is_operation_supported("h")
-                && target.is_operation_supported("rz")
-                && target.is_operation_supported("sx");
-            // SWAP(u, v) = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
-            let h1 = emit_hadamard(target, circuit, v, prov.clone())?;
-            let c1 = circuit.add_operation_with_provenance(
-                Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                prov.clone(),
-            )?;
-            let h2 = emit_hadamard(target, circuit, v, prov.clone())?;
-            let h3 = emit_hadamard(target, circuit, u, prov.clone())?;
-            let c2 = circuit.add_operation_with_provenance(
-                Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                prov.clone(),
-            )?;
-            let h4 = emit_hadamard(target, circuit, u, prov.clone())?;
-            let h5 = emit_hadamard(target, circuit, v, prov.clone())?;
-            let c3 = circuit.add_operation_with_provenance(
-                Operation::custom_gate("cz", vec![qa, qb], vec![]),
-                prov.clone(),
-            )?;
-            let h6 = emit_hadamard(target, circuit, v, prov.clone())?;
-            if h_as_rz_sx {
+            let use_cz_sx = target.is_operation_supported("sx");
+            if use_cz_sx {
+                // Exact zero-rz Heron SWAP:
+                // (CZ(a, b) ; SX(a) ; SX(b))^3 = e^{+i pi/2} * SWAP(a, b) (max diff = 0.0).
+                // Compensate with global phase +3*pi/2 so overall unitary equals SWAP(a, b).
+                for _ in 0..3 {
+                    inserted_ids.push(circuit.add_operation_with_provenance(
+                        Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                        prov.clone(),
+                    )?);
+                    inserted_ids.push(circuit.add_operation_with_provenance(
+                        Operation::custom_gate("sx", vec![qa], vec![]),
+                        prov.clone(),
+                    )?);
+                    inserted_ids.push(circuit.add_operation_with_provenance(
+                        Operation::custom_gate("sx", vec![qb], vec![]),
+                        prov.clone(),
+                    )?);
+                }
                 circuit.add_global_phase(ParameterExpr::constant(1.5 * PI));
+            } else {
+                let h_as_rz_sx = !target.is_operation_supported("h")
+                    && target.is_operation_supported("rz")
+                    && target.is_operation_supported("sx");
+                // SWAP(u, v) = H(v) CZ H(v) H(u) CZ H(u) H(v) CZ H(v)
+                let h1 = emit_hadamard(target, circuit, v, prov.clone())?;
+                let c1 = circuit.add_operation_with_provenance(
+                    Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                    prov.clone(),
+                )?;
+                let h2 = emit_hadamard(target, circuit, v, prov.clone())?;
+                let h3 = emit_hadamard(target, circuit, u, prov.clone())?;
+                let c2 = circuit.add_operation_with_provenance(
+                    Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                    prov.clone(),
+                )?;
+                let h4 = emit_hadamard(target, circuit, u, prov.clone())?;
+                let h5 = emit_hadamard(target, circuit, v, prov.clone())?;
+                let c3 = circuit.add_operation_with_provenance(
+                    Operation::custom_gate("cz", vec![qa, qb], vec![]),
+                    prov.clone(),
+                )?;
+                let h6 = emit_hadamard(target, circuit, v, prov.clone())?;
+                if h_as_rz_sx {
+                    circuit.add_global_phase(ParameterExpr::constant(1.5 * PI));
+                }
+                inserted_ids.extend([h1, c1, h2, h3, c2, h4, h5, c3, h6]);
             }
-            inserted_ids.extend([h1, c1, h2, h3, c2, h4, h5, c3, h6]);
             emitted = true;
         }
     }

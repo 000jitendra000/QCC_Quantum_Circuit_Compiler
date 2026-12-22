@@ -34,8 +34,8 @@ use crate::routing::layout_map::LayoutMap;
 use crate::routing::metrics::RoutingMetrics;
 use crate::routing::pathfinding::RoutingError;
 use crate::routing::placement::{
-    find_vf2_layout_for_circuit, is_zero_swap_layout, place_circuit_with_distances_and_threads,
-    PlacementStrategy, Vf2Config, Vf2Outcome,
+    find_vf2_layout_for_circuit_with_distances, is_zero_swap_layout,
+    place_circuit_with_distances_and_threads, PlacementStrategy, Vf2Config, Vf2Outcome,
 };
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::routing::sabre::fast::{
@@ -367,7 +367,11 @@ impl SabreBidirectionalRouter {
                         max_trials: 1,
                         strict_direction: false,
                     };
-                    match find_vf2_layout_for_circuit(circuit, target, &vf2_cfg)? {
+                    match find_vf2_layout_for_circuit_with_distances(
+                        circuit,
+                        &cache.distances,
+                        &vf2_cfg,
+                    )? {
                         Vf2Outcome::Found(matched) => matched.layout,
                         Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
                             if let Some(ref fmat) = fidelity_matrix {

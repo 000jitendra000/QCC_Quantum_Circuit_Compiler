@@ -27,6 +27,8 @@ use crate::optimizer::nonlocal::{
 pub struct PauliNetworkConfig {
     /// Extraction parameters (qubit cap, gadget cap, angle tolerance, symbol env).
     pub extract: PauliExtractConfig,
+    /// When `true` (used by pre-routing `O3`), reject tie-breaks that do not strictly reduce `2Q`.
+    pub require_strict_2q_reduction: bool,
 }
 
 impl PauliNetworkConfig {
@@ -50,6 +52,12 @@ impl PauliNetworkConfig {
     /// Sets the symbol environment for evaluating concrete parameter expressions.
     pub fn with_symbol_env(mut self, env: HashMap<String, f64>) -> Self {
         self.extract = self.extract.with_symbol_env(env);
+        self
+    }
+
+    /// Requires strict `new_2q < orig_2q` to accept a rewrite (recommended pre-routing).
+    pub fn with_require_strict_2q_reduction(mut self, strict: bool) -> Self {
+        self.require_strict_2q_reduction = strict;
         self
     }
 }
@@ -267,8 +275,13 @@ impl PauliNetworkPass {
             };
             let (new_2q, new_non_2q) = count_slice_2q_and_non_2q(cand_ops.iter());
 
-            // Hard ADR-0011 cost gate: strictly non-increasing 2Q count; on ties require strictly fewer non-2Q gates.
-            let accepted = new_2q < orig_2q || (new_2q == orig_2q && new_non_2q < orig_non_2q);
+            // Hard ADR-0011 cost gate: strictly non-increasing 2Q count; in pre-routing O3 mode require
+            // strict 2Q reduction to avoid scrambling 2Q interaction locality for 1Q-only savings.
+            let accepted = if self.config.require_strict_2q_reduction {
+                new_2q < orig_2q
+            } else {
+                new_2q < orig_2q || (new_2q == orig_2q && new_non_2q < orig_non_2q)
+            };
             if !accepted {
                 stats.gadgets_after += simp.gadgets_before;
                 stats.slices_rejected_by_cost += 1;
