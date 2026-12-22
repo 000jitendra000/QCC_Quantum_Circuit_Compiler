@@ -1,4 +1,4 @@
-name: Build abi3 Wheels
+name: Build abi3 Wheels & Publish
 
 on:
   pull_request:
@@ -12,6 +12,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: 'Upload built sdist/wheels to TestPyPI via OIDC Trusted Publishing'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -40,6 +46,21 @@ jobs:
         with:
           name: wheels-linux-${{ matrix.target }}
           path: crates/qcc-python/dist/*.whl
+
+  sdist:
+    name: Source Distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/qcc-python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist-qcc-py
+          path: crates/qcc-python/dist/*.tar.gz
 
   macos:
     name: macOS (${{ matrix.target }})
@@ -81,7 +102,7 @@ jobs:
 
   smoke-test:
     name: Clean-Room Blank-venv Smoke (${{ matrix.artifact }})
-    needs: [linux, macos, windows]
+    needs: [linux, macos, windows, sdist]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -116,3 +137,56 @@ jobs:
           RUSTUP_HOME: /nonexistent-rustup-home
           QCC_WHEEL_DIR: target/wheels
         run: python -m unittest crates/qcc-python/tests/test_wheel_smoke.py -v
+
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC Trusted Publishing)
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true
+    needs: [linux, macos, windows, sdist, smoke-test]
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/qcc-py
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'wheels-*'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist-qcc-py
+          path: dist
+      - name: Publish to TestPyPI via OIDC (no API tokens)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          attestations: true
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows, sdist, smoke-test]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/qcc-py
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'wheels-*'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist-qcc-py
+          path: dist
+      - name: Publish to PyPI via OIDC (no API tokens)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          attestations: true

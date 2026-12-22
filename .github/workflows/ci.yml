@@ -34,11 +34,20 @@ jobs:
       - name: Cargo format check
         run: cargo fmt --check
 
-      - name: Cargo Clippy linter
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Cargo Clippy linter (feature matrix)
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --manifest-path crates/qcc-ftqc/Cargo.toml -- -D warnings
+          cargo clippy --all-targets --manifest-path crates/qcc-ftqc/Cargo.toml --all-features -- -D warnings
 
-      - name: Cargo test suite
-        run: cargo test
+      - name: Cargo test suite (default + no-default-features + qcc-ftqc)
+        run: |
+          cargo test
+          cargo test --no-default-features --test routing --test compiler_end_to_end
+          cargo test --manifest-path crates/qcc-ftqc/Cargo.toml
+          cargo test --manifest-path crates/qcc-ftqc/Cargo.toml --features experimental-qldpc
         env:
           CI: "true"
 
