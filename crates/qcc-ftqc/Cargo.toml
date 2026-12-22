@@ -2,7 +2,7 @@
 
 [package]
 name = "qcc-ftqc"
-version = "0.9.5"
+version = "0.9.8"
 edition = "2021"
 description = "Isolated fault-tolerant quantum computing (FTQC) compilation and resource estimation crate for QCC"
 license = "MIT"

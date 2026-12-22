@@ -21,8 +21,21 @@ against Qiskit via the independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v0.9.5`** (`qcc 0.9.5` Rust crate & CLI + isolated `qcc-capi 0.9.5` C99 ABI + isolated `qcc-py 0.9.5` PyO3/Qiskit plugin + isolated `qcc-ftqc 0.9.5` FTQC crate — Stage `V4-S08` complete)
-- **What's New in `v0.9.5` (Roadmap v4.0 Stage `V4-S08`, Phases 128–133, [`ADR-0015`](./docs/decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md))**:
+- **Current Release**: **`v0.9.8`** (`qcc 0.9.8` Rust crate & CLI + isolated `qcc-capi 0.9.8` C99 ABI + isolated `qcc-py 0.9.8` PyO3/Qiskit plugin + isolated `qcc-ftqc 0.9.8` FTQC crate — Stage `V4-S09` complete)
+- **What's New in `v0.9.8` (Roadmap v4.0 Stage `V4-S09`, Phases 134–139, [`ADR-0016`](./docs/decisions/ADR-0016-fuzzing-pgo-benchmarking.md))**:
+  - **12,892-Iteration Deterministic Fuzzing Suite ([`v4_s09_fuzz_report.md`](./docs/benchmarks/v4_s09_fuzz_report.md))**: Differential `O0–O3` vs. Qiskit `2.6.2` fuzzer + Zeller–Hildebrandt `ddmin` shrinker (`tests/fuzz/qdiff_runner.py`), 10-relation `MorphQ` metamorphic mutator covering `>16q` `StabilizerState` (`tests/fuzz/morphq_mutator.py`, `--ci-smoke`), dynamic CFG/MCMR/QIR 2.0 fuzzer (`tests/fuzz/dynamic_fuzzer.py`), pure-Rust KAK `U(4)` (`2,400` cases), `fuzz_lexer`/`fuzz_parser` (`8,000` cases), and C99 ASan/UBSan/LSan fuzzing (`2,000` cases) — **`0` crashes/leaks/UB, `11/11` fault injections caught**.
+  - **`127q`/`156q` Hotspot Speedups & CI PGO Guide ([`v4_s09_profile_and_pgo.md`](./docs/benchmarks/v4_s09_profile_and_pgo.md))**: Zero-dep bench-local counting allocator (`benches/v4_s09_profile.rs`), cached KAK synthesis targets, reused SABRE SWAP buffers (**`-93.3%` reallocs** on `156q`), and 3 non-local convexity fixes — **`-14.4%` to `-23.0%` wall time**, up to **`-594 MB`** allocated bytes, byte-identical SHA-256 parity across all 6/6 configs, plus a ready-to-run 4-step CI PGO recipe (`llvm-profdata` absent offline).
+  - **Zero-`rz` Heron `CZ+SX` SWAP & Default Fast-Fail `VF2Layout`**: Exact identity `((SX ⊗ SX) · CZ)^3 · e^{+i3π/2} = SWAP` cuts Heron `hh133_routed_ising_200` `rz` gates by **`~93%`** (`6,472 → 437`) and depth by **`-42.5%` to `-44.2%`**; fast-fail `VF2Layout` (default ON at `O2`/`O3`, `Option<bool>` override via `--[no-]vf2-layout` / `use_vf2_layout`) achieves **`0` SWAPs** on `mapped_random_9q_grid3x3`; batched disjoint swaps in `CommutationReorderPass` cut `hh27 O3` `-56.0%`, `hh65 O3` `-57.4%`, and `hh127 O3` `-40.4%`.
+  - **Local `Benchpress`-Style & `MQT` 4-Level Benchmark Summary (`46` Comparisons, `N = 3`, [`v4_s09_benchmark_report.md`](./docs/benchmarks/v4_s09_benchmark_report.md))**:
+
+| Scope | Comps | `2Q` (`W / T / L`) | `Depth` (`W / T / L`) | `median_ms` (`W / T / L`) | Legal | `SV` (`≤ 10q`) | Peak HWM |
+|---|---:|---:|---:|---:|---|---|---:|
+| Suite 1 (`≤ 10q`, `O2`/`O3`) | 30 | `0 / 19 / 11` | `5 / 11 / 14` | **`26 / 0 / 4`** | 30/30 | 30/30 (`≤ 1.49e-15`) | 123.2 MB |
+| Suite 2 (`27q–156q`, `O2`/`O3`) | 16 | `2 / 4 / 10` | `3 / 4 / 9` | **`11 / 0 / 5`** | 16/16 | N/A (`>10q`) | 255.2 MB |
+| **Combined Total** | **46** | **`2 / 23 / 21`** | **`8 / 15 / 23`** | **`37 / 0 / 9`** | **46/46** | **30/30 PASS** | **255.2 MB** |
+
+  - *Disclosures*: Upstream `benchpress`/`mqt.bench` are absent offline; QCC enforces strict Heron `0 < θ ≤ π/2` (`0` OOD `rzz` vs. Qiskit `9–71`). Pre-`1.0.0` triage confirms **`0` P0/P1** correctness, safety, memory-leak, or legality blockers remain.
+- **Previously Shipped in `v0.9.5` (Roadmap v4.0 Stage `V4-S08`, Phases 128–133, [`ADR-0015`](./docs/decisions/ADR-0015-ftqc-lattice-surgery-qldpc.md))**:
   - **Strict One-Way Isolation (`crates/qcc-ftqc/`)**: Standalone `[workspace]` (`qcc-ftqc -> qcc`, never reverse), `0` `unsafe`, zero new external crates (reuses the offline cache), leaving root `qcc` 100% pure Rust.
   - **Summary Table**:
 

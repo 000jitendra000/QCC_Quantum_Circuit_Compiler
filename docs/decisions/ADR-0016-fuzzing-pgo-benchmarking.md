@@ -1,6 +1,6 @@
 # ADR-0016: Differential/Metamorphic Fuzzing, Offline Profiling/PGO & RAM-Bounded Benchmarking
 
-- **Status**: Accepted (Stage `V4-S09`, `v0.9.8` — Phase 134 contract frozen; Phases 135–139 scheduled)
+- **Status**: Accepted & Implemented (`v0.9.8`, Stage `V4-S09`, Phases `134–139` complete)
 - **Date**: 2026-12-21
 - **Deciders**: QCC Core Engineering
 - **Extends**: Verification rigor of `ADR-0003`/`ADR-0004` (independent oracle) and `ADR-0001` (clean ancillas) across Stages `V4-S01`..`V4-S08` (`v0.9.5`).
@@ -52,3 +52,26 @@ Zero new external Cargo crates and zero `pip install` operations are permitted i
 - Complete transparency on offline tool availability eliminates unverified or fabricated claims.
 - Every failing case discovered during fuzzing leaves a minimal, replayable `.qasm` regression fixture.
 - Root `Cargo.toml` / `src/` stay 100% pure safe Rust (`0` `unsafe`, zero Python/Qiskit/FTQC dependencies).
+
+---
+
+## 4. Verified `v0.9.8` Empirical Results & Pre-`1.0.0` Triage
+
+- **Phase 136 Combined Deterministic Fuzz Campaign (`12,892` iterations, [`v4_s09_fuzz_report.md`](../benchmarks/v4_s09_fuzz_report.md))**:
+  - `fuzz_lexer` (`4,000` + `14` edge), `fuzz_parser` (`4,000` + `19` edge), `fuzz_kak_and_capi` (`2,400`: `CX=1.555e-15`, `CZ=1.888e-15`, `RZZ=1.887e-15`), `fuzz_capi.c` ASan/UBSan/LSan (`2,000`: `242` compiles / `1,758` clean rejections), `qdiff_runner.py` (`192` across `O0–O3` vs. Qiskit `2.6.2`, `worst_err=3.944e-12`, `anc=0.0`), `morphq_mutator.py` (`200`, incl. `20` `>16q` `StabilizerState`), and `dynamic_fuzzer.py` (`100`, `min(1-TVD)=0.9141`).
+  - **Result**: `0` crashes, `0` leaks, `0` UB, `0` silent miscompilations, and **`11/11` adversarial fault injections caught** (`4/4` `qdiff`, `4/4` `morphq`, `3/3` `dynamic`).
+- **Phase 137 `127q`/`156q` Profiling & Top-3 Hotspot Optimizations ([`v4_s09_profile_and_pgo.md`](../benchmarks/v4_s09_profile_and_pgo.md))**:
+  - **`-14.4%` to `-23.0%`** end-to-end wall-time reduction (`heavy_hex_127 O2 t=1: 756.08 → 644.01 ms`, `O2 t=4: 735.92 → 609.45 ms`, `O3 t=1: 1,641.44 → 1,404.35 ms`; `heavy_hex_156_frac O2 t=1: 14,728.38 → 11,347.92 ms`, `O2 t=4: 14,077.04 → 11,130.89 ms`).
+  - Up to **`-594 MB` (`-16.9%`)** total bytes allocated (`156q O2`: `3.53 GB → 2.93 GB`; KAK stage alone `-673 MB`, `-30.3%`; SABRE reallocs `19,137 → 1,275`, `-93.3%`).
+  - Discovered and fixed **3 latent convexity bugs** in pre-mutation `individual_replacements` batching across `pauli_network.rs`, `phase_polynomial.rs`, and `zx_simplify.rs`.
+  - **Byte-identical OpenQASM 3 SHA-256 parity** preserved across all 6/6 E2E configs (`baseline`, `after`, and `-C target-cpu=native`).
+  - **Offline PGO Status**: **Unmeasured offline** (`llvm-profdata` / `llvm-tools-preview` absent); ready-to-run 4-step CI PGO recipe published in `v4_s09_profile_and_pgo.md`.
+- **Phase 138 `Benchpress`-Style & `MQT` 4-Level Benchmark Suite (`46` Comparisons, `N = 3`, [`v4_s09_benchmark_report.md`](../benchmarks/v4_s09_benchmark_report.md))**:
+  - **Aggregate W/T/L (`QCC` vs. `Qiskit 2.6.2`, lower is better)**:
+    - `2Q`: **`2 / 23 / 21`** (`Suite 1`: `0/19/11`, `Suite 2`: `2/4/10`)
+    - `Depth`: **`8 / 15 / 23`** (`Suite 1`: `5/11/14`, `Suite 2`: `3/4/9`)
+    - `median_ms`: **`37 / 0 / 9`** (`Suite 1`: **`26/0/4`**, `Suite 2`: **`11/0/5`**)
+  - **Legality & Accuracy**: **`46/46` legal**, **`30/30` small-width `Statevector` PASS** (`worst_err = 1.49e-15`, `ancilla_leak = 0.0`), peak HWM **`255.2 MB`** (`< 3.4%` of `7.5 GiB`).
+  - **Heron Fractional Strictness**: **`0`** out-of-domain `rzz` gates across every QCC workload vs. Qiskit **`9–71`** OOD `rzz` gates (`alg_qaoa_5q_heron`: `9`, `hh133_routed_ising_200`: `71/70`, `hh156_routed_ising_200`: `63/48`).
+  - **Diagnostic Fixes & Final Surgical Tweaks**: Zero-`rz` Heron `((SX ⊗ SX) · CZ)^3 · e^{+i3π/2} = SWAP` cut `hh133_routed_ising_200` `rz` gates by **`~93%`** (`6,472 → 437`) and Heron depth by **`-42.5%` to `-44.2%`**; fast-fail `VF2Layout` enabled by default at `O2`/`O3` achieved **`0` SWAPs** on `mapped_random_9q_grid3x3` (beating Qiskit `O3` depth `26` vs. `27`); batched disjoint swaps in `CommutationReorderPass` cut `hh27 O3` by `-56.0%`, `hh65 O3` by `-57.4%`, and `hh127 O3` by `-40.4%` (`2,529.61 → 1,506.51 ms`).
+  - **Honest Trade-offs & Pre-`1.0.0` Triage**: **`0` P0/P1** correctness, safety, memory-leak, or legality blockers remain across `V4-S01`–`V4-S09`. Post-`1.0.0` tracked items: (a) depth-blind Eagle/Heron `D_2Q` gap; (b) `B=1` vs. Qiskit internal multi-trial SABRE compute budget; (c) disjoint-swap batching trade-off (`hh65 O3` `2Q`: `6,245 → 6,442` vs. Qiskit `6,381`; `hamiltonian_pauli_3q`: `CX 12→6` → `12→10`, `err = 1.11e-15`); (d) observed Qiskit run-to-run variance on `hh127` (`O2`: `771.05 → 843.65 ms`, `O3`: `1,013.16 → 1,407.89 ms`); (e) offline-absent tools (`llvm-profdata`, `cargo-fuzz`, `perf`, `hyperfine`, `benchpress`, `mqt.bench`, `cmake`, `cbindgen`, `qir-runner`).

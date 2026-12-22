@@ -328,6 +328,129 @@ def _validate_compiled_metadata(compiled: object, num_logical: int) -> tuple[boo
     return True, "ok"
 
 
+def _build_clifford_handling_kak_gauge(
+    num_qubits: int,
+    physical_ops: list[tuple[str, list[int], list[float]]],
+) -> Clifford:
+    """Builds an exact Qiskit `Clifford` from `physical_ops`.
+
+    Falls back to per-pair 2-qubit `Clifford.from_operator` coalescing when KAK
+    local-factor gauge freedom emits exact-Clifford 2Q blocks whose intermediate
+    `rz(alpha)` / `rz(3pi - alpha)` angles cancel across a `cx`/`cz` entangler.
+    Still fails closed if any gate or coalesced 2Q block is genuinely non-Clifford.
+    """
+    phys_qc = _build_qiskit_from_qcc_ops(num_qubits, physical_ops)
+    try:
+        return Clifford(phys_qc)
+    except Exception:
+        pass
+
+    from qiskit.quantum_info import Operator
+
+    def _is_non_clifford_rz(name: str, params: list[float]) -> bool:
+        if name != "rz" or not params:
+            return False
+        k = params[0] / (math.pi / 2.0)
+        return abs(k - round(k)) > 1e-9
+
+    def _is_clifford_1q(name: str, params: list[float]) -> bool:
+        return not _is_non_clifford_rz(name, params)
+
+    def _apply_clifford_seq(
+        cliff: Clifford, q: int, ops: list[tuple[str, list[int], list[float]]]
+    ) -> Clifford:
+        if not ops:
+            return cliff
+        qc1 = QuantumCircuit(1)
+        for nm, _, ps in ops:
+            qd._apply_qcc_op(qc1, nm, [0], ps)
+        return cliff.compose(Clifford.from_operator(Operator(qc1)), qargs=[q])
+
+    cliff = Clifford(QuantumCircuit(num_qubits))
+    consumed = [False] * len(physical_ops)
+    pending_1q: dict[int, list[tuple[str, list[int], list[float]]]] = {}
+
+    for idx, (name, qubits, params) in enumerate(physical_ops):
+        if consumed[idx]:
+            continue
+        if len(qubits) == 1:
+            pending_1q.setdefault(qubits[0], []).append((name, qubits, params))
+            continue
+        if len(qubits) != 2:
+            for q in qubits:
+                cliff = _apply_clifford_seq(cliff, q, pending_1q.pop(q, []))
+            qcg = QuantumCircuit(len(qubits))
+            qd._apply_qcc_op(qcg, name, list(range(len(qubits))), params)
+            cliff = cliff.compose(Clifford(qcg), qargs=qubits)
+            continue
+
+        a, b = sorted(qubits)
+        # Check if either wire has a pending non-Clifford `rz` entering this 2Q gate.
+        has_nc_pre = any(
+            not _is_clifford_1q(nm, ps)
+            for q in (a, b)
+            for nm, _, ps in pending_1q.get(q, [])
+        )
+        if not has_nc_pre:
+            # Pure Clifford 2Q gate with Clifford 1Q predecessors!
+            cliff = _apply_clifford_seq(cliff, a, pending_1q.pop(a, []))
+            cliff = _apply_clifford_seq(cliff, b, pending_1q.pop(b, []))
+            qc2 = QuantumCircuit(2)
+            qd._apply_qcc_op(qc2, name, [0 if q == a else 1 for q in qubits], params)
+            cliff = cliff.compose(Clifford(qc2), qargs=[a, b])
+            continue
+
+        # Coalesce maximal contiguous KAK 2Q block on {a, b} starting with the
+        # non-Clifford `rz` suffix on each wire and ending right after the matching
+        # closing non-Clifford `rz` on each wire.
+        blk_ops: list[tuple[str, list[int], list[float]]] = []
+        for q in (a, b):
+            seq = pending_1q.pop(q, [])
+            first_nc = next(
+                (k for k, (nm, _, ps) in enumerate(seq) if not _is_clifford_1q(nm, ps)),
+                None,
+            )
+            if first_nc is None:
+                cliff = _apply_clifford_seq(cliff, q, seq)
+            else:
+                cliff = _apply_clifford_seq(cliff, q, seq[:first_nc])
+                blk_ops.extend(seq[first_nc:])
+        blk_ops.append((name, qubits, params))
+
+        # Look ahead on {a, b} to absorb closing 1Q ops (including matching gauge rz)
+        # and any chained entanglers on the exact same pair {a, b}.
+        blocked = {a: False, b: False}
+        j = idx + 1
+        while j < len(physical_ops) and not (blocked[a] and blocked[b]):
+            nm_j, qs_j, ps_j = physical_ops[j]
+            if len(qs_j) == 1:
+                qj = qs_j[0]
+                if qj in (a, b) and not blocked[qj]:
+                    blk_ops.append((nm_j, qs_j, ps_j))
+                    consumed[j] = True
+                    if not _is_clifford_1q(nm_j, ps_j):
+                        # Only stop scanning qj after absorbing its closing non-Clifford rz.
+                        blocked[qj] = True
+            elif len(qs_j) == 2 and sorted(qs_j) == [a, b] and not blocked[a] and not blocked[b]:
+                blk_ops.append((nm_j, qs_j, ps_j))
+                consumed[j] = True
+            else:
+                for qj in qs_j:
+                    if qj in (a, b):
+                        blocked[qj] = True
+            j += 1
+
+        sub = QuantumCircuit(2)
+        for nm, qs, ps in blk_ops:
+            qd._apply_qcc_op(sub, nm, [0 if q == a else 1 for q in qs], ps)
+        cliff = cliff.compose(Clifford.from_operator(Operator(sub)), qargs=[a, b])
+
+    for q in sorted(pending_1q.keys()):
+        cliff = _apply_clifford_seq(cliff, q, pending_1q[q])
+
+    return cliff
+
+
 def verify_clifford_physical_stabilizer(
     ref_qasm: str,
     physical_ops: list[tuple[str, list[int], list[float]]],
@@ -345,12 +468,11 @@ def verify_clifford_physical_stabilizer(
        when `num_logical == num_physical` or via physical tableau evolution.
     """
     ref_qc = qasm3.loads(ref_qasm)
-    phys_qc = _build_qiskit_from_qcc_ops(num_physical, physical_ops)
 
     # Check |0...0> evolution + ADR-0001 clean ancillas.
     try:
         ref_cliff = Clifford(ref_qc)
-        phys_cliff = Clifford(phys_qc)
+        phys_cliff = _build_clifford_handling_kak_gauge(num_physical, physical_ops)
     except Exception as exc:
         return False, f"non-Clifford operation in StabilizerState oracle: {exc}"
 
@@ -631,9 +753,14 @@ def run_single_large_check(
         if not ok:
             return False, why
         # Fast physical StabilizerState check on |0...0> (and active qubits restored identically).
-        phys_qc = _build_qiskit_from_qcc_ops(r_m.num_physical_qubits, list(r_m.physical_ops))
         st_id = StabilizerState(QuantumCircuit(r_m.num_physical_qubits))
-        st_out = StabilizerState(phys_qc)
+        try:
+            phys_cliff = _build_clifford_handling_kak_gauge(
+                r_m.num_physical_qubits, list(r_m.physical_ops)
+            )
+            st_out = StabilizerState(phys_cliff)
+        except Exception as exc:
+            return False, f"MR9 >16q non-Clifford operation in StabilizerState oracle: {exc}"
         if not st_id.equiv(st_out):
             return False, "MR9 >16q mirror Clifford failed StabilizerState |0...0> equivalence"
         return True, "ok"

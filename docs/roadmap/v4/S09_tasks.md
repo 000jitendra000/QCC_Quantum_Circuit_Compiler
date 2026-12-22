@@ -464,3 +464,16 @@
   - `V4-S09.P139.T06.C02`: Annotated tag `v0.9.8` points to release commit.
   - `V4-S09.P139.T06.C03`: Accurate release commit & tag messages.
   - `V4-S09.P139.T06.C04`: No unrequested `git push`.
+
+---
+
+## Stage `V4-S09` Completion Ledger (`v0.9.8` — Completed Locally)
+
+| Phase | Commit | Key Deliverable | Status |
+|---|---|---|---|
+| **P134** | `c2894db` | `ADR-0016`, `S09_tasks.md` (`36`/`144`), differential `qdiff_runner.py` (`O0–O3` vs. Qiskit `2.6.2`) & `ddmin` shrinker | **Completed** |
+| **P135** | `d2ddfa1` | `MorphQ` 10-relation metamorphic mutator (incl. `>16q` `StabilizerState`) & 200-iter `--ci-smoke` gate | **Completed** |
+| **P136** | `a541473` | `dynamic_fuzzer.py`, KAK 4×4, `fuzz_lexer`/`fuzz_parser` & C99 ASan/UBSan (`12,892` iters, `11/11` faults caught) | **Completed** |
+| **P137** | `9e04872` | `benches/v4_s09_profile.rs`, top-3 hotspot fixes (`-14.4%` to `-23.0%`), 3 non-local convexity fixes & CI PGO recipe | **Completed** |
+| **P138** | `4954745` | `s09_suite.py` (`46` comps), `O3` loop/strict-2Q fixes, zero-`rz` Heron `CZ+SX` SWAP, default fast-fail `VF2Layout` & batched `CommutationReorderPass` | **Completed** |
+| **P139** | `tag: v0.9.8` | Pre-`1.0.0` triage (`0` P0/P1 blockers), 4-workspace bump to `0.9.8`, docs refresh & 4-Crate Tier 2 Release Gate | **Completed** |

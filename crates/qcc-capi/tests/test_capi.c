@@ -8,7 +8,7 @@
 static void test_version_and_null_safety(void) {
     char *ver = qcc_version();
     assert(ver != NULL);
-    assert(strcmp(ver, "0.9.5") == 0);
+    assert(strcmp(ver, "0.9.8") == 0);
     qcc_string_free(ver);
 
     qcc_string_free(NULL);

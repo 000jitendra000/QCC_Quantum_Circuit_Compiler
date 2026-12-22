@@ -4,8 +4,8 @@
 Project: QCC
 Repository: QCC_Quantum_Circuit_Compiler
 Historical Checkpoint: Phase 59 (Integrated Compilation Pipeline — Phases 1–59 Complete)
-Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S08 Phases 86–133 Complete -> v0.9.5; v3.1 Phases 60–85 Complete)
-Active Next Task: Stage V4-S08 (v0.9.5) Released Locally — Ready for Review / Stage V4-S09 JIT Expansion
+Active Roadmap: Roadmap v4.0 (Stages V4-S01..V4-S09 Phases 86–139 Complete -> v0.9.8; v3.1 Phases 60–85 Complete)
+Active Next Task: Stage V4-S09 (v0.9.8) Released Locally — Ready for Review / Stage V4-S10 JIT Expansion
 ```
 
 ## Current Checkpoint
@@ -20,8 +20,8 @@ Active Next Task: Stage V4-S08 (v0.9.5) Released Locally — Ready for Review / 
   - **Milestone M12 — Integrated Upgrade Acceptance (Phase 85 Complete & Accepted 2026-11-13)**
 - **Skipped Milestones**:
   - **Milestone M11 — Bounded Hardware Profiles (Phases 82–84)**: Explicitly SKIPPED per project governance decision.
-- **Active Next Action**: **Stage `V4-S08` (`v0.9.5`) Complete & Verified Locally**
-- **Latest Accepted Checkpoint**: **Phase 133 (`v0.9.5`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S08` `Phases 86–133` complete; Milestone M11 skipped).
+- **Active Next Action**: **Stage `V4-S09` (`v0.9.8`) Complete & Verified Locally**
+- **Latest Accepted Checkpoint**: **Phase 139 (`v0.9.8`)** (`Phases 60–81`, `Phase 85`, `WP0–WP14`, and Roadmap v4.0 Stages `V4-S01`..`V4-S09` `Phases 86–139` complete; Milestone M11 skipped).
 
 ---
 
@@ -1490,3 +1490,29 @@ Active Next Task: Stage V4-S08 (v0.9.5) Released Locally — Ready for Review / 
 
 
 
+
+---
+
+## Roadmap v4.0 — Stage `V4-S09` (`Phases 134–139`, Release `v0.9.8`)
+
+- **Completion Date**: 2026-12-22
+- **Status**: Completed & Verified Locally (Annotated tag `v0.9.8`)
+- **Commit Ledger**:
+  - **Phase 134 (`c2894db`)**: `ADR-0016` (`docs/decisions/ADR-0016-fuzzing-pgo-benchmarking.md`), `docs/roadmap/v4/S09_tasks.md` (`36` tasks / `144` checks), differential `tests/fuzz/qdiff_runner.py` (`O0–O3` vs. Qiskit `2.6.2`) & Zeller–Hildebrandt `ddmin` shrinker
+  - **Phase 135 (`d2ddfa1`)**: `MorphQ` 10-relation metamorphic mutator (`tests/fuzz/morphq_mutator.py`, incl. `>16q` `StabilizerState`) & 200-iteration `--ci-smoke` gate
+  - **Phase 136 (`a541473`)**: `tests/fuzz/dynamic_fuzzer.py`, pure-Rust KAK `U(4)` (`tests/fuzz_kak_and_capi.rs`), `fuzz_lexer`/`fuzz_parser` & C99 ASan/UBSan (`crates/qcc-capi/tests/fuzz_capi.c`) — **`12,892` combined deterministic iterations**, `0` crashes/leaks/UB, `11/11` fault injections caught
+  - **Phase 137 (`9e04872`)**: `benches/v4_s09_profile.rs` zero-dep bench-local counting `GlobalAlloc`, top-3 hotspot fixes (`-14.4%` to `-23.0%` wall time, up to `-594 MB` allocated bytes, `-93.3%` SABRE reallocs on `156q`), 3 non-local convexity fixes (`pauli_network.rs`, `phase_polynomial.rs`, `zx_simplify.rs`), byte-identical OpenQASM 3 SHA-256 parity across 6/6 E2E configs & CI PGO recipe (explicitly unmeasured offline)
+  - **Phase 138 (`4954745`)**: `tools/independent_oracle/benchmarks/s09_suite.py` (`46` matched comparisons, `N=3`), `O3` reorder-loop convergence + strict pre-routing `2Q` guard, zero-`rz` Heron `((SX ⊗ SX) · CZ)^3 · e^{+i3π/2} = SWAP` (`~93%` `rz` reduction on `hh133_routed_ising_200`), fast-fail `VF2Layout` enabled by default at `O2`/`O3` (`0` SWAPs on `mapped_random_9q_grid3x3`), and batched disjoint swaps in `CommutationReorderPass` (`hh27 O3`: `-56.0%`, `hh65 O3`: `-57.4%`, `hh127 O3`: `-40.4%`)
+  - **Phase 139 (`v0.9.8`)**: Pre-`1.0.0` triage (`0` P0/P1 blockers), 4-workspace bump to `0.9.8`, offline release rebuilds (`qcc`, `qcc-capi`, `qcc-ftqc` default + `experimental-qldpc`, `qcc-py-0.9.8`), KAK 2Q-block `Clifford.from_operator` coalescing fix in `tests/fuzz/morphq_mutator.py` (discovered by `--seed 139` iteration `196`), docs refresh (`ADR-0016`, `README.md`, `S09_tasks.md`, `progress.md`), 4-Crate Tier 2 Release Gate, local commit & annotated tag `v0.9.8`
+- **4-Crate Tier 2 Release Gate Evidence (All 11 Checks Passed)**:
+  - `cargo fmt --check` & `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init` (root, `qcc-python`, `qcc-capi`, `qcc-ftqc` default + `--all-features`), `cargo check --offline --no-default-features`, and `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps` (root, `qcc-ftqc` default + `--features experimental-qldpc`): **PASS** (zero warnings/errors)
+  - `cargo tree --offline` isolation audit: root `qcc` has zero `qcc-ftqc`/`qcc-python`/`qcc-capi`/`pyo3`; `qcc-ftqc` depends one-way on `qcc` only
+  - Rust tests: root **`1,805 passed / 0 failed / 0 ignored`** (`56` entries, incl. `fuzz_kak_and_capi` `1/1`); `qcc-capi` **`5 passed / 0 failed / 0 ignored`**; `qcc-ftqc` default **`21 passed / 0 failed / 0 ignored`** (`0` experimental); `qcc-ftqc --features experimental-qldpc` **`25 passed / 0 failed / 0 ignored`**
+  - C99 ASan/UBSan/LSan (`test_capi.c`), `examples/c_api/` (`test` + `test-shared` + `clean`), and `test_ctypes_smoke.py` (`2/2`): **PASS**
+  - `pytest crates/qcc-python/tests/ -v`: **`27 passed`** (`11.48s`)
+  - 4 independent oracles + `test_s09_benchmark_smoke.py`: **`20 / 20 passed`** (`78.684s`)
+  - Fuzz unit suites (`test_qdiff_runner.py`, `test_morphq_mutator.py`, `test_dynamic_fuzzer.py`): **`9 / 9 passed`** (`16.743s`)
+  - `tests/fuzz/morphq_mutator.py --seed 139 --iterations 200`: **`200 / 200 passed`** (`large_passed = 20/20`, `worst_small_err = 3.542e-11`, `2.78s`; caught & fixed oracle-side gate-by-gate `Clifford(phys_qc)` limitation on KAK `1-CX` local-factor gauge angles)
+  - `ci_check.py --stage core`: **PASS** (`5` fixtures, `10/10` canonical, corpus regen `f865990ea401f717...`)
+  - `ci_check.py --stage campaign --benchmark-trials 2`: **PASS** (`1,080` corpus: `836` exhaustive / `244` sampled; `40/40` fault injections; `72` benchmark records)
+  - Non-comment `unsafe` scan (`src/`, `crates/qcc-python/src/`, `crates/qcc-ftqc/src/`): **0 matches (`ZERO_UNSAFE_CODE`)**; `./target/release/qcc --version`: **`qcc 0.9.8`**; `ctypes qcc_version()`: **`0.9.8`**; root `Cargo.toml`: pure Rust (`ROOT_PURE_RUST_OK`)
