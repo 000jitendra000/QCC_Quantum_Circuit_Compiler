@@ -1,0 +1,103 @@
+name: External QIR 2.0 & PGO Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      qir_shots:
+        description: 'Shot count per circuit for qir-runner verification'
+        required: false
+        default: '200'
+        type: string
+      pgo_runs:
+        description: 'Outer benchmark runs per binary (after 1 warmup)'
+        required: false
+        default: '3'
+        type: string
+      run_pgo:
+        description: 'Run the real llvm-tools-preview PGO benchmark job'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  qir-llvm-verify:
+    name: Real LLVM (llvm-as) & qir-runner QIR 2.0 Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install LLVM (llvm-as) and qir-runner
+        run: |
+          sudo apt-get update
+          if sudo apt-get install -y --no-install-recommends llvm-20; then
+            echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+          else
+            sudo apt-get install -y --no-install-recommends llvm
+          fi
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "qirrunner>=0.9.7"
+
+      - name: Log installed external tool versions
+        run: |
+          llvm-as --version
+          command -v qir-runner
+          qir-runner --help || true
+
+      - name: Build release qcc binary
+        run: cargo build --release
+
+      - name: Run external llvm-as + qir-runner QIR 2.0 matrix
+        env:
+          QIR_SHOTS: ${{ inputs.qir_shots || '200' }}
+        run: |
+          python3 tools/independent_oracle/verify_qir_external.py \
+            --qcc-bin target/release/qcc \
+            --out-dir target/external_qir_verify \
+            --shots "$QIR_SHOTS" \
+            --rng-seed 42
+
+      - name: Upload QIR external verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-qir-verify
+          path: target/external_qir_verify/
+          if-no-files-found: warn
+
+  pgo-benchmark:
+    name: Real LLVM PGO Benchmark (v4_s09_profile)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_pgo != false }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run baseline vs. PGO benchmark comparison
+        env:
+          PGO_RUNS: ${{ inputs.pgo_runs || '3' }}
+        run: |
+          bash tools/benchmarks/run_pgo_ci.sh target/external_pgo_report "$PGO_RUNS"
+
+      - name: Upload PGO benchmark report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-pgo-report
+          path: target/external_pgo_report/
+          if-no-files-found: warn
