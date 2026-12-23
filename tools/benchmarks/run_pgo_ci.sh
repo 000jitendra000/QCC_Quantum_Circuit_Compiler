@@ -37,21 +37,86 @@ echo "[pgo] host triple: $HOST_TRIPLE"
 echo "[pgo] llvm-profdata: $LLVM_PROFDATA"
 echo "[pgo] out_dir: $OUT_DIR | outer_runs: $OUTER_RUNS"
 
-find_bench_bin() {
+build_and_resolve_bench_bin() {
   local target_dir="$1"
+  local stderr_log="${2:-}"
+  local rustflags="${3:-}"
+  local json_log
+  json_log="$(mktemp "${TMPDIR:-/tmp}/qcc_cargo_json.XXXXXX")"
+
+  local rc=0
+  if [[ -n "$stderr_log" ]]; then
+    if [[ -n "$rustflags" ]]; then
+      CARGO_TARGET_DIR="$target_dir" RUSTFLAGS="$rustflags" \
+        cargo bench --bench v4_s09_profile --target "$HOST_TRIPLE" --no-run --message-format=json-render-diagnostics \
+        > "$json_log" 2> "$stderr_log" || rc=$?
+    else
+      CARGO_TARGET_DIR="$target_dir" \
+        cargo bench --bench v4_s09_profile --target "$HOST_TRIPLE" --no-run --message-format=json-render-diagnostics \
+        > "$json_log" 2> "$stderr_log" || rc=$?
+    fi
+    cat "$stderr_log" >&2
+  else
+    if [[ -n "$rustflags" ]]; then
+      CARGO_TARGET_DIR="$target_dir" RUSTFLAGS="$rustflags" \
+        cargo bench --bench v4_s09_profile --target "$HOST_TRIPLE" --no-run --message-format=json-render-diagnostics \
+        > "$json_log" || rc=$?
+    else
+      CARGO_TARGET_DIR="$target_dir" \
+        cargo bench --bench v4_s09_profile --target "$HOST_TRIPLE" --no-run --message-format=json-render-diagnostics \
+        > "$json_log" || rc=$?
+    fi
+  fi
+
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f "$json_log"
+    echo "ERROR: cargo bench --no-run failed with exit code $rc (target_dir=$target_dir)" >&2
+    exit "$rc"
+  fi
+
   local bin
-  bin="$(find "$target_dir/$HOST_TRIPLE/release/deps" -maxdepth 1 -type f -executable -name 'v4_s09_profile-*' ! -name '*.d' | sort | tail -n 1)"
-  if [[ -z "$bin" || ! -x "$bin" ]]; then
-    echo "ERROR: compiled v4_s09_profile binary not found under $target_dir/$HOST_TRIPLE/release/deps" >&2
+  bin="$(extract_bench_bin_from_json < "$json_log")"
+  rm -f "$json_log"
+
+  if [[ -z "$bin" ]]; then
+    echo "ERROR: could not find v4_s09_profile bench executable in cargo JSON output (target_dir=$target_dir)" >&2
     exit 1
   fi
+  if [[ ! -x "$bin" ]]; then
+    echo "ERROR: resolved v4_s09_profile bench executable is not executable: $bin" >&2
+    exit 1
+  fi
+  echo "[pgo] resolved v4_s09_profile binary: $bin" >&2
   echo "$bin"
+}
+
+extract_bench_bin_from_json() {
+  python3 -c '
+import json, sys
+exe = ""
+for line in sys.stdin:
+    line = line.strip()
+    if not line or not line.startswith("{"):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (
+        msg.get("reason") == "compiler-artifact"
+        and msg.get("target", {}).get("name") == "v4_s09_profile"
+        and "bench" in msg.get("target", {}).get("kind", [])
+        and msg.get("executable")
+    ):
+        exe = msg["executable"]
+if exe:
+    print(exe)
+'
 }
 
 # --- Step A: Baseline release benchmark build (uninstrumented) ---
 echo "[pgo] Step 1/4: Building baseline release benchmark (target=$HOST_TRIPLE)..."
-cargo bench --no-run --target "$HOST_TRIPLE" --target-dir target/pgo_base --bench v4_s09_profile
-BASE_BIN="$(find_bench_bin target/pgo_base)"
+BASE_BIN="$(build_and_resolve_bench_bin target/pgo_base)"
 BASE_BYTES="$(stat -c%s "$BASE_BIN")"
 echo "[pgo] baseline bin: $BASE_BIN (${BASE_BYTES} bytes)"
 
@@ -67,9 +132,7 @@ done
 echo "[pgo] Step 2/4: Building profile-generate benchmark..."
 rm -rf "$PGO_DATA_DIR"
 mkdir -p "$PGO_DATA_DIR"
-RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR" \
-  cargo bench --no-run --target "$HOST_TRIPLE" --target-dir target/pgo_gen --bench v4_s09_profile
-GEN_BIN="$(find_bench_bin target/pgo_gen)"
+GEN_BIN="$(build_and_resolve_bench_bin target/pgo_gen "" "-Cprofile-generate=$PGO_DATA_DIR")"
 echo "[pgo] Running training workload (pgo_train)..."
 "$GEN_BIN" --label pgo_train --out "$OUT_DIR/pgo_train.json" > "$OUT_DIR/pgo_train.log"
 
@@ -88,10 +151,7 @@ echo "[pgo] merged.profdata: ${MERGED_BYTES} bytes"
 
 # --- Step D: Profile-use build (do NOT silence missing-function warnings) ---
 echo "[pgo] Step 4/4: Building profile-use benchmark (warnings preserved)..."
-RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
-  cargo bench --no-run --target "$HOST_TRIPLE" --target-dir target/pgo_use --bench v4_s09_profile \
-  2> >(tee "$OUT_DIR/pgo_use_build_warnings.log" >&2)
-PGO_BIN="$(find_bench_bin target/pgo_use)"
+PGO_BIN="$(build_and_resolve_bench_bin target/pgo_use "$OUT_DIR/pgo_use_build_warnings.log" "-Cprofile-use=$PGO_DATA_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function")"
 PGO_BYTES="$(stat -c%s "$PGO_BIN")"
 echo "[pgo] pgo bin: $PGO_BIN (${PGO_BYTES} bytes)"
 
