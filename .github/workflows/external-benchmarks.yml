@@ -1,0 +1,115 @@
+name: External Benchmarks (MQT Bench & Benchpress)
+
+on:
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: 'Timed trials per compiler per circuit (after 1 warmup)'
+        required: false
+        default: '3'
+        type: string
+      run_mqt:
+        description: 'Run the real mqt-bench baseline job'
+        required: false
+        default: true
+        type: boolean
+      run_benchpress:
+        description: 'Run the curated Qiskit/benchpress baseline job'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  mqt-bench:
+    name: MQT Bench Baseline (QCC v1.0.0 vs Qiskit)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_mqt != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies & build qcc-py release extension
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "mqt-bench>=2.3.0" "qiskit>=2.1.0" qiskit-qasm3-import "maturin>=1.0,<2.0"
+          VIRTUAL_ENV="$(pwd)/.venv" .venv/bin/maturin develop --release --manifest-path crates/qcc-python/Cargo.toml
+
+      - name: Log installed versions
+        run: |
+          .venv/bin/python3 -c "import qiskit, mqt.bench, importlib.metadata as m; print('qiskit=', qiskit.__version__, 'mqt-bench=', getattr(mqt.bench, '__version__', 'unknown'), 'qcc-py=', m.version('qcc-py'))"
+
+      - name: Run mqt-bench baseline suite
+        env:
+          TRIALS: ${{ inputs.trials || '3' }}
+        run: |
+          .venv/bin/python3 tools/benchmarks/run_external_benchmarks.py \
+            --suite mqt \
+            --trials "$TRIALS" \
+            --out-dir target/external_benchmarks/mqt
+
+      - name: Upload mqt-bench baseline artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-mqt-bench-v1-0-0
+          path: target/external_benchmarks/mqt/
+          if-no-files-found: warn
+
+  benchpress-subset:
+    name: Qiskit/benchpress Subset Baseline (QCC v1.0.0 vs Qiskit)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_benchpress != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Clone Qiskit/benchpress (shallow)
+        run: |
+          rm -rf /tmp/benchpress
+          git clone --depth 1 https://github.com/Qiskit/benchpress.git /tmp/benchpress
+          echo "benchpress HEAD=$(git -C /tmp/benchpress rev-parse HEAD)"
+
+      - name: Install Python dependencies & build qcc-py release extension
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "qiskit>=2.1.0" qiskit-qasm3-import openqasm3 "maturin>=1.0,<2.0"
+          VIRTUAL_ENV="$(pwd)/.venv" .venv/bin/maturin develop --release --manifest-path crates/qcc-python/Cargo.toml
+
+      - name: Log installed versions
+        run: |
+          .venv/bin/python3 -c "import qiskit, importlib.metadata as m; print('qiskit=', qiskit.__version__, 'qcc-py=', m.version('qcc-py'))"
+
+      - name: Run Qiskit/benchpress curated baseline suite
+        env:
+          TRIALS: ${{ inputs.trials || '3' }}
+        run: |
+          .venv/bin/python3 tools/benchmarks/run_external_benchmarks.py \
+            --suite benchpress \
+            --benchpress-dir /tmp/benchpress \
+            --trials "$TRIALS" \
+            --out-dir target/external_benchmarks/benchpress
+
+      - name: Upload benchpress baseline artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-benchpress-v1-0-0
+          path: target/external_benchmarks/benchpress/
+          if-no-files-found: warn
