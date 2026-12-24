@@ -335,7 +335,7 @@ pub(crate) enum RoutedEvent {
     },
 }
 
-struct PassScratch {
+pub(crate) struct PassScratch {
     in_deg: Vec<u16>,
     ready_non2q: Vec<u32>,
     ready_2q: Vec<u32>,
@@ -343,6 +343,7 @@ struct PassScratch {
     log_to_phys: Vec<usize>,
     phys_to_log: Vec<Option<usize>>,
     decay: Vec<f64>,
+    q_2q_time: Vec<u32>,
     // Epoch-stamped lookahead simulation buffers (zero SabreFrontier clones)
     sim_epoch: Vec<u32>,
     sim_in_deg: Vec<u16>,
@@ -360,7 +361,7 @@ struct PassScratch {
 }
 
 impl PassScratch {
-    fn new(num_ops: usize, num_physical: usize, num_edges: usize) -> Self {
+    pub(crate) fn new(num_ops: usize, num_physical: usize, num_edges: usize) -> Self {
         Self {
             in_deg: Vec::with_capacity(num_ops),
             ready_non2q: Vec::with_capacity(64),
@@ -369,6 +370,7 @@ impl PassScratch {
             log_to_phys: Vec::with_capacity(num_physical),
             phys_to_log: Vec::with_capacity(num_physical),
             decay: vec![1.0; num_physical],
+            q_2q_time: vec![0; num_physical],
             sim_epoch: vec![0; num_ops],
             sim_in_deg: vec![0; num_ops],
             epoch: 0,
@@ -382,6 +384,38 @@ impl PassScratch {
             cand_epoch: vec![0; num_edges],
             cand_list: Vec::with_capacity(32),
         }
+    }
+
+    fn prepare(
+        &mut self,
+        indexed: &FastIndexedCircuit,
+        num_logical: usize,
+        num_physical: usize,
+        initial_layout: &LayoutMap,
+    ) -> Result<(), RoutingError> {
+        self.in_deg.clear();
+        self.in_deg.extend_from_slice(&indexed.init_in_deg);
+        self.ready_non2q.clear();
+        self.ready_non2q
+            .extend_from_slice(&indexed.init_ready_non2q);
+        self.ready_2q.clear();
+        self.ready_2q.extend_from_slice(&indexed.init_ready_2q);
+        self.step_a_batch.clear();
+        self.decay.resize(num_physical, 1.0);
+        self.decay.fill(1.0);
+        self.q_2q_time.resize(num_physical, 0);
+        self.q_2q_time.fill(0);
+        self.log_to_phys.resize(num_logical, 0);
+        self.phys_to_log.resize(num_physical, None);
+        self.phys_to_log.fill(None);
+        for q in 0..num_logical {
+            let p = initial_layout
+                .get_physical(QubitId(q))
+                .ok_or_else(|| RoutingError::Layout(format!("qubit q[{q}] not assigned")))?;
+            self.log_to_phys[q] = p.index();
+            self.phys_to_log[p.index()] = Some(q);
+        }
+        Ok(())
     }
 }
 
@@ -452,6 +486,32 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
     config: &SabreRouterConfig,
     fidelity_distances: Option<&crate::routing::placement::distance::LogInfidelityDistanceMatrix>,
 ) -> Result<FastPassOutput, RoutingError> {
+    let mut scratch = PassScratch::new(indexed.num_ops, cache.num_physical, cache.num_edges);
+    fast_route_single_pass_with_scratch(
+        circuit,
+        indexed,
+        cache,
+        target,
+        initial_layout,
+        config,
+        fidelity_distances,
+        &mut scratch,
+    )
+}
+
+/// Runs one deterministic unidirectional SABRE pass reusing caller-owned `PassScratch`
+/// buffers and avoiding per-SWAP `BTreeMap` layout clones inside the hot routing loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_route_single_pass_with_scratch(
+    circuit: &Circuit,
+    indexed: &FastIndexedCircuit,
+    cache: &FastTargetCache,
+    target: &Target,
+    initial_layout: &LayoutMap,
+    config: &SabreRouterConfig,
+    fidelity_distances: Option<&crate::routing::placement::distance::LogInfidelityDistanceMatrix>,
+    scratch: &mut PassScratch,
+) -> Result<FastPassOutput, RoutingError> {
     let run_start = Instant::now();
     let num_logical = circuit.num_qubits();
     let num_physical = cache.num_physical;
@@ -464,34 +524,19 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
     }
 
     initial_layout.validate()?;
-    let mut circuit_layout = CircuitLayout::new(initial_layout.clone());
-
-    let mut scratch = PassScratch::new(indexed.num_ops, num_physical, cache.num_edges);
-    scratch.in_deg.extend_from_slice(&indexed.init_in_deg);
-    scratch
-        .ready_non2q
-        .extend_from_slice(&indexed.init_ready_non2q);
-    scratch.ready_2q.extend_from_slice(&indexed.init_ready_2q);
-
-    scratch.log_to_phys.resize(num_logical, 0);
-    scratch.phys_to_log.resize(num_physical, None);
-    for q in 0..num_logical {
-        let p = initial_layout
-            .get_physical(QubitId(q))
-            .ok_or_else(|| RoutingError::Layout(format!("qubit q[{q}] not assigned")))?;
-        scratch.log_to_phys[q] = p.index();
-        scratch.phys_to_log[p.index()] = Some(q);
-    }
+    scratch.prepare(indexed, num_logical, num_physical, initial_layout)?;
 
     let mut events = Vec::with_capacity(indexed.num_ops * 3);
     let mut remaining_ops = indexed.num_ops;
     let mut iterations = 0usize;
     let mut swaps_inserted = 0usize;
     let mut stagnant_swaps = 0usize;
+    let mut cur_max_2q_time = 0u32;
 
     let decay_delta = config.heuristic_config.decay_delta;
     let lookahead_weight = config.heuristic_config.lookahead_weight;
     let seed = config.random_seed;
+    let depth_aware = config.depth_aware_tiebreak && fidelity_distances.is_none();
 
     while remaining_ops > 0 {
         iterations += 1;
@@ -525,7 +570,7 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
                 let slot = scratch.step_a_batch[i];
                 events.push(RoutedEvent::Non2Q { orig_slot: slot });
                 remaining_ops -= 1;
-                advance_slot_only(slot as usize, indexed, &mut scratch);
+                advance_slot_only(slot as usize, indexed, scratch);
             }
             continue;
         }
@@ -549,9 +594,13 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
                 p1,
                 p2,
             });
+            let nt = scratch.q_2q_time[p1].max(scratch.q_2q_time[p2]) + 1;
+            scratch.q_2q_time[p1] = nt;
+            scratch.q_2q_time[p2] = nt;
+            cur_max_2q_time = cur_max_2q_time.max(nt);
             remaining_ops -= 1;
             remove_sorted_u32(&mut scratch.ready_2q, slot);
-            advance_slot_only(slot as usize, indexed, &mut scratch);
+            advance_slot_only(slot as usize, indexed, scratch);
             scratch.decay.fill(1.0);
             stagnant_swaps = 0;
             continue;
@@ -572,10 +621,10 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
 
         if let Some((slot, gate_idx, p1, p2)) = dir_match {
             if cache.is_legal(gate_idx, p2, p1) {
-                let pu = PhysicalQubitId::new(p1 as u32);
-                let pv = PhysicalQubitId::new(p2 as u32);
-                circuit_layout.apply_physical_swap(pu, pv)?;
-                apply_dense_swap(&mut scratch, p1, p2, decay_delta);
+                apply_dense_swap(scratch, p1, p2, decay_delta);
+                let st = scratch.q_2q_time[p1].max(scratch.q_2q_time[p2]) + 3;
+                scratch.q_2q_time[p1] = st;
+                scratch.q_2q_time[p2] = st;
                 events.push(RoutedEvent::RoutingSwap {
                     u: p1,
                     v: p2,
@@ -588,9 +637,13 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
                     p1: p2,
                     p2: p1,
                 });
+                let nt = st + 1;
+                scratch.q_2q_time[p1] = nt;
+                scratch.q_2q_time[p2] = nt;
+                cur_max_2q_time = cur_max_2q_time.max(nt);
                 remaining_ops -= 1;
                 remove_sorted_u32(&mut scratch.ready_2q, slot);
-                advance_slot_only(slot as usize, indexed, &mut scratch);
+                advance_slot_only(slot as usize, indexed, scratch);
                 scratch.decay.fill(1.0);
                 stagnant_swaps = 0;
                 continue;
@@ -732,12 +785,24 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
             esc
         } else {
             // Build extended lookahead pairs with zero SabreFrontier clones via epoch-stamped scratch.
-            build_lookahead_zero_clone(indexed, &mut scratch, &config.lookahead_config);
+            build_lookahead_zero_clone(indexed, scratch, &config.lookahead_config);
 
             let front_len = scratch.front_pairs.len() as f64;
             let lookahead_len = scratch.lookahead_pairs.len() as f64;
+            let min_proj_depth = if depth_aware {
+                scratch
+                    .cand_list
+                    .iter()
+                    .map(|&(u, v)| scratch.q_2q_time[u].max(scratch.q_2q_time[v]) + 3)
+                    .min()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let depth_norm = cur_max_2q_time.max(1) as f64;
 
             let mut best_score: Option<ScoreComponents> = None;
+            let mut best_proj_depth = u32::MAX;
             for &(u, v) in &scratch.cand_list {
                 let cand = CandidateSwap::new(
                     PhysicalQubitId::new(u as u32),
@@ -813,7 +878,17 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
                 let weighted_lookahead_cost = lookahead_weight * lookahead_cost;
                 let basic_cost = front_cost + weighted_lookahead_cost + swap_edge_cost;
                 let decay_factor = scratch.decay[u].max(scratch.decay[v]);
-                let total_score = decay_factor * basic_cost;
+                let proj_depth = if depth_aware {
+                    scratch.q_2q_time[u].max(scratch.q_2q_time[v]) + 3
+                } else {
+                    0
+                };
+                let depth_bias = if depth_aware {
+                    0.002 * (proj_depth.saturating_sub(min_proj_depth) as f64) / depth_norm
+                } else {
+                    0.0
+                };
+                let total_score = decay_factor * basic_cost + depth_bias;
 
                 let sc = ScoreComponents::new(
                     cand,
@@ -828,10 +903,21 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
 
                 let take = match &best_score {
                     None => true,
-                    Some(curr) => sc.cmp_deterministic_with_seed(curr, seed).is_lt(),
+                    Some(curr) => {
+                        if depth_aware && (sc.total_score - curr.total_score).abs() <= 1e-9 {
+                            if proj_depth != best_proj_depth {
+                                proj_depth < best_proj_depth
+                            } else {
+                                sc.cmp_deterministic_with_seed(curr, seed).is_lt()
+                            }
+                        } else {
+                            sc.cmp_deterministic_with_seed(curr, seed).is_lt()
+                        }
+                    }
                 };
                 if take {
                     best_score = Some(sc);
+                    best_proj_depth = proj_depth;
                 }
             }
             best_score.expect("non-empty candidate list").candidate
@@ -840,8 +926,11 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
         let bv = best_cand.v.index();
         let caused_by_slot = scratch.ready_2q.first().copied();
 
-        circuit_layout.apply_physical_swap(best_cand.u, best_cand.v)?;
-        apply_dense_swap(&mut scratch, bu, bv, decay_delta);
+        apply_dense_swap(scratch, bu, bv, decay_delta);
+        let st = scratch.q_2q_time[bu].max(scratch.q_2q_time[bv]) + 3;
+        scratch.q_2q_time[bu] = st;
+        scratch.q_2q_time[bv] = st;
+        cur_max_2q_time = cur_max_2q_time.max(st);
         events.push(RoutedEvent::RoutingSwap {
             u: bu,
             v: bv,
@@ -852,7 +941,15 @@ pub(crate) fn fast_route_single_pass_with_fidelity(
         stagnant_swaps += 1;
     }
 
-    circuit_layout.commit_final();
+    // Materialize the final LayoutMap ONCE from the flat bijection (zero per-SWAP BTreeMap clones).
+    let final_phys: Vec<PhysicalQubitId> = scratch
+        .log_to_phys
+        .iter()
+        .map(|&p| PhysicalQubitId::new(p as u32))
+        .collect();
+    let final_map = LayoutMap::from_slice(num_physical, &final_phys)?;
+    let circuit_layout =
+        CircuitLayout::with_layouts(initial_layout.clone(), final_map.clone(), final_map)?;
     let run_duration = run_start.elapsed();
 
     let metrics = evaluate_metrics_from_events(
@@ -1055,7 +1152,7 @@ fn evaluate_metrics_from_events(
     let mut routing_swap_gates = 0usize;
     let mut original_entanglers_count = 0usize;
     let direction_corrections_count = 0usize;
-    let mut gate_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut gate_counts_ref: BTreeMap<&str, usize> = BTreeMap::new();
     let mut max_op_depth = 0usize;
     let mut max_op_2q_depth = 0usize;
     let mut max_op_end = 0.0f64;
@@ -1103,10 +1200,10 @@ fn evaluate_metrics_from_events(
                 let op_id = indexed.op_ids[orig_slot as usize];
                 let op = circuit.graph.get_operation(op_id).unwrap();
                 let name = op.name();
-                if let Some(count) = gate_counts.get_mut(name) {
+                if let Some(count) = gate_counts_ref.get_mut(name) {
                     *count += 1;
                 } else {
-                    gate_counts.insert(name.to_string(), 1);
+                    gate_counts_ref.insert(name, 1);
                 }
                 total_gates += 1;
 
@@ -1253,10 +1350,10 @@ fn evaluate_metrics_from_events(
                 let op_id = indexed.op_ids[orig_slot as usize];
                 let op = circuit.graph.get_operation(op_id).unwrap();
                 let name = op.name();
-                if let Some(count) = gate_counts.get_mut(name) {
+                if let Some(count) = gate_counts_ref.get_mut(name) {
                     *count += 1;
                 } else {
-                    gate_counts.insert(name.to_string(), 1);
+                    gate_counts_ref.insert(name, 1);
                 }
                 total_gates += 1;
                 two_qubit_gates += 1;
@@ -1291,8 +1388,8 @@ fn evaluate_metrics_from_events(
                     }
                 }
 
-                let mut push_swap_gate = |name: &str, qs: &[usize]| {
-                    *gate_counts.entry(name.to_string()).or_insert(0) += 1;
+                let mut push_swap_gate = |name: &'static str, qs: &[usize]| {
+                    *gate_counts_ref.entry(name).or_insert(0) += 1;
                     total_gates += 1;
                     routing_swap_gates += 1;
                     if qs.len() == 1 {
@@ -1457,6 +1554,11 @@ fn evaluate_metrics_from_events(
             weighted_cost += weights.duration_ns * ns;
         }
     }
+
+    let gate_counts: BTreeMap<String, usize> = gate_counts_ref
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
 
     RoutingMetrics {
         circuit_depth,

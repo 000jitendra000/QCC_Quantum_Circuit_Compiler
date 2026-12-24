@@ -182,8 +182,16 @@ impl Default for CompilerConfig {
 impl CompilerConfig {
     /// Creates a compiler configuration targeting a specific optimization level.
     pub fn for_level(level: OptimizationLevel) -> Self {
+        let mut router = RouterChoice::default();
+        if matches!(level, OptimizationLevel::O2 | OptimizationLevel::O3) {
+            if let RouterChoice::Sabre(ref mut sabre) = router {
+                sabre.depth_aware_tiebreak = true;
+                sabre.internal_trials = 12;
+            }
+        }
         Self {
             optimization: OptimizerConfig::new(level),
+            router,
             kak_resynthesis: level != OptimizationLevel::O0,
             use_vf2_layout: matches!(level, OptimizationLevel::O2 | OptimizationLevel::O3),
             ..Default::default()

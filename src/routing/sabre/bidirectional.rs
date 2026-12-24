@@ -43,8 +43,8 @@ use crate::routing::placement::{
 };
 use crate::routing::provenance::RouteProvenanceTracker;
 use crate::routing::sabre::fast::{
-    fast_route_single_pass, fast_route_single_pass_with_fidelity, materialize_routed_circuit,
-    FastIndexedCircuit, FastTargetCache, RoutedEvent,
+    fast_route_single_pass, fast_route_single_pass_with_scratch, materialize_routed_circuit,
+    FastIndexedCircuit, FastTargetCache, PassScratch, RoutedEvent,
 };
 use crate::routing::sabre::heuristic::SabreHeuristicConfig;
 use crate::routing::sabre::layout_refinement::{
@@ -61,6 +61,10 @@ fn is_false(b: &bool) -> bool {
 
 fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
+}
+
+fn is_one_usize(v: &usize) -> bool {
+    *v == 1
 }
 
 /// Configuration options for the SABRE bidirectional router and refinement passes.
@@ -100,6 +104,18 @@ pub struct SabreRouterConfig {
     /// Optional additive static ZZ crosstalk penalty weight per Hz when `fidelity_aware` is enabled.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub crosstalk_penalty_per_hz: f64,
+    /// Enables incremental `O(1)` 2Q critical-path makespan tie-breaking in SWAP scoring (Track 3 / v1.1.0).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub depth_aware_tiebreak: bool,
+    /// Number of deterministic parallel internal routing trials (`1` = single trial, default).
+    ///
+    /// Excluded from candidate option hashing so single-candidate vs. multi-candidate identities remain stable.
+    #[serde(default = "default_one_usize", skip_serializing_if = "is_one_usize")]
+    pub internal_trials: usize,
+}
+
+fn default_one_usize() -> usize {
+    1
 }
 
 impl Default for SabreRouterConfig {
@@ -118,6 +134,8 @@ impl Default for SabreRouterConfig {
             threads: None,
             fidelity_aware: false,
             crosstalk_penalty_per_hz: 0.0,
+            depth_aware_tiebreak: false,
+            internal_trials: 1,
         }
     }
 }
@@ -311,6 +329,420 @@ fn split_terminal_measures(
     }
 
     Ok(Some((body, terminal_measures)))
+}
+
+struct TrialOutcome {
+    events: Vec<RoutedEvent>,
+    layout: CircuitLayout,
+    metrics: RoutingMetrics,
+    winning_round: usize,
+    rounds_history: Vec<RefinementRoundRecord>,
+    total_iterations: usize,
+    total_swaps_executed: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bidirectional_trial(
+    circuit: &Circuit,
+    reversed_circuit: &Circuit,
+    fwd_indexed: &FastIndexedCircuit,
+    rev_indexed: &FastIndexedCircuit,
+    cache: &FastTargetCache,
+    target: &Target,
+    base_initial: &LayoutMap,
+    config: &SabreRouterConfig,
+    fidelity_matrix: Option<&crate::routing::placement::distance::LogInfidelityDistanceMatrix>,
+) -> Result<TrialOutcome, RoutingError> {
+    let num_ops = fwd_indexed.num_ops.max(rev_indexed.num_ops);
+    let mut scratch = PassScratch::new(num_ops, cache.num_physical, cache.num_edges);
+    let mut current_initial = base_initial.clone();
+    let mut rounds_history = Vec::with_capacity(config.refinement_rounds);
+    let mut total_iterations = 0usize;
+    let mut total_swaps_executed = 0usize;
+
+    let mut best_result: Option<(Vec<RoutedEvent>, CircuitLayout, RoutingMetrics, usize)> = None;
+    let mut best_fidelity_gr: Option<f64> = None;
+
+    for round_idx in 1..=config.refinement_rounds {
+        if total_swaps_executed > config.max_swaps || total_iterations > config.max_iterations {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: if total_swaps_executed > config.max_swaps {
+                    config.max_swaps
+                } else {
+                    config.max_iterations
+                },
+                details: format!(
+                    "candidate cumulative resource budget exhausted before round {round_idx} forward pass: {total_swaps_executed}/{} swaps, {total_iterations}/{} iterations",
+                    config.max_swaps, config.max_iterations
+                ),
+                partial_swaps: total_swaps_executed,
+                partial_iterations: total_iterations,
+            });
+        }
+
+        let rem_swaps = config.max_swaps.saturating_sub(total_swaps_executed);
+        let rem_iters = config.max_iterations.saturating_sub(total_iterations);
+
+        let mut fwd_config = config.clone();
+        fwd_config.max_swaps = rem_swaps;
+        fwd_config.max_iterations = rem_iters;
+
+        let fwd_out = match fast_route_single_pass_with_scratch(
+            circuit,
+            fwd_indexed,
+            cache,
+            target,
+            &current_initial,
+            &fwd_config,
+            fidelity_matrix,
+            &mut scratch,
+        ) {
+            Ok(res) => res,
+            Err(mut err) => {
+                if let RoutingError::IterationLimitExceeded {
+                    limit,
+                    partial_swaps,
+                    partial_iterations,
+                    details,
+                } = &mut err
+                {
+                    *partial_swaps += total_swaps_executed;
+                    *partial_iterations += total_iterations;
+                    *limit = config.max_swaps;
+                    *details = format!(
+                        "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{} (total executed: {})",
+                        config.max_swaps,
+                        *partial_swaps + 1,
+                        *partial_swaps
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        total_iterations += fwd_out.iterations;
+        total_swaps_executed += fwd_out.metrics.routing_swaps_count;
+
+        let fwd_swaps = fwd_out.metrics.routing_swaps_count;
+        let fwd_depth = fwd_out.metrics.circuit_depth;
+        let fwd_cost = fwd_out.metrics.weighted_cost;
+
+        let fwd_fid_gr = if fidelity_matrix.is_some() {
+            materialize_routed_circuit(
+                circuit,
+                fwd_indexed,
+                &fwd_out.events,
+                cache,
+                &current_initial,
+            )
+            .ok()
+            .and_then(|(c, _)| {
+                crate::routing::fidelity::AnalyticalFidelityEstimator::estimate(&c, target, None)
+                    .gate_and_readout()
+            })
+        } else {
+            None
+        };
+        let is_accepted = match &best_result {
+            None => true,
+            Some((_, _, best_m, _)) => match (fwd_fid_gr, best_fidelity_gr) {
+                (Some(nf), Some(bf)) => {
+                    let cmp = nf.total_cmp(&bf);
+                    if cmp.is_ne() {
+                        cmp.is_gt()
+                    } else if config.depth_aware_tiebreak {
+                        (
+                            fwd_out.metrics.routing_swaps_count,
+                            fwd_out.metrics.two_qubit_depth,
+                            fwd_out.metrics.circuit_depth,
+                        ) < (
+                            best_m.routing_swaps_count,
+                            best_m.two_qubit_depth,
+                            best_m.circuit_depth,
+                        )
+                    } else {
+                        is_refinement_improvement(&fwd_out.metrics, best_m)
+                    }
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => {
+                    if config.depth_aware_tiebreak {
+                        (
+                            fwd_out.metrics.routing_swaps_count,
+                            fwd_out.metrics.two_qubit_depth,
+                            fwd_out.metrics.circuit_depth,
+                        ) < (
+                            best_m.routing_swaps_count,
+                            best_m.two_qubit_depth,
+                            best_m.circuit_depth,
+                        )
+                    } else {
+                        is_refinement_improvement(&fwd_out.metrics, best_m)
+                    }
+                }
+            },
+        };
+
+        if is_accepted {
+            best_fidelity_gr = fwd_fid_gr;
+            best_result = Some((
+                fwd_out.events,
+                fwd_out.layout.clone(),
+                fwd_out.metrics,
+                round_idx,
+            ));
+        }
+
+        if fwd_swaps == 0 {
+            rounds_history.push(RefinementRoundRecord {
+                round: round_idx,
+                initial_layout: current_initial.clone(),
+                forward_swaps: fwd_swaps,
+                forward_depth: fwd_depth,
+                forward_cost: fwd_cost,
+                reverse_swaps: 0,
+                reverse_cost: 0.0,
+                next_initial_layout: fwd_out.layout.current().clone(),
+                accepted: is_accepted,
+            });
+            break;
+        }
+
+        if total_swaps_executed > config.max_swaps || total_iterations > config.max_iterations {
+            return Err(RoutingError::IterationLimitExceeded {
+                limit: if total_swaps_executed > config.max_swaps {
+                    config.max_swaps
+                } else {
+                    config.max_iterations
+                },
+                details: format!(
+                    "candidate cumulative resource budget exhausted before round {round_idx} reverse pass: {total_swaps_executed}/{} swaps, {total_iterations}/{} iterations",
+                    config.max_swaps, config.max_iterations
+                ),
+                partial_swaps: total_swaps_executed,
+                partial_iterations: total_iterations,
+            });
+        }
+
+        let rem_swaps = config.max_swaps.saturating_sub(total_swaps_executed);
+        let rem_iters = config.max_iterations.saturating_sub(total_iterations);
+
+        let mut rev_config = config.clone();
+        rev_config.max_swaps = rem_swaps;
+        rev_config.max_iterations = rem_iters;
+
+        let rev_start_layout = fwd_out.layout.current().clone();
+        let rev_out = match fast_route_single_pass_with_scratch(
+            reversed_circuit,
+            rev_indexed,
+            cache,
+            target,
+            &rev_start_layout,
+            &rev_config,
+            fidelity_matrix,
+            &mut scratch,
+        ) {
+            Ok(res) => res,
+            Err(mut err) => {
+                if let RoutingError::IterationLimitExceeded {
+                    limit,
+                    partial_swaps,
+                    partial_iterations,
+                    details,
+                } = &mut err
+                {
+                    *partial_swaps += total_swaps_executed;
+                    *partial_iterations += total_iterations;
+                    *limit = config.max_swaps;
+                    *details = format!(
+                        "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{} (total executed: {})",
+                        config.max_swaps,
+                        *partial_swaps + 1,
+                        *partial_swaps
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        total_iterations += rev_out.iterations;
+        total_swaps_executed += rev_out.metrics.routing_swaps_count;
+
+        let rev_swaps = rev_out.metrics.routing_swaps_count;
+        let rev_cost = rev_out.metrics.weighted_cost;
+        let next_initial = rev_out.layout.current().clone();
+
+        rounds_history.push(RefinementRoundRecord {
+            round: round_idx,
+            initial_layout: current_initial.clone(),
+            forward_swaps: fwd_swaps,
+            forward_depth: fwd_depth,
+            forward_cost: fwd_cost,
+            reverse_swaps: rev_swaps,
+            reverse_cost: rev_cost,
+            next_initial_layout: next_initial.clone(),
+            accepted: is_accepted,
+        });
+
+        current_initial = next_initial;
+    }
+
+    let (events, layout, metrics, winning_round) =
+        best_result.expect("at least one round executed");
+    Ok(TrialOutcome {
+        events,
+        layout,
+        metrics,
+        winning_round,
+        rounds_history,
+        total_iterations,
+        total_swaps_executed,
+    })
+}
+
+#[inline]
+fn splitmix64_step(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Samples a tight connected BFS physical cluster of size `num_logical` rooted at a
+/// deterministic hub/seeded node and assigns logical qubits via seeded Fisher-Yates shuffle.
+fn build_connected_cluster_layout(
+    num_logical: usize,
+    cache: &FastTargetCache,
+    seed: u64,
+    prefer_hub_root: bool,
+) -> Result<LayoutMap, RoutingError> {
+    let n = cache.num_physical;
+    let mut rng = seed ^ 0x51A8_C105_7EED_0001;
+
+    let root = if prefer_hub_root {
+        let hubs = cache.distances.qubits_by_degree_descending();
+        let top_k = hubs.len().min(n.max(1).div_ceil(4)).max(1);
+        hubs[(splitmix64_step(&mut rng) as usize) % top_k].index()
+    } else {
+        (splitmix64_step(&mut rng) as usize) % n
+    };
+
+    let mut visited = vec![false; n];
+    let mut cluster = Vec::with_capacity(num_logical);
+    let mut queue = std::collections::VecDeque::new();
+    visited[root] = true;
+    queue.push_back(root);
+    while let Some(u) = queue.pop_front() {
+        cluster.push(u);
+        if cluster.len() == num_logical {
+            break;
+        }
+        // Deterministically traverse sorted neighbors with a seeded rotation offset.
+        let nbrs = &cache.neighbors[u];
+        if !nbrs.is_empty() {
+            let offset = (splitmix64_step(&mut rng) as usize) % nbrs.len();
+            for k in 0..nbrs.len() {
+                let v = nbrs[(offset + k) % nbrs.len()].0;
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    if cluster.len() < num_logical {
+        for (p, &vis) in visited.iter().enumerate() {
+            if !vis {
+                cluster.push(p);
+                if cluster.len() == num_logical {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fisher-Yates shuffle inside the tight connected cluster so logical qubits stay local.
+    for i in (1..cluster.len()).rev() {
+        let j = (splitmix64_step(&mut rng) as usize) % (i + 1);
+        cluster.swap(i, j);
+    }
+
+    let phys_ids: Vec<crate::target::operation::PhysicalQubitId> = cluster
+        .into_iter()
+        .map(|p| crate::target::operation::PhysicalQubitId::new(p as u32))
+        .collect();
+    LayoutMap::from_slice(n, &phys_ids).map_err(RoutingError::from)
+}
+
+fn build_internal_trial_specs(
+    circuit: &Circuit,
+    cache: &FastTargetCache,
+    base_initial: &LayoutMap,
+    base_cfg: &SabreRouterConfig,
+    num_trials: usize,
+) -> Result<Vec<(usize, LayoutMap, SabreRouterConfig)>, RoutingError> {
+    let mut specs = Vec::with_capacity(num_trials);
+    // Trial 0: strict anchor (exact baseline layout & hyperparameters).
+    specs.push((0, base_initial.clone(), base_cfg.clone()));
+
+    let num_logical = circuit.num_qubits();
+    let num_physical = cache.num_physical;
+    let seed_base = base_cfg.random_seed.unwrap_or(0x5AB8_E110_0000_0042);
+
+    // Precompute Degree layout once (hub-to-hub mapping critical for DJ star graphs).
+    let degree_layout = place_circuit_with_distances_and_threads(
+        circuit,
+        &cache.distances,
+        PlacementStrategy::Degree,
+        Some(1),
+    )
+    .ok()
+    .map(|r| r.layout);
+
+    // Hyperparameter diversification table inspired by LightSABRE multi-trial sweeps.
+    const PARAMS: [(usize, f64, f64, usize); 6] = [
+        (20, 0.5, 0.001, 3),
+        (30, 0.7, 0.002, 3),
+        (20, 0.35, 0.005, 3),
+        (10, 0.5, 0.0005, 3),
+        (25, 0.6, 0.003, 3),
+        (20, 0.5, 0.01, 3),
+    ];
+
+    for tid in 1..num_trials {
+        let mut tcfg = base_cfg.clone();
+        let (ls, lw, dd, rounds) = PARAMS[tid % PARAMS.len()];
+        tcfg.lookahead_config.max_size = ls;
+        tcfg.heuristic_config.lookahead_weight = lw;
+        tcfg.heuristic_config.decay_delta = dd;
+        tcfg.refinement_rounds = rounds;
+        let mut rng = seed_base.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        tcfg.random_seed = Some(splitmix64_step(&mut rng));
+
+        let init_l = match tid {
+            1 => degree_layout
+                .clone()
+                .unwrap_or_else(|| base_initial.clone()),
+            2..=4 => base_initial.clone(),
+            _ => {
+                // Connected BFS cluster layouts (alternating hub-rooted and arbitrary-rooted)
+                // keep dense circuits (QFT, adder, QV) compact on heavy-hex topologies.
+                if num_logical <= num_physical && num_physical > 1 {
+                    let seed = tcfg.random_seed.unwrap_or(tid as u64);
+                    build_connected_cluster_layout(num_logical, cache, seed, tid % 2 == 1)
+                        .unwrap_or_else(|_| base_initial.clone())
+                } else {
+                    base_initial.clone()
+                }
+            }
+        };
+
+        specs.push((tid, init_l, tcfg));
+    }
+
+    Ok(specs)
 }
 
 /// The SABRE Bidirectional Router with multi-round layout refinement.
@@ -561,7 +993,8 @@ impl SabreBidirectionalRouter {
         ) && is_unitary_only
             && is_zero_swap_layout(circuit, &cache.distances, &base_initial);
         if self.config.refinement_rounds <= 1 || vf2_zero_swap_fast_path {
-            let fwd_out = fast_route_single_pass_with_fidelity(
+            let mut scratch = PassScratch::new(fwd_indexed.num_ops, num_physical, cache.num_edges);
+            let fwd_out = fast_route_single_pass_with_scratch(
                 circuit,
                 &fwd_indexed,
                 &cache,
@@ -569,6 +1002,7 @@ impl SabreBidirectionalRouter {
                 &base_initial,
                 &self.config,
                 fidelity_matrix.as_ref(),
+                &mut scratch,
             )?;
             let (routed, provenance) = materialize_routed_circuit(
                 circuit,
@@ -619,231 +1053,134 @@ impl SabreBidirectionalRouter {
             return Ok((routed, report));
         }
 
-        // 2. Multi-round bidirectional refinement (deferred CircuitGraph materialization)
+        // 2. Multi-round bidirectional refinement (deferred CircuitGraph materialization + PassScratch reuse)
         let reversed_circuit = reverse_circuit(circuit)?;
         let rev_indexed = FastIndexedCircuit::from_circuit(&reversed_circuit, &mut cache, target)?;
-        let mut current_initial = base_initial.clone();
-        let mut rounds_history = Vec::with_capacity(self.config.refinement_rounds);
-        let mut total_iterations = 0usize;
-        let mut total_swaps_executed = 0usize;
 
-        let mut best_result: Option<(Vec<RoutedEvent>, CircuitLayout, RoutingMetrics, usize)> =
-            None;
-        let mut best_fidelity_gr: Option<f64> = None;
+        let run_internal_multi_trial = self.config.internal_trials > 1
+            && fidelity_matrix.is_none()
+            && !is_zero_swap_layout(circuit, &cache.distances, &base_initial);
 
-        for round_idx in 1..=self.config.refinement_rounds {
-            // Check remaining candidate budget before forward pass
-            if total_swaps_executed > self.config.max_swaps
-                || total_iterations > self.config.max_iterations
-            {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: if total_swaps_executed > self.config.max_swaps {
-                        self.config.max_swaps
-                    } else {
-                        self.config.max_iterations
-                    },
-                    details: format!(
-                        "candidate cumulative resource budget exhausted before round {round_idx} forward pass: {total_swaps_executed}/{} swaps, {total_iterations}/{} iterations",
-                        self.config.max_swaps, self.config.max_iterations
-                    ),
-                    partial_swaps: total_swaps_executed,
-                    partial_iterations: total_iterations,
-                });
-            }
-
-            let rem_swaps = self.config.max_swaps.saturating_sub(total_swaps_executed);
-            let rem_iters = self.config.max_iterations.saturating_sub(total_iterations);
-
-            // Forward Pass: Route C from current_initial clamped to remaining candidate budget
-            let mut fwd_config = self.config.clone();
-            fwd_config.max_swaps = rem_swaps;
-            fwd_config.max_iterations = rem_iters;
-
-            let fwd_out = match fast_route_single_pass_with_fidelity(
+        let (
+            winning_events,
+            winning_layout,
+            winning_metrics,
+            winning_round,
+            rounds_history,
+            total_iterations,
+            total_swaps_executed,
+        ) = if run_internal_multi_trial {
+            let trial_specs = build_internal_trial_specs(
                 circuit,
-                &fwd_indexed,
                 &cache,
-                target,
-                &current_initial,
-                &fwd_config,
-                fidelity_matrix.as_ref(),
-            ) {
-                Ok(res) => res,
-                Err(mut err) => {
-                    if let RoutingError::IterationLimitExceeded {
-                        limit,
-                        partial_swaps,
-                        partial_iterations,
-                        details,
-                    } = &mut err
-                    {
-                        *partial_swaps += total_swaps_executed;
-                        *partial_iterations += total_iterations;
-                        *limit = self.config.max_swaps;
-                        *details = format!(
-                                "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{} (total executed: {})",
-                                self.config.max_swaps,
-                                *partial_swaps + 1,
-                                *partial_swaps
-                            );
-                    }
-                    return Err(err);
+                &base_initial,
+                &self.config,
+                self.config.internal_trials,
+            )?;
+            let run_trial =
+                |(trial_id, init_l, trial_cfg): &(usize, LayoutMap, SabreRouterConfig)| {
+                    run_bidirectional_trial(
+                        circuit,
+                        &reversed_circuit,
+                        &fwd_indexed,
+                        &rev_indexed,
+                        &cache,
+                        target,
+                        init_l,
+                        trial_cfg,
+                        None,
+                    )
+                    .map(|out| (*trial_id, out))
+                };
+
+            #[cfg(feature = "parallel")]
+            let trial_results: Vec<Result<(usize, TrialOutcome), RoutingError>> = {
+                let use_par = trial_specs.len() >= 2 && self.config.threads != Some(1);
+                if use_par {
+                    use rayon::prelude::*;
+                    crate::routing::parallel::run_in_thread_pool(self.config.threads, || {
+                        trial_specs.par_iter().map(run_trial).collect()
+                    })
+                } else {
+                    trial_specs.iter().map(run_trial).collect()
                 }
             };
+            #[cfg(not(feature = "parallel"))]
+            let trial_results: Vec<Result<(usize, TrialOutcome), RoutingError>> =
+                trial_specs.iter().map(run_trial).collect();
 
-            total_iterations += fwd_out.iterations;
-            total_swaps_executed += fwd_out.metrics.routing_swaps_count;
+            let mut best: Option<(usize, TrialOutcome)> = None;
+            let mut sum_iters = 0usize;
+            let mut sum_swaps = 0usize;
+            let mut first_err: Option<RoutingError> = None;
 
-            let fwd_swaps = fwd_out.metrics.routing_swaps_count;
-            let fwd_depth = fwd_out.metrics.circuit_depth;
-            let fwd_cost = fwd_out.metrics.weighted_cost;
-
-            // Determine acceptance (prefer higher gate*readout fidelity when fidelity_aware)
-            let fwd_fid_gr = if fidelity_matrix.is_some() {
-                materialize_routed_circuit(
-                    circuit,
-                    &fwd_indexed,
-                    &fwd_out.events,
-                    &cache,
-                    &current_initial,
-                )
-                .ok()
-                .and_then(|(c, _)| {
-                    crate::routing::fidelity::AnalyticalFidelityEstimator::estimate(
-                        &c, target, None,
-                    )
-                    .gate_and_readout()
-                })
-            } else {
-                None
-            };
-            let is_accepted = match &best_result {
-                None => true,
-                Some((_, _, best_m, _)) => match (fwd_fid_gr, best_fidelity_gr) {
-                    (Some(nf), Some(bf)) => {
-                        let cmp = nf.total_cmp(&bf);
-                        if cmp.is_ne() {
-                            cmp.is_gt()
-                        } else {
-                            is_refinement_improvement(&fwd_out.metrics, best_m)
+            for res in trial_results {
+                match res {
+                    Ok((tid, out)) => {
+                        sum_iters += out.total_iterations;
+                        sum_swaps += out.total_swaps_executed;
+                        let key = (
+                            out.metrics.routing_swaps_count,
+                            out.metrics.two_qubit_depth,
+                            out.metrics.circuit_depth,
+                            tid,
+                        );
+                        let take = match &best {
+                            None => true,
+                            Some((btid, bout)) => {
+                                key < (
+                                    bout.metrics.routing_swaps_count,
+                                    bout.metrics.two_qubit_depth,
+                                    bout.metrics.circuit_depth,
+                                    *btid,
+                                )
+                            }
+                        };
+                        if take {
+                            best = Some((tid, out));
                         }
                     }
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (None, None) => is_refinement_improvement(&fwd_out.metrics, best_m),
-                },
-            };
-
-            if is_accepted {
-                best_fidelity_gr = fwd_fid_gr;
-                best_result = Some((
-                    fwd_out.events,
-                    fwd_out.layout.clone(),
-                    fwd_out.metrics,
-                    round_idx,
-                ));
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
 
-            // Early exit if 0 SWAPs achieved
-            if fwd_swaps == 0 {
-                rounds_history.push(RefinementRoundRecord {
-                    round: round_idx,
-                    initial_layout: current_initial.clone(),
-                    forward_swaps: fwd_swaps,
-                    forward_depth: fwd_depth,
-                    forward_cost: fwd_cost,
-                    reverse_swaps: 0,
-                    reverse_cost: 0.0,
-                    next_initial_layout: fwd_out.layout.current().clone(),
-                    accepted: is_accepted,
-                });
-                break;
-            }
-
-            // Check remaining candidate budget before reverse pass
-            if total_swaps_executed > self.config.max_swaps
-                || total_iterations > self.config.max_iterations
-            {
-                return Err(RoutingError::IterationLimitExceeded {
-                    limit: if total_swaps_executed > self.config.max_swaps {
-                        self.config.max_swaps
-                    } else {
-                        self.config.max_iterations
-                    },
-                    details: format!(
-                        "candidate cumulative resource budget exhausted before round {round_idx} reverse pass: {total_swaps_executed}/{} swaps, {total_iterations}/{} iterations",
-                        self.config.max_swaps, self.config.max_iterations
-                    ),
-                    partial_swaps: total_swaps_executed,
-                    partial_iterations: total_iterations,
-                });
-            }
-
-            let rem_swaps = self.config.max_swaps.saturating_sub(total_swaps_executed);
-            let rem_iters = self.config.max_iterations.saturating_sub(total_iterations);
-
-            // Reverse Pass: Route C_rev starting from fwd_layout.final_layout()
-            let mut rev_config = self.config.clone();
-            rev_config.max_swaps = rem_swaps;
-            rev_config.max_iterations = rem_iters;
-
-            let rev_start_layout = fwd_out.layout.current().clone();
-            let rev_out = match fast_route_single_pass_with_fidelity(
+            let (_, win) =
+                best.ok_or_else(|| first_err.expect("at least one trial error when no winner"))?;
+            (
+                win.events,
+                win.layout,
+                win.metrics,
+                win.winning_round,
+                win.rounds_history,
+                sum_iters,
+                sum_swaps,
+            )
+        } else {
+            let out = run_bidirectional_trial(
+                circuit,
                 &reversed_circuit,
+                &fwd_indexed,
                 &rev_indexed,
                 &cache,
                 target,
-                &rev_start_layout,
-                &rev_config,
+                &base_initial,
+                &self.config,
                 fidelity_matrix.as_ref(),
-            ) {
-                Ok(res) => res,
-                Err(mut err) => {
-                    if let RoutingError::IterationLimitExceeded {
-                        limit,
-                        partial_swaps,
-                        partial_iterations,
-                        details,
-                    } = &mut err
-                    {
-                        *partial_swaps += total_swaps_executed;
-                        *partial_iterations += total_iterations;
-                        *limit = self.config.max_swaps;
-                        *details = format!(
-                                "inserted SWAPs exceeded limit of {}: cannot insert physical SWAP #{} (total executed: {})",
-                                self.config.max_swaps,
-                                *partial_swaps + 1,
-                                *partial_swaps
-                            );
-                    }
-                    return Err(err);
-                }
-            };
-
-            total_iterations += rev_out.iterations;
-            total_swaps_executed += rev_out.metrics.routing_swaps_count;
-
-            let rev_swaps = rev_out.metrics.routing_swaps_count;
-            let rev_cost = rev_out.metrics.weighted_cost;
-            let next_initial = rev_out.layout.current().clone();
-
-            rounds_history.push(RefinementRoundRecord {
-                round: round_idx,
-                initial_layout: current_initial.clone(),
-                forward_swaps: fwd_swaps,
-                forward_depth: fwd_depth,
-                forward_cost: fwd_cost,
-                reverse_swaps: rev_swaps,
-                reverse_cost: rev_cost,
-                next_initial_layout: next_initial.clone(),
-                accepted: is_accepted,
-            });
-
-            current_initial = next_initial;
-        }
-
-        let (winning_events, winning_layout, winning_metrics, winning_round) =
-            best_result.expect("at least one round executed");
+            )?;
+            (
+                out.events,
+                out.layout,
+                out.metrics,
+                out.winning_round,
+                out.rounds_history,
+                out.total_iterations,
+                out.total_swaps_executed,
+            )
+        };
 
         // Materialize CircuitGraph + RouteProvenanceTracker ONCE for the winning round.
         let (winning_routed, winning_prov) = materialize_routed_circuit(

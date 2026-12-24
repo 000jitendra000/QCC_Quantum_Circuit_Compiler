@@ -502,9 +502,37 @@ impl CompilerPipeline {
                         &routing_target,
                         effective_search_cfg,
                     );
-                    let execution_report = runner.run().map_err(|e| {
-                        CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
-                    })?;
+                    let execution_report = if initial_layout_input.is_none()
+                        && matches!(effective_placement_strategy, PlacementStrategy::Vf2 { .. })
+                        && matches!(
+                            effective_search_cfg.layout_strategy,
+                            crate::routing::search::LayoutStrategy::Single(
+                                PlacementStrategy::Weighted
+                            ) | crate::routing::search::LayoutStrategy::Diversified
+                        ) {
+                        // Anchor Candidate 0 with the exact VF2 0-SWAP layout (zero-regression guarantee).
+                        let mut descriptors = effective_search_cfg
+                            .derive_candidate_descriptors(&routing_target)
+                            .map_err(|e| CompilerError::Routing(RoutingError::SearchConfig(e)))?;
+                        if let Some(c0) = descriptors.first_mut() {
+                            c0.config.placement_strategy = effective_placement_strategy;
+                            c0.identity.placement_strategy = effective_placement_strategy;
+                        }
+                        if self.config.optimization.level == OptimizationLevel::O2
+                            || self.config.optimization.level == OptimizationLevel::O3
+                        {
+                            for d in &mut descriptors {
+                                d.config.depth_aware_tiebreak = true;
+                            }
+                        }
+                        runner.run_with_descriptors(descriptors).map_err(|e| {
+                            CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
+                        })?
+                    } else {
+                        runner.run().map_err(|e| {
+                            CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
+                        })?
+                    };
 
                     let want_post_kak = (self.config.score_after_kak
                         || effective_search_cfg.score_after_kak)
