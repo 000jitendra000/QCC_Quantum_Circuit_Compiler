@@ -133,7 +133,7 @@ class TestAbi3WheelCleanRoom(unittest.TestCase):
             "x86_64",
             "aarch64",
             "macos-15-intel",
-            "macos-14",
+            "macos-15",
             "windows-latest",
             "x64",
             "test_wheel_smoke.py",
