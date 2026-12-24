@@ -24,7 +24,7 @@ use crate::routing::placement::distance::TopologyDistances;
 use crate::routing::placement::interaction_graph::InteractionGraph;
 use crate::routing::placement::strategy::PlacementError;
 use crate::target::model::Target;
-use crate::target::operation::PhysicalQubitId;
+use crate::target::operation::{PhysicalQubitId, TargetOpId};
 
 /// Default recursive DFS call limit for bounded VF2 subgraph isomorphism search.
 pub const DEFAULT_VF2_CALL_LIMIT: usize = 50_000;
@@ -637,6 +637,289 @@ pub(crate) fn find_vf2_layout_for_circuit_with_distances(
             &pattern.active_ids,
             &active_map,
         )?;
+        Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: multi.calls_used,
+            exhausted_limit: false,
+        }))
+    } else if multi.exhausted_limit {
+        Ok(Vf2Outcome::CallLimitReached {
+            calls_used: multi.calls_used,
+        })
+    } else {
+        Ok(Vf2Outcome::NotEmbeddable {
+            calls_used: multi.calls_used,
+        })
+    }
+}
+
+/// Calibration-aware bounded VF2 initial placement for targets carrying non-uniform errors.
+///
+/// Always checks the identity embedding (when 0-SWAP legal) and evaluates up to
+/// `config.max_trials` isomorphic embeddings ordered by lowest average incident 2Q error,
+/// selecting the lowest cumulative negative log-fidelity (`2Q + 1Q + readout`).
+pub(crate) fn find_best_vf2_layout_for_calibrated_target(
+    circuit: &Circuit,
+    target: &Target,
+    distances: &TopologyDistances,
+    config: &Vf2Config,
+) -> Result<Vf2Outcome, PlacementError> {
+    let num_logical = circuit.num_qubits();
+    let num_physical = distances.num_qubits();
+    if num_physical == 0 {
+        return Err(PlacementError::ZeroPhysicalQubits);
+    }
+    if num_logical > num_physical {
+        return Err(PlacementError::InsufficientCapacity {
+            required: num_logical,
+            available: num_physical,
+        });
+    }
+    let Some(cal) = &target.calibration else {
+        return find_vf2_layout_for_circuit_with_distances(circuit, distances, config);
+    };
+
+    let (raw_edges, gate_names_2q) = collect_circuit_2q_edges(circuit, num_logical);
+    let pattern = PatternGraph::from_edges(num_logical, &raw_edges);
+    if pattern.active_ids.is_empty() {
+        // Pure 1Q/measurement circuit: assign highest-noise-weight logical qubits to cleanest physical qubits.
+        let has_any_rz_error = cal
+            .tuples
+            .iter()
+            .any(|t| t.operation.as_str() == "rz" && t.calibration.error_estimate.is_some());
+        let mut log_weights: Vec<(usize, f64)> = (0..num_logical)
+            .map(|q| {
+                let mut w = 0.0;
+                for node in circuit.graph.nodes() {
+                    match &node.operation {
+                        Operation::Gate {
+                            gate_name, qubits, ..
+                        } if qubits.len() == 1 && qubits[0].0 == q => {
+                            if !(gate_name.eq_ignore_ascii_case("rz") && !has_any_rz_error) {
+                                w += 1.0;
+                            }
+                        }
+                        Operation::Measure { qubit, .. } if qubit.0 == q => {
+                            w += 10.0;
+                        }
+                        _ => {}
+                    }
+                }
+                (q, w)
+            })
+            .collect();
+        log_weights.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut phys_scores: Vec<(usize, f64)> = (0..num_physical)
+            .map(|p| {
+                let pid = PhysicalQubitId::new(p as u32);
+                let mut cost = 0.0;
+                if let Some(ro) = cal.get_qubit(pid).and_then(|q| q.readout_error) {
+                    if ro.is_finite() && (0.0..=1.0).contains(&ro) {
+                        cost += -(1.0 - ro.clamp(0.0, 1.0 - 1e-12)).ln();
+                    }
+                }
+                for name in ["sx", "x", "rx"] {
+                    let op_id = TargetOpId::new(name);
+                    if let Some(e) = cal.tuple_error(&op_id, &[pid]) {
+                        if e.is_finite() && (0.0..=1.0).contains(&e) {
+                            cost += -(1.0 - e.clamp(0.0, 1.0 - 1e-12)).ln();
+                            break;
+                        }
+                    }
+                }
+                (p, cost)
+            })
+            .collect();
+        phys_scores.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut layout = Layout::new(num_logical, num_physical);
+        for (idx, &(lq, _)) in log_weights.iter().enumerate() {
+            layout.assign(QubitId(lq), PhysicalQubitId::new(phys_scores[idx].0 as u32))?;
+        }
+        layout.validate()?;
+        return Ok(Vf2Outcome::Found(Vf2MatchResult {
+            layout,
+            is_exact: true,
+            calls_used: 0,
+            exhausted_limit: false,
+        }));
+    }
+
+    // Fast structural degree-sequence reject before building TargetGraph.
+    let mut phys_deg = Vec::with_capacity(num_physical);
+    let mut phys_deg_sum = 0usize;
+    let mut max_phys_deg = 0usize;
+    for u in 0..num_physical {
+        let d = distances.degree(PhysicalQubitId::new(u as u32));
+        phys_deg.push(d);
+        phys_deg_sum += d;
+        if d > max_phys_deg {
+            max_phys_deg = d;
+        }
+    }
+    let num_phys_edges = phys_deg_sum / 2;
+    let max_pat_deg = pattern.undir_deg.iter().copied().max().unwrap_or(0);
+    if pattern.active_ids.len() > num_physical
+        || pattern.num_undir_edges > num_phys_edges
+        || max_pat_deg > max_phys_deg
+        || !degree_sequence_dominates(&pattern.undir_deg, &phys_deg)
+    {
+        return Ok(Vf2Outcome::NotEmbeddable { calls_used: 0 });
+    }
+
+    let mut target_graph = TargetGraph::from_distances(distances, None);
+    let mut avg_err: Vec<Option<f64>> = vec![None; num_physical];
+    for (p, avg_slot) in avg_err.iter_mut().enumerate().take(num_physical) {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        let p_id = PhysicalQubitId::new(p as u32);
+        for &nbr in &target_graph.undir_adj[p] {
+            let n_id = PhysicalQubitId::new(nbr as u32);
+            for op_name in &gate_names_2q {
+                let op_id = TargetOpId::new(op_name.as_str());
+                if let Some(e) = cal.tuple_error(&op_id, &[p_id, n_id]) {
+                    sum += e;
+                    cnt += 1;
+                }
+                if let Some(e) = cal.tuple_error(&op_id, &[n_id, p_id]) {
+                    sum += e;
+                    cnt += 1;
+                }
+            }
+            // Fallback across any declared 2Q gate if logical gate name (e.g. `cx`) differs from target (`cz`).
+            if cnt == 0 {
+                for entry in &cal.tuples {
+                    if entry.operands.len() == 2
+                        && ((entry.operands[0] == p_id && entry.operands[1] == n_id)
+                            || (entry.operands[0] == n_id && entry.operands[1] == p_id))
+                    {
+                        if let Some(e) = entry.calibration.error_estimate {
+                            if e.is_finite() && (0.0..=1.0).contains(&e) {
+                                sum += e;
+                                cnt += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cnt > 0 {
+            *avg_slot = Some(sum / (cnt as f64));
+        }
+    }
+    target_graph
+        .candidate_order
+        .sort_by(|&a, &b| match (avg_err[a], avg_err[b]) {
+            (Some(ea), Some(eb)) => ea
+                .partial_cmp(&eb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(&b),
+        });
+
+    let multi = find_vf2_matches(
+        &pattern,
+        &target_graph,
+        config.call_limit,
+        config.max_trials.max(1),
+    );
+
+    // Precompute best available 2Q error per undirected physical edge for fast scoring.
+    let mut edge_err: std::collections::HashMap<(usize, usize), f64> =
+        std::collections::HashMap::new();
+    for entry in &cal.tuples {
+        if entry.operands.len() == 2 {
+            if let Some(e) = entry.calibration.error_estimate {
+                if e.is_finite() && (0.0..=1.0).contains(&e) {
+                    let a = entry.operands[0].index();
+                    let b = entry.operands[1].index();
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    let slot = edge_err.entry(key).or_insert(e);
+                    if e < *slot {
+                        *slot = e;
+                    }
+                }
+            }
+        }
+    }
+    let qubit_1q_ro_cost = |p: usize| -> f64 {
+        let pid = PhysicalQubitId::new(p as u32);
+        let mut cost = 0.0;
+        if let Some(ro) = cal.get_qubit(pid).and_then(|q| q.readout_error) {
+            if ro.is_finite() && (0.0..=1.0).contains(&ro) {
+                cost += -(1.0 - ro.clamp(0.0, 1.0 - 1e-12)).ln();
+            }
+        }
+        for name in ["sx", "x", "rx"] {
+            let op_id = TargetOpId::new(name);
+            if let Some(e) = cal.tuple_error(&op_id, &[pid]) {
+                if e.is_finite() && (0.0..=1.0).contains(&e) {
+                    cost += -(1.0 - e.clamp(0.0, 1.0 - 1e-12)).ln();
+                    break;
+                }
+            }
+        }
+        cost
+    };
+    let score_active = |active_map: &[usize]| -> f64 {
+        let mut log_infid = 0.0;
+        let mut q_idx_in_active = vec![usize::MAX; num_logical];
+        for (i, &orig_q) in pattern.active_ids.iter().enumerate() {
+            q_idx_in_active[orig_q] = i;
+            log_infid += qubit_1q_ro_cost(active_map[i]);
+        }
+        for &(u, v) in &raw_edges {
+            let iu = q_idx_in_active[u];
+            let iv = q_idx_in_active[v];
+            if iu != usize::MAX && iv != usize::MAX {
+                let pa = active_map[iu];
+                let pb = active_map[iv];
+                let key = if pa < pb { (pa, pb) } else { (pb, pa) };
+                if let Some(&e) = edge_err.get(&key) {
+                    log_infid += -(1.0 - e.clamp(0.0, 1.0 - 1e-12)).ln();
+                } else {
+                    log_infid += 1.0; // penalize missing edge calibration
+                }
+            }
+        }
+        log_infid
+    };
+
+    let mut best_map: Option<Vec<usize>> = None;
+    let mut best_cost = f64::INFINITY;
+
+    // Evaluate identity embedding as Baseline 0 if it is a valid 0-SWAP embedding.
+    let identity_layout = Layout::identity(num_logical, num_physical)?;
+    if is_zero_swap_layout(circuit, distances, &identity_layout) {
+        let id_active: Vec<usize> = pattern.active_ids.clone();
+        best_cost = score_active(&id_active);
+        best_map = Some(id_active);
+    }
+
+    for active_map in multi.matches {
+        let cost = score_active(&active_map);
+        if cost + 1e-12 < best_cost {
+            best_cost = cost;
+            best_map = Some(active_map);
+        }
+    }
+
+    if let Some(chosen) = best_map {
+        let layout =
+            complete_layout_from_active(num_logical, num_physical, &pattern.active_ids, &chosen)?;
         Ok(Vf2Outcome::Found(Vf2MatchResult {
             layout,
             is_exact: true,

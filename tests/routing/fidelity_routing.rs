@@ -358,6 +358,7 @@ fn test_max_fidelity_lifts_f_est_over_min_swaps_12q_and_27q() {
     );
 
     let cfg_swaps_12 = CompilerConfig {
+        auto_calibration_aware: false,
         router: RouterChoice::Sabre(SabreRouterConfig {
             fidelity_aware: false,
             verify_equivalence: false,
@@ -437,6 +438,7 @@ fn test_max_fidelity_lifts_f_est_over_min_swaps_12q_and_27q() {
     );
 
     let cfg_swaps_27 = CompilerConfig {
+        auto_calibration_aware: false,
         router: RouterChoice::Sabre(SabreRouterConfig {
             fidelity_aware: false,
             verify_equivalence: false,

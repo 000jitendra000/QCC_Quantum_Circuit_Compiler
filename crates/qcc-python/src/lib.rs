@@ -522,6 +522,10 @@ fn build_compiler_config(
     }
     cfg.mcmr_reuse = mcmr_reuse;
 
+    let obj_lower = routing_objective.trim().to_ascii_lowercase();
+    let is_fidelity_obj = matches!(obj_lower.as_str(), "max-fidelity" | "fidelity");
+    cfg.auto_calibration_aware = is_fidelity_obj;
+
     if routing_candidates > 1 {
         let objective = parse_routing_objective(routing_objective)?;
         let search_cfg = MultiCandidateRoutingConfig::builder()
@@ -541,10 +545,7 @@ fn build_compiler_config(
                 ))
             })?;
         cfg.router = RouterChoice::MultiCandidate(Box::new(search_cfg));
-    } else if matches!(
-        routing_objective.trim().to_ascii_lowercase().as_str(),
-        "max-fidelity" | "fidelity"
-    ) {
+    } else if is_fidelity_obj {
         if let RouterChoice::Sabre(ref mut sabre) = cfg.router {
             sabre.fidelity_aware = true;
         }

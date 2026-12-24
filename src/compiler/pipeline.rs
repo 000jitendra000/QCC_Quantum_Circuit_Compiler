@@ -36,6 +36,7 @@ use crate::routing::layout_map::LayoutError;
 use crate::routing::pathfinding::RoutingError;
 use crate::routing::placement::{
     apply_vf2_post_layout, PlacementError, PlacementStrategy, Vf2PostLayoutConfig,
+    DEFAULT_VF2_POST_CALL_LIMIT, DEFAULT_VF2_POST_MAX_TRIALS,
 };
 use crate::routing::sabre::SabreBidirectionalRouter;
 use crate::routing::search::MultiCandidateSearchRunner;
@@ -402,12 +403,19 @@ impl CompilerPipeline {
             self.config.placement_strategy
         };
 
+        let auto_cal_active =
+            self.config.auto_calibration_aware && target.has_non_uniform_calibration_error();
+        let auto_cal_sabre = auto_cal_active && target.has_usable_2q_calibration_edges();
+
         let mut precomputed_lowered: Option<LoweredCandidate> = None;
         let (routed_circuit, mut circuit_layout, routing_report) = match &self.config.router {
             RouterChoice::Sabre(sabre_config) => {
                 let mut cfg = sabre_config.clone();
                 cfg.placement_strategy = effective_placement_strategy;
                 cfg.threads = self.config.threads;
+                if auto_cal_sabre {
+                    cfg.fidelity_aware = true;
+                }
                 let router = SabreBidirectionalRouter::with_config(cfg);
                 let (routed, rep) = router.route_circuit(
                     &translated_circuit,
@@ -460,7 +468,7 @@ impl CompilerPipeline {
                     if self.config.threads.is_some() {
                         cfg.threads = self.config.threads;
                     }
-                    if search_config.objective.requires_calibration() {
+                    if search_config.objective.requires_calibration() || auto_cal_sabre {
                         cfg.fidelity_aware = true;
                     }
                     let router = SabreBidirectionalRouter::with_config(cfg);
@@ -485,17 +493,29 @@ impl CompilerPipeline {
                 } else {
                     // Phase 75: Multi-candidate generation engine
                     let owned_search_cfg;
-                    let effective_search_cfg = if let Some(t) = self.config.threads {
-                        if search_config.threads != Some(t) {
+                    let effective_search_cfg = {
+                        let need_threads = self
+                            .config
+                            .threads
+                            .is_some_and(|t| search_config.threads != Some(t));
+                        let need_cal_obj = auto_cal_sabre
+                            && !search_config.objective.requires_calibration()
+                            && search_config.objective
+                                == crate::routing::search::RoutingObjective::minimize_swaps();
+                        if need_threads || need_cal_obj {
                             let mut c = (**search_config).clone();
-                            c.threads = Some(t);
+                            if let Some(t) = self.config.threads {
+                                c.threads = Some(t);
+                            }
+                            if need_cal_obj {
+                                c.objective =
+                                    crate::routing::search::RoutingObjective::maximize_fidelity();
+                            }
                             owned_search_cfg = c;
                             &owned_search_cfg
                         } else {
                             search_config
                         }
-                    } else {
-                        search_config
                     };
                     let runner = MultiCandidateSearchRunner::new(
                         &translated_circuit,
@@ -946,9 +966,14 @@ impl CompilerPipeline {
         };
 
         // --------------------------------------------------------------------
-        // 4.6 Post-Routing VF2PostLayout Physical Subgraph Remapping (V4-S01.P088)
+        // 4.6 Post-Routing VF2PostLayout Physical Subgraph Remapping (V4-S01.P088 / v1.1-S4)
         // --------------------------------------------------------------------
-        let vf2_post_diag = if self.config.vf2_post_layout {
+        let has_control_flow = final_phys_circuit
+            .graph
+            .nodes()
+            .any(|n| matches!(n.operation, Operation::ControlFlow { .. }));
+        let run_vf2_post = self.config.vf2_post_layout || (auto_cal_active && !has_control_flow);
+        let vf2_post_diag = if run_vf2_post {
             let vf2_start = if self.config.diagnostics.enabled {
                 Some(Instant::now())
             } else {
@@ -961,8 +986,10 @@ impl CompilerPipeline {
             };
 
             let vf2_post_cfg = Vf2PostLayoutConfig {
-                call_limit: self.config.vf2_call_limit,
-                ..Default::default()
+                call_limit: self.config.vf2_call_limit.min(DEFAULT_VF2_POST_CALL_LIMIT),
+                max_trials: DEFAULT_VF2_POST_MAX_TRIALS,
+                strict_direction: true,
+                prefer_lower_index_when_uncalibrated: false,
             };
             let vf2_rep = apply_vf2_post_layout(
                 &mut final_phys_circuit,

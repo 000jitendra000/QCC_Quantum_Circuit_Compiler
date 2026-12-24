@@ -905,16 +905,28 @@ impl SabreBidirectionalRouter {
             }
             None => match self.config.placement_strategy {
                 PlacementStrategy::Vf2 { call_limit } => {
+                    let use_cal_vf2 =
+                        fidelity_matrix.is_some() && target.has_non_uniform_calibration_error();
                     let vf2_cfg = Vf2Config {
                         call_limit,
-                        max_trials: 1,
+                        max_trials: if use_cal_vf2 { 64 } else { 1 },
                         strict_direction: false,
                     };
-                    match find_vf2_layout_for_circuit_with_distances(
-                        circuit,
-                        &cache.distances,
-                        &vf2_cfg,
-                    )? {
+                    let outcome = if use_cal_vf2 {
+                        crate::routing::placement::find_best_vf2_layout_for_calibrated_target(
+                            circuit,
+                            target,
+                            &cache.distances,
+                            &vf2_cfg,
+                        )?
+                    } else {
+                        find_vf2_layout_for_circuit_with_distances(
+                            circuit,
+                            &cache.distances,
+                            &vf2_cfg,
+                        )?
+                    };
+                    match outcome {
                         Vf2Outcome::Found(matched) => matched.layout,
                         Vf2Outcome::NotEmbeddable { .. } | Vf2Outcome::CallLimitReached { .. } => {
                             if let Some(ref fmat) = fidelity_matrix {

@@ -558,3 +558,210 @@ def test_python_dd_xy4_on_timed_target_matches_statevector() -> None:
     # Invalid dd_sequence fails closed.
     with pytest.raises(TranspilerError, match="dd_sequence"):
         compile_with_qcc(qc, target=target, dd_sequence="invalid_dd")
+
+
+def _build_noisy_qiskit_target_from_preset(
+    preset: str,
+    *,
+    noisy_cutoff: int,
+    include_t1_t2: bool = False,
+) -> Target:
+    import sys
+
+    sys.path.insert(0, "tools/independent_oracle/benchmarks")
+    import s09_suite
+    from qiskit.circuit.library import CZGate, Measure, RZZGate, XGate
+
+    num_q, edges, basis, is_heron = s09_suite._undirected_edges_for_preset(preset)
+    qprops = (
+        [QubitProperties(t1=150e-6, t2=100e-6, frequency=5.0e9 + 1e7 * q) for q in range(num_q)]
+        if include_t1_t2
+        else None
+    )
+    target = Target(num_qubits=num_q, qubit_properties=qprops)
+    target.add_instruction(
+        RZGate(0),
+        {(q,): InstructionProperties(duration=0.0, error=None) for q in range(num_q)},
+    )
+    target.add_instruction(
+        SXGate(),
+        {
+            (q,): InstructionProperties(
+                duration=40e-9,
+                error=0.005 if q < noisy_cutoff else 0.0003,
+            )
+            for q in range(num_q)
+        },
+    )
+    target.add_instruction(
+        XGate(),
+        {
+            (q,): InstructionProperties(
+                duration=40e-9,
+                error=0.005 if q < noisy_cutoff else 0.0003,
+            )
+            for q in range(num_q)
+        },
+    )
+    target.add_instruction(
+        Measure(),
+        {
+            (q,): InstructionProperties(
+                duration=800e-9,
+                error=0.08 if q < noisy_cutoff else 0.01,
+            )
+            for q in range(num_q)
+        },
+    )
+    if is_heron:
+        cz_map: dict[tuple[int, int], InstructionProperties] = {}
+        rzz_map: dict[tuple[int, int], InstructionProperties] = {}
+        for u, v in edges:
+            err = 0.06 if (u < noisy_cutoff or v < noisy_cutoff) else 0.003
+            cz_map[(u, v)] = InstructionProperties(duration=68e-9, error=err)
+            cz_map[(v, u)] = InstructionProperties(duration=68e-9, error=err)
+            rzz_map[(u, v)] = InstructionProperties(duration=68e-9, error=err)
+            rzz_map[(v, u)] = InstructionProperties(duration=68e-9, error=err)
+        target.add_instruction(CZGate(), cz_map)
+        target.add_instruction(RZZGate(0.5), rzz_map)
+    else:
+        cx_map = {}
+        for u, v in edges:
+            err = 0.06 if (u < noisy_cutoff or v < noisy_cutoff) else 0.003
+            cx_map[(u, v)] = InstructionProperties(duration=300e-9, error=err)
+            cx_map[(v, u)] = InstructionProperties(duration=300e-9, error=err)
+        target.add_instruction(CXGate(), cx_map)
+    return target
+
+
+def _compute_target_esp(qc: QuantumCircuit, target: Target) -> float:
+    import math
+
+    log_infid = 0.0
+    for inst in qc.data:
+        name = inst.operation.name
+        if name in {"barrier", "rz"}:
+            continue
+        qargs = tuple(qc.find_bit(q).index for q in inst.qubits)
+        props = target[name].get(qargs)
+        if props is None and len(qargs) == 2:
+            props = target[name].get((qargs[1], qargs[0]))
+        if props is not None and props.error is not None:
+            e = min(max(float(props.error), 0.0), 1.0 - 1e-12)
+            log_infid += -math.log(1.0 - e)
+    return math.exp(-log_infid)
+
+
+def _assert_active_statevector_equiv(
+    logical_qc: QuantumCircuit,
+    phys_qc: QuantumCircuit,
+    final_idx: list[int],
+    *,
+    tol: float = 1e-12,
+) -> float:
+    """Verify unitary statevector equivalence on active physical qubits (plus zero ops on ancillas)."""
+    n_log = logical_qc.num_qubits
+    active_set = sorted({phys_qc.find_bit(q).index for inst in phys_qc.data for q in inst.qubits})
+    assert set(final_idx).issubset(set(active_set))
+    assert len(active_set) <= 14, f"too many active qubits for dense SV check: {len(active_set)}"
+    remap = {p: i for i, p in enumerate(active_set)}
+    sub = QuantumCircuit(len(active_set))
+    sub.global_phase = phys_qc.global_phase
+    for inst in phys_qc.data:
+        if inst.operation.name == "barrier":
+            continue
+        sub.append(inst.operation, [sub.qubits[remap[phys_qc.find_bit(q).index]] for q in inst.qubits])
+
+    sv_log = Statevector.from_instruction(logical_qc).data
+    sv_phys = Statevector.from_instruction(sub).data
+    expected = np.zeros(1 << len(active_set), dtype=complex)
+    for x in range(1 << n_log):
+        p_idx = 0
+        for q_i in range(n_log):
+            if (x >> q_i) & 1:
+                p_idx |= 1 << remap[int(final_idx[q_i])]
+        expected[p_idx] = sv_log[x]
+
+    overlap = np.vdot(expected, sv_phys)
+    if abs(overlap) > 1e-15:
+        sv_phys = sv_phys * (overlap.conjugate() / abs(overlap))
+    err = float(np.max(np.abs(expected - sv_phys)))
+    assert err < tol, f"active statevector mismatch: {err:.3e}"
+    return err
+
+
+def test_sprint4_noisy_heavy_hex_27_vf2_post_layout_and_measurement_layout() -> None:
+    from qiskit.circuit.library import QFTGate
+
+    target = _build_noisy_qiskit_target_from_preset("heavy_hex_27", noisy_cutoff=12)
+
+    # 1. GHZ-6 with terminal measurements verifying TranspileLayout + bitstring probabilities
+    qc_meas = QuantumCircuit(6, 6)
+    qc_meas.h(0)
+    for i in range(5):
+        qc_meas.cx(i, i + 1)
+    qc_meas.measure(range(6), range(6))
+
+    p_hop = QccTranspilePass(target=target, opt_level=2, routing_objective="min-swaps")
+    out_hop = PassManager([p_hop]).run(qc_meas)
+
+    p_cal = QccTranspilePass(target=target, opt_level=2, routing_objective="max-fidelity")
+    out_cal = PassManager([p_cal]).run(qc_meas)
+
+    esp_hop = _compute_target_esp(out_hop, target)
+    esp_cal = _compute_target_esp(out_cal, target)
+    assert esp_cal > esp_hop, f"expected cal ESP {esp_cal:.6f} > hop ESP {esp_hop:.6f}"
+
+    # Verify exact TranspileLayout mapping and ideal GHZ measurement probabilities
+    init_layout = p_cal.property_set["layout"]
+    final_layout = p_cal.property_set["final_layout"]
+    assert init_layout is not None and final_layout is not None
+    final_idx_ghz: list[int] = []
+    for c_idx in range(6):
+        p_init = init_layout[qc_meas.qubits[c_idx]]
+        final_idx_ghz.append(int(final_layout[out_cal.qubits[p_init]]))
+    for inst in out_cal.data:
+        if inst.operation.name == "measure":
+            p_idx = out_cal.find_bit(inst.qubits[0]).index
+            c_idx = out_cal.find_bit(inst.clbits[0]).index
+            assert p_idx >= 12, f"expected clean zone >=12, got q{p_idx}"
+            assert final_idx_ghz[c_idx] == p_idx
+    qc_ghz_u = qc_meas.remove_final_measurements(inplace=False)
+    out_cal_u = out_cal.remove_final_measurements(inplace=False)
+    _assert_active_statevector_equiv(qc_ghz_u, out_cal_u, final_idx_ghz, tol=1e-12)
+
+    # 2. QFT-6 (SWAP-routed) beats min-swaps on ESP and matches exact Statevector
+    qc_qft = QuantumCircuit(6)
+    qc_qft.append(QFTGate(6), range(6))
+    qc_qft = qc_qft.decompose()
+    p_hop_q = QccTranspilePass(target=target, opt_level=2, routing_objective="min-swaps")
+    out_hop_q = PassManager([p_hop_q]).run(qc_qft)
+    p_cal_q = QccTranspilePass(target=target, opt_level=2, routing_objective="max-fidelity")
+    out_cal_q = PassManager([p_cal_q]).run(qc_qft)
+    assert _compute_target_esp(out_cal_q, target) > _compute_target_esp(out_hop_q, target)
+    il_q = p_cal_q.property_set["layout"]
+    fl_q = p_cal_q.property_set["final_layout"]
+    final_idx_q = [int(fl_q[out_cal_q.qubits[il_q[qc_qft.qubits[i]]]]) for i in range(6)]
+    _assert_active_statevector_equiv(qc_qft, out_cal_q, final_idx_q, tol=1e-12)
+
+
+def test_sprint4_noisy_heron_133_target_cz_rzz_calibration_and_esp() -> None:
+    import math
+
+    target = _build_noisy_qiskit_target_from_preset("heavy_hex_133_fractional", noisy_cutoff=50)
+    qc = QuantumCircuit(8, 8)
+    qc.h(0)
+    for i in range(7):
+        qc.cx(i, i + 1)
+    qc.measure(range(8), range(8))
+
+    out_hop = compile_with_qcc(qc, target=target, opt_level=2, routing_objective="min-swaps")
+    out_cal = compile_with_qcc(qc, target=target, opt_level=2, routing_objective="max-fidelity")
+    esp_hop = _compute_target_esp(out_hop, target)
+    esp_cal = _compute_target_esp(out_cal, target)
+    assert esp_cal > esp_hop, f"Heron 133q cal ESP {esp_cal:.6f} must beat hop ESP {esp_hop:.6f}"
+    for inst in out_cal.data:
+        if inst.operation.name == "rzz":
+            theta = float(inst.operation.params[0])
+            assert 0.0 < theta <= math.pi / 2.0 + 1e-12
+

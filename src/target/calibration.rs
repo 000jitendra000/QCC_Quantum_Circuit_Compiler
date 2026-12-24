@@ -563,6 +563,48 @@ impl TargetCalibration {
         self.get_tuple(op, operands).and_then(|t| t.error_estimate)
     }
 
+    /// Returns `true` when this calibration carries at least two distinct finite error values
+    /// (differing by more than `1e-12`) across tuples of the same operation or across per-qubit
+    /// readout errors.
+    ///
+    /// Uniform-error and timing-only calibrations return `false` so compilation keeps its
+    /// zero-overhead noiseless fast path.
+    pub fn has_non_uniform_errors(&self) -> bool {
+        const EPS: f64 = 1e-12;
+
+        // Per-qubit readout error spread.
+        let mut ro_min: Option<f64> = None;
+        let mut ro_max: Option<f64> = None;
+        for entry in &self.qubits {
+            if let Some(e) = entry.calibration.readout_error {
+                if e.is_finite() && (0.0..=1.0).contains(&e) {
+                    ro_min = Some(ro_min.map_or(e, |m| m.min(e)));
+                    ro_max = Some(ro_max.map_or(e, |m| m.max(e)));
+                    if ro_max.unwrap_or(0.0) - ro_min.unwrap_or(0.0) > EPS {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Per-operation tuple error spread (same gate name across distinct physical tuples).
+        let mut op_bounds: BTreeMap<&TargetOpId, (f64, f64)> = BTreeMap::new();
+        for entry in &self.tuples {
+            if let Some(e) = entry.calibration.error_estimate {
+                if e.is_finite() && (0.0..=1.0).contains(&e) {
+                    let bounds = op_bounds.entry(&entry.operation).or_insert((e, e));
+                    bounds.0 = bounds.0.min(e);
+                    bounds.1 = bounds.1.max(e);
+                    if bounds.1 - bounds.0 > EPS {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+
     /// Sets the pairwise static ZZ crosstalk rate (Hz) for an undirected physical qubit pair.
     ///
     /// Keys are canonicalized to `(min(a, b), max(a, b))`.

@@ -32,3 +32,6 @@ mod sprint2_v1_1_routing;
 
 #[path = "compiler/sprint3_v1_1_perf.rs"]
 mod sprint3_v1_1_perf;
+
+#[path = "compiler/sprint4_v1_1_calibration.rs"]
+mod sprint4_v1_1_calibration;

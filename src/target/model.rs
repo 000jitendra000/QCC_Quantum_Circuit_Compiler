@@ -222,6 +222,32 @@ impl Target {
         self.operations.contains_key(&TargetOpId::new(name))
     }
 
+    /// Returns `true` when this target carries non-uniform per-qubit readout or per-tuple gate
+    /// calibration errors (differing by `> 1e-12`).
+    ///
+    /// Returns `false` for noiseless and uniform-error targets so callers take the zero-overhead
+    /// fast path.
+    pub fn has_non_uniform_calibration_error(&self) -> bool {
+        self.calibration
+            .as_ref()
+            .is_some_and(TargetCalibration::has_non_uniform_errors)
+    }
+
+    /// Returns `true` when this target carries calibration data with at least one usable
+    /// two-qubit coupling edge carrying a finite error rate in `[0.0, 1.0)`.
+    pub fn has_usable_2q_calibration_edges(&self) -> bool {
+        let Some(cal) = &self.calibration else {
+            return false;
+        };
+        cal.tuples.iter().any(|entry| {
+            entry.operands.len() == 2
+                && entry
+                    .calibration
+                    .error_estimate
+                    .is_some_and(|e| e.is_finite() && (0.0..1.0).contains(&e))
+        })
+    }
+
     /// Checks whether an operation is supported on the given physical operand tuple.
     pub fn is_valid_operand_tuple(&self, op_name: &str, operands: &[PhysicalQubitId]) -> bool {
         self.operation(op_name)

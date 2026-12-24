@@ -24,13 +24,16 @@ pub use interaction_graph::InteractionGraph;
 pub use score::PlacementScore;
 pub use strategy::{PlacementError, PlacementResult, PlacementStrategy};
 pub use trivial::{IdentityPlacer, RandomPlacer};
-pub(crate) use vf2::find_vf2_layout_for_circuit_with_distances;
+pub(crate) use vf2::{
+    find_best_vf2_layout_for_calibrated_target, find_vf2_layout_for_circuit_with_distances,
+};
 pub use vf2::{
     find_vf2_layout, find_vf2_layout_for_circuit, is_zero_swap_layout, Vf2Config, Vf2MatchResult,
     Vf2MultiMatchResult, Vf2Outcome, DEFAULT_VF2_CALL_LIMIT, DEFAULT_VF2_MAX_TRIALS,
 };
 pub use vf2_post::{
     apply_vf2_post_layout, SubgraphScore, Vf2PostLayoutConfig, Vf2PostLayoutReport,
+    DEFAULT_VF2_POST_CALL_LIMIT, DEFAULT_VF2_POST_MAX_TRIALS,
 };
 pub use weighted::WeightedPlacer;
 

@@ -131,6 +131,10 @@ pub struct CompilerConfig {
     pub use_vf2_layout: bool,
     /// Whether to run post-routing `VF2PostLayout` physical subgraph remapping before legality validation (default: false).
     pub vf2_post_layout: bool,
+    /// Whether non-uniform target calibration errors automatically activate error-weighted SABRE
+    /// and post-routing `VF2PostLayout` (default: `true`; zero-overhead no-op on noiseless or
+    /// uniform-error targets).
+    pub auto_calibration_aware: bool,
     /// Recursive DFS call limit for bounded VF2 subgraph isomorphism queries (default: `50_000`).
     pub vf2_call_limit: usize,
     /// Whether multi-candidate routing scores the top-K candidates *after* Stage 4/4.5 KAK consolidation (default: false).
@@ -168,6 +172,7 @@ impl Default for CompilerConfig {
             kak_resynthesis: true,
             use_vf2_layout: true,
             vf2_post_layout: false,
+            auto_calibration_aware: true,
             vf2_call_limit: DEFAULT_VF2_CALL_LIMIT,
             score_after_kak: false,
             post_kak_top_k: 4,
@@ -321,6 +326,13 @@ impl CompilerConfig {
     /// Configures whether post-routing `VF2PostLayout` physical subgraph remapping runs before Stage 5 legality validation.
     pub fn with_vf2_post_layout(mut self, enabled: bool) -> Self {
         self.vf2_post_layout = enabled;
+        self
+    }
+
+    /// Configures whether non-uniform target calibration errors automatically enable
+    /// error-weighted SABRE and post-routing `VF2PostLayout`.
+    pub fn with_auto_calibration_aware(mut self, enabled: bool) -> Self {
+        self.auto_calibration_aware = enabled;
         self
     }
 
