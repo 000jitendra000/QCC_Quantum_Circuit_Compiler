@@ -17,3 +17,4 @@ qcc = "qcc_py.qiskit_plugin:QccRoutingStagePlugin"
 python-source = "python"
 module-name = "qcc_py._qcc_py"
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
+exclude = ["dist/**", "target/**", "**/*.pyc", "**/__pycache__/**"]

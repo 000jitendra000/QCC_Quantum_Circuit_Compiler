@@ -56,11 +56,11 @@ jobs:
         with:
           working-directory: crates/qcc-python
           command: sdist
-          args: --out dist
+          args: -o "${{ runner.temp }}/sdist-out"
       - uses: actions/upload-artifact@v4
         with:
           name: sdist-qcc-py
-          path: crates/qcc-python/dist/*.tar.gz
+          path: ${{ runner.temp }}/sdist-out/*.tar.gz
 
   macos:
     name: macOS (${{ matrix.target }})

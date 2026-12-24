@@ -115,13 +115,25 @@ fn count_slice_cx_and_non_cx<'a>(ops: impl Iterator<Item = &'a Operation>) -> (u
 }
 
 /// Finds a guaranteed-safe internal `anchor_id` inside `targets` whose topological position
-/// lies strictly after every external ancestor of `targets` and before every external descendant.
+/// lies strictly after every external ancestor (using already-contracted batch anchor positions
+/// when an ancestor belongs to a previously batched slice) and strictly before every external
+/// descendant (using contracted batch anchor positions likewise).
+///
+/// This guarantees the single-pass `replace_sequences_batch` rebuild produces a valid linear
+/// extension of the contracted slice DAG with zero inter-slice causal inversions.
 fn find_safe_anchor(
     circuit: &Circuit,
     targets: &[OperationId],
     topo_idx: &HashMap<OperationId, usize>,
+    contracted_anchor_pos: &HashMap<OperationId, usize>,
 ) -> Option<OperationId> {
     let target_set: HashSet<OperationId> = targets.iter().copied().collect();
+    let eff_pos = |id: OperationId| -> Option<usize> {
+        contracted_anchor_pos
+            .get(&id)
+            .copied()
+            .or_else(|| topo_idx.get(&id).copied())
+    };
 
     let mut min_pos = 0usize;
     let mut visited: HashSet<OperationId> = HashSet::new();
@@ -130,7 +142,7 @@ fn find_safe_anchor(
         for (pred, _) in circuit.graph.predecessors(cur) {
             if visited.insert(pred) {
                 if !target_set.contains(&pred) {
-                    if let Some(&pi) = topo_idx.get(&pred) {
+                    if let Some(pi) = eff_pos(pred) {
                         min_pos = min_pos.max(pi + 1);
                     }
                 }
@@ -146,7 +158,7 @@ fn find_safe_anchor(
         for (succ, _) in circuit.graph.successors(cur) {
             if visited.insert(succ) {
                 if !target_set.contains(&succ) {
-                    if let Some(&si) = topo_idx.get(&succ) {
+                    if let Some(si) = eff_pos(succ) {
                         max_pos = max_pos.min(si);
                     }
                 }
@@ -234,6 +246,7 @@ impl PhasePolynomialPass {
 
         let mut batch_replacements: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
             Vec::new();
+        let mut contracted_anchor_pos: HashMap<OperationId, usize> = HashMap::new();
         let mut individual_replacements: Vec<(Vec<OperationId>, Vec<Operation>, f64)> = Vec::new();
         let mut net_phase_delta = 0.0_f64;
 
@@ -281,7 +294,14 @@ impl PhasePolynomialPass {
                 continue;
             }
 
-            if let Some(anchor_id) = find_safe_anchor(circuit, &slice.op_ids, &topo_idx) {
+            if let Some(anchor_id) =
+                find_safe_anchor(circuit, &slice.op_ids, &topo_idx, &contracted_anchor_pos)
+            {
+                if let Some(&anchor_pos) = topo_idx.get(&anchor_id) {
+                    for &id in &slice.op_ids {
+                        contracted_anchor_pos.insert(id, anchor_pos);
+                    }
+                }
                 stats.slices_accepted += 1;
                 net_phase_delta += cand_phase;
                 batch_replacements.push((slice.op_ids, anchor_id, cand_ops));

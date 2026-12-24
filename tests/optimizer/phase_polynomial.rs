@@ -417,3 +417,36 @@ fn parity_gadget_compression_and_barrier_isolation() {
     // Silence unused import warning when only initial-state simulator is used.
     let _ = execute_circuit(&c_lin);
 }
+
+#[test]
+fn regression_ci_proptest_12_gate_x_cx_tdg_sdg_exact_phase() {
+    // Exact minimal failing input from CI run 51542022255 (job 159293002130).
+    let gates = vec![
+        RandomGate::X(0),
+        RandomGate::X(3),
+        RandomGate::X(3),
+        RandomGate::Cx(4, 3),
+        RandomGate::Cx(3, 1),
+        RandomGate::X(5),
+        RandomGate::Tdg(0),
+        RandomGate::Sdg(4),
+        RandomGate::Cx(3, 0),
+        RandomGate::Cx(5, 1),
+        RandomGate::S(3),
+        RandomGate::Sdg(3),
+    ];
+    let orig = build_circuit(6, &gates);
+    let mut opt = orig.clone();
+    let mut pass = PhasePolynomialPass::new();
+    let stats = pass.run_with_stats(&mut opt).expect("pass succeeds");
+    opt.validate().expect("valid acyclic DAG after pass");
+    assert!(
+        stats.cx_after <= stats.cx_before,
+        "CNOT regression: {} -> {}",
+        stats.cx_before,
+        stats.cx_after
+    );
+    let probe = make_superposition_probe(6);
+    let diff = max_strict_diff(&orig, &opt, &probe);
+    assert!(diff < 1e-12, "strict state diff {diff:.3e} >= 1e-12");
+}
