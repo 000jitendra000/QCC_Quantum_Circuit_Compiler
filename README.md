@@ -38,6 +38,13 @@ global phase) with strict `ADR-0001` clean-ancilla enforcement, and physical
 outputs can be independently verified against Qiskit `2.6.2` via the
 independent verification oracle.
 
+### Install & Live Registries
+
+- **Python (`qcc-py`, `cp310-abi3`, zero required dependencies)**: `pip install qcc-py` — [PyPI](https://pypi.org/project/qcc-py/)
+- **Rust (`qcc` compiler & CLI)**: `cargo add qcc` / `cargo install qcc` — [crates.io/crates/qcc](https://crates.io/crates/qcc)
+- **Rust FTQC (`qcc-ftqc`)**: `cargo add qcc-ftqc` — [crates.io/crates/qcc-ftqc](https://crates.io/crates/qcc-ftqc)
+- **Browser WASM Playground**: [000jitendra000.github.io/QCC_Quantum_Circuit_Compiler](https://000jitendra000.github.io/QCC_Quantum_Circuit_Compiler/) *(deployed automatically from [`web/playground/`](./web/playground/README.md) via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml))*
+
 ---
 
 ## Project Status
@@ -328,7 +335,7 @@ Measured in-process via `QccTranspilePass` (`qcc-py 0.6.5`) vs. `qiskit.transpil
 
 ## Python & Qiskit 2.6 Integration (`crates/qcc-python`)
 
-`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 0.7.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
+`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 1.1.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
 
 ```python
 from qiskit import QuantumCircuit, transpile
@@ -345,6 +352,28 @@ phys_qc = compile_with_qcc(qc, coupling_map=cm, routing_candidates=4)
 
 # Or use QCC inside Qiskit's PassManager via the registered routing stage plugin
 qiskit_qc = transpile(qc, coupling_map=cm, basis_gates=["rz", "sx", "cx"], routing_method="qcc")
+```
+
+### Qiskit V2 Primitives (`StatevectorSampler`) Quickstart
+
+```python
+from qiskit import QuantumCircuit
+from qiskit.primitives import StatevectorSampler
+from qiskit.transpiler import CouplingMap, PassManager
+from qcc_py import QccTranspilePass
+
+qc = QuantumCircuit(3)
+qc.h(0)
+qc.cx(0, 2)
+qc.measure_all()
+
+cm = CouplingMap.from_line(3, bidirectional=True)
+pm = PassManager([QccTranspilePass(coupling_map=cm, opt_level=2)])
+isa_qc = pm.run(qc)
+
+result = StatevectorSampler(seed=42).run([isa_qc], shots=1024).result()
+counts = result[0].data.meas.get_counts()
+print(counts)  # {'101': 509, '000': 515}
 ```
 
 ---
@@ -545,3 +574,11 @@ AI coding agents and human contributors must consult:
 - **Complex Arithmetic**: `num-complex` (`Complex64`, Milestone M1)
 - **Random Number Generation**: `rand` (Seeded deterministic RNG, Milestone M1)
 - **Text Interchange**: OpenQASM 3.0 supported subset
+
+---
+
+## Support & Maintenance
+
+- **Bug Reports & Questions**: Open an issue on [GitHub Issues](https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler/issues).
+- **Maintenance & Stability**: QCC is actively maintained under the [Semantic Versioning `1.x` policy](./docs/SEMVER_POLICY.md) across `qcc`, `qcc-py`, `qcc-capi`, `qcc-ftqc`, and `qcc-wasm` (`experimental-qldpc` remains quarantined behind an opt-in feature flag).
+- **Code of Conduct**: Participation is governed by the Contributor Covenant v2.1 in [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).

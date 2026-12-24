@@ -370,3 +370,33 @@ pub fn emit_qir_json(qasm: &str, profile: &str) -> String {
     })
     .unwrap_or_else(|e| err_json(format!("serialization error: {e}")))
 }
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_bindings {
+    use wasm_bindgen::prelude::wasm_bindgen;
+
+    #[wasm_bindgen(js_name = "qcc_wasm_version")]
+    pub fn qcc_wasm_version_js() -> String {
+        crate::qcc_wasm_version().to_string()
+    }
+
+    #[wasm_bindgen(js_name = "list_target_presets_json")]
+    pub fn list_target_presets_json_js() -> String {
+        crate::list_target_presets_json()
+    }
+
+    #[wasm_bindgen(js_name = "compile_qasm_json")]
+    pub fn compile_qasm_json_js(qasm: &str, target_preset: &str, opt_level: u8) -> String {
+        crate::compile_qasm_json(qasm, target_preset, opt_level)
+    }
+
+    #[wasm_bindgen(js_name = "emit_mlir_json")]
+    pub fn emit_mlir_json_js(qasm: &str, dialect: &str) -> String {
+        crate::emit_mlir_json(qasm, dialect)
+    }
+
+    #[wasm_bindgen(js_name = "emit_qir_json")]
+    pub fn emit_qir_json_js(qasm: &str, profile: &str) -> String {
+        crate::emit_qir_json(qasm, profile)
+    }
+}

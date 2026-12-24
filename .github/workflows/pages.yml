@@ -1,0 +1,68 @@
+name: Deploy WASM Playground to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/qcc-wasm/**'
+      - 'web/playground/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build qcc-wasm & stage playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Build crates/qcc-wasm web bundle
+        run: wasm-pack build crates/qcc-wasm --target web --release --out-dir ../../web/playground/pkg
+
+      - name: Stage static _site/ bundle
+        run: |
+          rm -f web/playground/pkg/.gitignore
+          rm -rf _site
+          mkdir -p _site
+          cp -r web/playground/. _site/
+          touch _site/.nojekyll
+          test -f _site/index.html
+          test -f _site/pkg/qcc_wasm.js
+          ls _site/pkg/*.wasm
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy artifact to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
