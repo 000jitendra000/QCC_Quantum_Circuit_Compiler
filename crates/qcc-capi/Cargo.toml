@@ -2,7 +2,7 @@
 
 [package]
 name = "qcc-capi"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Isolated C99 ABI bindings for the Quantum Circuit Compiler (QCC)"

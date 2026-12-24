@@ -99,7 +99,7 @@ class TestQccCapiCtypes(unittest.TestCase):
 
     def test_ctypes_version_and_bell_compile(self) -> None:
         ver = self._take_str(self.lib.qcc_version())
-        self.assertEqual(ver, "1.0.0")
+        self.assertEqual(ver, "1.1.0")
 
         c = ctypes.c_void_p()
         self.assertEqual(self.lib.qcc_circuit_new(b"bell_ct", 2, 0, ctypes.byref(c)), 0)

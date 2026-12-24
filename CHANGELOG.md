@@ -1,9 +1,36 @@
 # Changelog
 
 All notable changes to QCC (**Quantum Circuit Compiler**) across Roadmap v4.0
-(`v0.6.0` through `v1.0.0`) are documented here. Starting at `v1.0.0`, all
+(`v0.6.0` through `v1.0.0`) and `v1.1.0` are documented here. Starting at `v1.0.0`, all
 stable surfaces follow [Semantic Versioning 2.0.0](https://semver.org/) per
 [`docs/SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md).
+
+## [1.1.0] - 2026-12-24
+
+### Added
+- **8 Standard 2Q Gate Lowerings (`aef89cc`)**: Exact zero-global-phase decompositions for `cy`, `cs`, `csdg`, `csx`, `dcx`, `iswap`, `rxx`, and `ryy` across the OpenQASM 3 frontend (`BasisTranslationEngine` / `RuleRegistry`) and `crates/qcc-python/` (`qcc_py`), unblocking `benchpress` Clifford-20 (`cy`) compilation.
+- **Automatic Calibration-Aware Compilation (`9e4c786`)**:
+  - Added `TargetCalibration::has_non_uniform_errors()`, `Target::has_non_uniform_calibration_error()`, and `Target::has_usable_2q_calibration_edges()` so noiseless and uniform-error targets take a zero-overhead fast path.
+  - Added `find_best_vf2_layout_for_calibrated_target` (initial `VF2` 0-SWAP selection across up to 64 embeddings), `auto_calibration_aware` error-weighted SABRE activation, and Stage 4.6 `VF2PostLayout` with exact cumulative `-ln(1 - e)` log-infidelity scoring (handling uncalibrated virtual `rz`, symmetric `cz`/`rzz`/`swap` tuple fallback, and 1Q+measurement-only remapping) while preserving explicit `routing_objective="min-swaps"` as the hop-count baseline in `qcc-py`.
+- **On-Demand External Verification Workflows (`0df3217`, `211a34d`, `86aa99c`)**: Added `.github/workflows/external-verify.yml` (real LLVM 20.1.8 `llvm-as` + `qir-runner 0.9.7` + real LLVM PGO) and `.github/workflows/external-benchmarks.yml` (`mqt-bench 2.4.0` + `Qiskit/benchpress`).
+
+### Performance
+- **SABRE Hot-Loop & Depth-Aware Parallel Multi-Trial Routing (`2b5d12c`, `c9e5fbb`)**: Cut SABRE hot-loop heap allocations by **`-86.7%` to `-88.5%`** on `127q`/`156q`, added depth-aware tie-breaking and deterministic parallel multi-trial sweeps (`t=1 == t=4` bit-identical OpenQASM 3 SHA-256), and anchored `VF2` Candidate 0 so `ghz_50_heron` stays at `0` SWAPs under `B=4+skak`.
+- **Post-Routing Zero-Clone Fast Paths & KAK / `O3` Tuning (`c9e5fbb`)**:
+  - Zero-alloc stack-buffer legality bypass in `TwoQubitDirectionCorrector` (`-79.2%` on `127q`, **`-94.8%`** on `156q`) and `BasisTranslationEngine::translate_circuit_in_place`.
+  - Selective dirty-qubit eviction in `KakResynthesisPass` (`-84.9%` on `156q`, `-79.0%` allocs) and `>= 25%` wide-slice (`>= 4q`) `O3` locality gate in `PhasePolynomialPass` (`qft_20 O3`: `1,089 -> 860` 2Q).
+- **Live GitHub Actions `v1.0.0 -> Track 3` Highlights** *(measured on pre-tag Track 3 candidate commit `c9e5fbb`)*:
+  - **External QIR 2.0**: **`10/10` passed** against real `Ubuntu LLVM 20.1.8` + `qir-runner 0.9.7`.
+  - **Real LLVM PGO**: `heavy_hex_156_frac|O2|t=4` **`-12.1%` faster** vs. `v1.0.0` PGO (`2,099.98 -> 1,844.88 ms`) with **`-63.9%` depth** (`13,522 -> 4,884`) and `-627` 2Q gates (`-3.45%` to `-6.76%` PGO speedup over non-PGO Track 3).
+  - **`mqt-bench 2.4.0` + `Qiskit/benchpress` (`43` workloads)**: **`43/43` QCC pass rate** (`0` QCC errors, `214/214` legal, `0` Heron OOD `rzz` vs. Qiskit `658`), **`98.4%` aggregate `O2 B=1` `D2Q` gap closure** (`+685 -> +11`), **`O2 B=4+skak` winning aggregate `D2Q` (`-17`)**, `-40%` smaller `2Q` gap (`+2,864 -> +1,720`), and **`2.68×` faster total `O2` compile time** than `Qiskit 2.6.3` (`1.77 s` vs. `4.75 s`).
+
+### Fixed
+- **Terminal-`measure` Routing & Layout Chaining (`aef89cc`)**: Implemented `split_terminal_measures` in Rust bidirectional SABRE and fixed `qcc-py` `effective_num_physical` layout chaining (`ghz_5_with_measure` probe: `fail -> pass`).
+- **`PhasePolynomialPass` Batch-Anchor Soundness (`db30fab`)**: Fixed `find_safe_anchor` to track contracted batch anchor positions (`contracted_anchor_pos`), eliminating an inter-slice causal inversion caught by the 12-gate CI proptest case (`PROPTEST_CASES=2000`: `0` failures).
+- **CI Packaging & Oracle Thresholds (`aef89cc`, `db30fab`)**: Updated `mqt-bench 2.4.0` suite names (`vqe_real_amp`, `vqe_su2`), updated `test_kak_resynthesis.py` for KAK-optimal `08_qft4_showcase_ring` (`18 == 18`; `150 -> 131` aggregate CX), prevented recursive `maturin sdist` self-packing in `.github/workflows/wheels.yml` + `pyproject.toml`, and cleared Cargo 1.100 `redundant_homepage` warnings.
+
+### Compatibility
+- Strict SemVer `1.x` backward compatibility preserved across all 5 workspaces (`46/46` C99 ABI symbols unchanged, MSRV `1.80`, zero `unsafe` across `src/`, `crates/qcc-python/src/`, `crates/qcc-ftqc/src/`, and `crates/qcc-wasm/src/`).
 
 ## `v1.0.0` — 2026-12-22 (Stage `V4-S10`, Phases `140–145`, [`ADR-0017`](./docs/decisions/ADR-0017-v1-packaging-abi-semver.md))
 

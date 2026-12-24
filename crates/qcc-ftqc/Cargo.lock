@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "qcc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "num-complex",
  "petgraph",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "qcc-ftqc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "qcc",
  "serde",

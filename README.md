@@ -8,7 +8,7 @@ OpenQASM 3 circuits through optimization, native basis synthesis (`{rz, sx, cx}`
 OpenQASM 3 / MLIR / QIR 2.0 emission.
 
 ```bash
-# Default -O2 optimization & routing (live v1.0.0 output)
+# Default -O2 optimization & routing (live v1.1.0 output)
 ./target/release/qcc compile --target linear -O2 --stats examples/commutative_cancellation.qasm
 ```
 
@@ -42,8 +42,13 @@ independent verification oracle.
 
 ## Project Status
 
-- **Current Release**: **`v1.0.0`** (Roadmap v4.0 **COMPLETE** — Stages `V4-S01`–`V4-S10`, Phases `86–145`, across **5 isolated workspaces**: `qcc`, `qcc-py` `abi3-py310`, `qcc-capi` C99 ABI, `qcc-ftqc`, and `qcc-wasm` + static `web/playground/`). See [`CHANGELOG.md`](./CHANGELOG.md), [`SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md), [`RELEASING.md`](./docs/RELEASING.md), and [`v1_0_0_acceptance_report.md`](./docs/benchmarks/v1_0_0_acceptance_report.md).
-- **What's New in `v1.0.0` (Roadmap v4.0 Stage `V4-S10`, Phases 140–145, [`ADR-0017`](./docs/decisions/ADR-0017-v1-packaging-abi-semver.md))**:
+- **Current Release**: **`v1.1.0`** (Roadmap v4.0 + Track 3 `v1.1.0` **COMPLETE** across **5 isolated workspaces**: `qcc`, `qcc-py` `abi3-py310`, `qcc-capi` C99 ABI, `qcc-ftqc`, and `qcc-wasm` + static `web/playground/`). See [`CHANGELOG.md`](./CHANGELOG.md), [`SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md), [`RELEASING.md`](./docs/RELEASING.md), and [`v1_0_0_acceptance_report.md`](./docs/benchmarks/v1_0_0_acceptance_report.md).
+- **What's New in `v1.1.0` (`aef89cc`..`db30fab`)**:
+  - **8 Standard 2Q Lowerings & Terminal-Measure Routing (`aef89cc`)**: Zero-global-phase decompositions for `cy`, `cs`, `csdg`, `csx`, `dcx`, `iswap`, `rxx`, `ryy`; `split_terminal_measures` in bidirectional SABRE + `qcc-py` layout-chaining fix (`43/43` QCC pass rate across `mqt-bench 2.4.0` + `Qiskit/benchpress`).
+  - **SABRE, Direction, KAK & `O3` Performance (`2b5d12c`, `c9e5fbb`)**: `-86.7%` to `-88.5%` SABRE hot-loop allocs, depth-aware parallel multi-trial routing (`t=1 == t=4` bit-identical SHA-256), zero-clone `direction` (`-94.8%` on `156q`) & `translation` fast paths, selective KAK dirty-qubit eviction (`-84.9%` on `156q`), and `O3` wide-slice `PhasePolynomialPass` locality gate (`98.4%` aggregate `O2` `D2Q` gap closure vs. `Qiskit 2.6.3`, `2.68×` faster total `O2` compile time, real LLVM 20.1.8 + `qir-runner 0.9.7` `10/10`, PGO `156q O2 t=4` `-12.1%` faster vs. `v1.0.0` PGO).
+  - **Automatic Calibration-Aware Compilation (`9e4c786`)**: Zero-overhead noiseless fast path, calibrated initial `VF2`, error-weighted SABRE, and Stage 4.6 `VF2PostLayout` with exact log-infidelity scoring (`0` extra SWAPs, `SV err < 1e-12`, up to `134.9×` ESP improvement on heterogeneous noisy `heavy_hex_27`).
+  - **Soundness & Packaging Hardening (`db30fab`)**: Contracted batch-anchor ordering fix in `PhasePolynomialPass` (`2,000/2,000` proptests green), KAK oracle baseline check update, and non-recursive `maturin sdist` CI fix.
+- **Previously Shipped in `v1.0.0` (Roadmap v4.0 Stage `V4-S10`, Phases 140–145, [`ADR-0017`](./docs/decisions/ADR-0017-v1-packaging-abi-semver.md))**:
   - **`abi3-py310` Wheels & Lazy Qiskit Exports (`5e57ae0`)**: Forward-compatible `cp310-abi3` wheel (`2.3 MB`) + `sdist` (`1.3 MB`), `dependencies = []`, PEP 562 lazy Qiskit imports (blank `venv --without-pip` zero-Rust/zero-Qiskit smoke verified), and multi-OS [`.github/workflows/wheels.yml`](./.github/workflows/wheels.yml).
   - **OIDC PyPI Trusted Publishing & Crates.io Metadata (`f39781b`)**: Token-free `id-token: write` PyPI/TestPyPI publishing gated by smoke tests, `qcc` tarball trimmed `643 → 458` files (`1.2 MiB` compressed), `qcc-ftqc` metadata complete (`qcc` → `qcc-ftqc` publish order), feature-matrix CI, and [`docs/RELEASING.md`](./docs/RELEASING.md).
   - **`wasm32` Portability, `crates/qcc-wasm/` & Static Playground (`3c3db5d`)**: Zero-overhead `MonotonicInstant` guarding all `std::time::Instant` callsites in `src/`, isolated `qcc-wasm` (`default-features = false`, zero `rayon`, zero `unsafe`), zero-bundler/zero-CDN [`web/playground/`](./web/playground/README.md), and [`.github/workflows/wasm.yml`](./.github/workflows/wasm.yml). *(Honest disclosure: `wasm32-unknown-unknown`, `wasm-bindgen`, `wasm-pack`, and Linux `node` are absent offline; native `.wasm` execution runs on online CI.)*

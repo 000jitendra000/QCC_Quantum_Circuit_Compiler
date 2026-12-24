@@ -1541,3 +1541,31 @@ Active Next Task: v1.0.0 Released Locally — Awaiting Explicit Push Authorizati
   - Gate 8 Independent oracles, fuzz suites & 200-iter `morphq --seed 145`: `fractional`/`o3_nonlocal`/`dynamic`/`qir`/`s09_benchmark_smoke` **`20 / 20 OK`** (`72.951s`); `test_qdiff_runner`/`test_morphq_mutator`/`test_dynamic_fuzzer` **`9 / 9 OK`** (`18.482s`); `morphq_mutator.py --seed 145 --iterations 200` **`200 / 200`** (`20/20` `>16q`, `worst=4.349e-11`, `3.18s`) (`GATE_8_ORACLES_FUZZ_OK`)
   - Gate 9 `ci_check.py`: `--stage core` **PASS** (`f865990ea401f717...`); `--stage campaign --benchmark-trials 2` **PASS** (`1,080` corpus, `40/40` faults, `72` bench records) (`GATE_9_CI_OK`)
   - Gate 10 Safety, versions, doc links & root isolation: **`ZERO_UNSAFE_CODE`**, `./target/release/qcc --version` == **`qcc 1.0.0`**, `ctypes qcc_version` == **`1.0.0`**, `qcc-py` metadata == **`1.0.0`**, **`ROOT_PURE_RUST_OK`**, **`DOCS_LINKS_OK (9 files checked)`** (`GATE_10_SAFETY_VERSIONS_DOCS_OK`)
+
+---
+
+## Track 3 — `v1.1.0` Release Cut (5-Workspace SemVer Release)
+
+- **Completion Date**: 2026-12-24
+- **Status**: Completed & Verified Locally (Annotated tag `v1.1.0`, awaiting explicit push authorization)
+- **Commit Ledger (`v1.0.0..v1.1.0`)**:
+  - **Workstream A (`0df3217`, `211a34d`)**: On-demand `.github/workflows/external-verify.yml` (real LLVM 20.1.8 `llvm-as` + `qir-runner 0.9.7` + LLVM PGO)
+  - **Workstream B (`86aa99c`)**: On-demand `.github/workflows/external-benchmarks.yml` (`mqt-bench 2.4.0` + `Qiskit/benchpress` frozen `v1.0.0` baseline)
+  - **Sprint 1 (`aef89cc`)**: 8 standard 2Q lowerings (`cy`, `cs`, `csdg`, `csx`, `dcx`, `iswap`, `rxx`, `ryy`), `split_terminal_measures` in bidirectional SABRE + `qcc-py` `effective_num_physical` layout chaining, `mqt-bench 2.4.0` suite names (`vqe_real_amp`, `vqe_su2`), Cargo 1.100 `redundant_homepage` fix
+  - **Sprint 2 (`2b5d12c`)**: Eliminated SABRE hot-loop allocations (`-86.7%` to `-88.5%` on `127q`/`156q`), depth-aware parallel multi-trial routing (`t=1 == t=4` bit-identical SHA-256), `VF2` Candidate 0 anchoring (`ghz_50_heron` stays `0` SWAPs)
+  - **Sprint 3 (`c9e5fbb`)**: Zero-clone fast paths in `direction` (`-94.8%` on `156q`) & `translation`, selective dirty-qubit eviction in `kak_resynthesis` (`-84.9%` on `156q`), `>= 25%` wide-slice `O3` `PhasePolynomialPass` locality gate (`qft_20 O3` `1,089 -> 860` 2Q)
+  - **Sprint 4 (`9e4c786`)**: Zero-overhead `has_non_uniform_calibration_error()` guard, calibration-aware initial `VF2` + error-weighted SABRE + Stage 4.6 `VF2PostLayout` with exact log-infidelity scoring (`0` extra SWAPs, `SV err < 1e-12`, up to `134.9×` ESP improvement on heterogeneous noisy `heavy_hex_27`)
+  - **CI & Soundness Fixes (`db30fab`)**: `PhasePolynomialPass` `find_safe_anchor` contracted batch-anchor ordering fix (`PROPTEST_CASES=2000`: `0` failures), `test_kak_resynthesis.py` non-regression/aggregate update (`150 -> 131` CX), `.github/workflows/wheels.yml` + `pyproject.toml` non-recursive `maturin sdist` fix
+  - **`v1.1.0` Release Cut**: 5-workspace bump to `1.1.0`, offline release rebuilds (`qcc`, `qcc-capi`, `qcc-ftqc`, `qcc-wasm`, `qcc-py` `abi3` wheel `2.4M` & `sdist` `1.3M` with `0` `dist/`/`.tmp*` entries), `CHANGELOG.md` / `README.md` / `progress.md` refresh, Final 5-Workspace Tier 2 Release Gate, local commit & annotated tag `v1.1.0`
+- **Final 5-Workspace Tier 2 Release Gate Evidence (All 10 Gates Passed)**:
+  - Gate 1 `cargo fmt --check` (all 5 workspaces): **PASS (`GATE_1_FMT_OK`)**
+  - Gate 2 `cargo clippy --offline --all-targets -- -D warnings -W clippy::needless-late-init -W clippy::needless-range-loop` (root `--no-default-features`/default/`--all-features`, `qcc-python`, `qcc-capi`, `qcc-ftqc` default/`--all-features`, `qcc-wasm`): **PASS (`GATE_2_CLIPPY_OK`)**
+  - Gate 3 `RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps` (root, `qcc-ftqc` default + `experimental-qldpc`, `qcc-wasm`): **PASS (`0` warnings, `GATE_3_RUSTDOC_OK`)**
+  - Gate 4 `cargo tree --offline` isolation audit (`root_py_in_tree=0`, `root_no_default_rayon=0`, `ftqc_deps_on_qcc=1`, `wasm_rayon=0`): **PASS (`GATE_4_TREE_OK`)**
+  - Gate 5 Full Rust test & doctest suites: root **`1,824 passed / 0 failed / 0 ignored`** across **`56`** entries; root `--no-default-features` targeted **`336`** (`backend_mlir` `4`, `backend_qir` `5`, `compiler_end_to_end` `78`, `routing` `249`); `qcc-capi` **`5 passed`**; `qcc-ftqc` default **`23`** (`21 + 2 doctests`) & `--features experimental-qldpc` **`27`** (`25 + 2 doctests`); `qcc-wasm` **`4`** (`3 + 1 doctest`) (`GATE_5_RUST_TESTS_OK`)
+  - Gate 6 C99 ABI `1.1.0`: `qcc.h` ↔ `libqcc_capi.so` **`46/46` symbols**, `test_capi.c` ASan/UBSan **PASS**, `examples/c_api/` (`test`, `test-shared`, `clean`) **PASS**, `test_ctypes_smoke.py` **`2/2 OK`** (`1.1.0`, `GATE_6_CAPI_OK`)
+  - Gate 7 Packaging, `1.1.0` `abi3` wheel/`sdist` & `pytest`: root `cargo package --offline --allow-dirty` **`463` files (`6.3MiB` / `1.2MiB` compressed)**, `yanked_hits=0`; `qcc-ftqc --list` **`33` files**; `test_wheel_smoke` + `test_release_packaging` + `test_playground_assets` **PASS**; `pytest crates/qcc-python/tests/ -v` **`39 passed`** (`17.13s`) (`GATE_7_PACKAGING_PYTEST_OK`)
+  - Gate 8 Independent oracles, fuzz suites & 200-iter `morphq --seed 149`: 6 oracle suites **`21/21 OK`** (`112.786s`); 3 fuzz unit suites **`9/9 OK`** (`21.807s`); `morphq_mutator.py --seed 149 --iterations 200` **`200/200`** (`20/20` `>16q`, `worst=6.879e-11`, `4.0763s`) (`GATE_8_ORACLES_FUZZ_OK`)
+  - Gate 9 `ci_check.py`: `--stage core` **PASS** (`f865990ea401f717...`); `--stage campaign --benchmark-trials 2` **PASS** (`1,080` corpus `exhaustive=836, sampled=244`, `40/40` faults, `72` bench records) (`GATE_9_CI_OK`)
+  - Gate 10 Safety, versions, doc links & root isolation: **`ZERO_UNSAFE_CODE`**, `./target/release/qcc --version` == **`qcc 1.1.0`**, `ctypes qcc_version` == **`1.1.0`**, `qcc-py` metadata == **`1.1.0`**, **`ROOT_PURE_RUST_OK`**, **`DOCS_LINKS_OK`**, `target/external_benchmarks_v1_0_0/` untouched (`GATE_10_SAFETY_VERSIONS_DOCS_OK`)
+
