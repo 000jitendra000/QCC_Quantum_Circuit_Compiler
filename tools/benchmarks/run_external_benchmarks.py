@@ -489,9 +489,9 @@ def _mqt_specs() -> list[tuple[str, int, str]]:
         ("qft", 5, "grid:3x3"),
         ("qft", 8, "grid:3x3"),
         ("qaoa", 6, "grid:3x3"),
-        ("vqe", 6, "grid:3x3"),
+        ("vqe_real_amp", 6, "grid:3x3"),
         ("wstate", 6, "grid:3x3"),
-        ("su2random", 6, "grid:3x3"),
+        ("vqe_su2", 6, "grid:3x3"),
         ("qpeexact", 6, "grid:3x3"),
         # Medium / Large Eagle (27q - 127q)
         ("ghz", 27, "heavy_hex_27"),
@@ -504,7 +504,7 @@ def _mqt_specs() -> list[tuple[str, int, str]]:
         ("qaoa", 16, "heavy_hex_27"),
         ("wstate", 27, "heavy_hex_27"),
         ("wstate", 65, "heavy_hex_65"),
-        ("su2random", 20, "heavy_hex_27"),
+        ("vqe_su2", 20, "heavy_hex_27"),
         # Large Heron 133q fractional
         ("ghz", 50, "heavy_hex_133_fractional"),
         ("qaoa", 20, "heavy_hex_133_fractional"),

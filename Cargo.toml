@@ -7,7 +7,6 @@ rust-version = "1.80"
 authors = ["QCC Authors"]
 description = "Quantum Circuit Compiler (QCC) — a Rust-first quantum circuit compiler and simulator"
 repository = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
-homepage = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
 documentation = "https://docs.rs/qcc"
 readme = "README.md"
 license = "MIT"

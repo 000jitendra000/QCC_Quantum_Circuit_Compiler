@@ -75,11 +75,6 @@ fn test_reject_decomposition_required_standard_gates() {
             "sxdg",
         ),
         (
-            "cy.qasm",
-            "OPENQASM 3.0;\nqubit[2] q;\ncy q[0], q[1];\n",
-            "cy",
-        ),
-        (
             "ch.qasm",
             "OPENQASM 3.0;\nqubit[2] q;\nch q[0], q[1];\n",
             "ch",
@@ -103,16 +98,6 @@ fn test_reject_decomposition_required_standard_gates() {
             "cu.qasm",
             "OPENQASM 3.0;\nqubit[2] q;\ncu(0.1, 0.2, 0.3, 0.4) q[0], q[1];\n",
             "cu",
-        ),
-        (
-            "rxx.qasm",
-            "OPENQASM 3.0;\nqubit[2] q;\nrxx(0.5) q[0], q[1];\n",
-            "rxx",
-        ),
-        (
-            "ryy.qasm",
-            "OPENQASM 3.0;\nqubit[2] q;\nryy(0.5) q[0], q[1];\n",
-            "ryy",
         ),
         (
             "rzz.qasm",

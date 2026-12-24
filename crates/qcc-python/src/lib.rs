@@ -17,9 +17,10 @@ use pyo3::prelude::*;
 use crate::calibration_bridge::attach_optional_calibration;
 use crate::ffi_buffer::{
     decode_batched_ops, name_to_opcode, opcode_to_name, BatchedCompileResult, DecodedOp, NO_QUBIT,
-    OP_BARRIER, OP_CCX, OP_CP, OP_CRZ, OP_CUSTOM, OP_CX, OP_CZ, OP_H, OP_ID, OP_MEASURE, OP_P,
-    OP_RESET, OP_RX, OP_RY, OP_RZ, OP_RZZ, OP_S, OP_SDG, OP_SWAP, OP_SX, OP_SXDG, OP_T, OP_TDG,
-    OP_U, OP_U1, OP_U3, OP_X, OP_Y, OP_Z,
+    OP_BARRIER, OP_CCX, OP_CP, OP_CRZ, OP_CS, OP_CSDG, OP_CSX, OP_CUSTOM, OP_CX, OP_CY, OP_CZ,
+    OP_DCX, OP_H, OP_ID, OP_ISWAP, OP_MEASURE, OP_P, OP_RESET, OP_RX, OP_RXX, OP_RY, OP_RYY, OP_RZ,
+    OP_RZZ, OP_S, OP_SDG, OP_SWAP, OP_SX, OP_SXDG, OP_T, OP_TDG, OP_U, OP_U1, OP_U3, OP_X, OP_Y,
+    OP_Z,
 };
 
 use qcc::gate_signature::ParameterDomain;
@@ -731,6 +732,139 @@ fn append_structured_op(
             let qs = resolve_q_handles(q_handles, qubits, &name)?;
             builder.cz(qs[0], qs[1]).map_err(map_err)?;
         }
+        "cy" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'cy'"));
+            }
+            // Exact: S(t) · CX(c,t) · S†(t) == CY(c,t) (zero global phase)
+            builder.sdg(qs[1]).map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder.s(qs[1]).map_err(map_err)?;
+        }
+        "cs" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'cs'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder
+                .rz(qs[0], ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+        }
+        "csdg" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'csdg'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder
+                .rz(qs[0], ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+        }
+        "csx" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'csx'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder.h(qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[0], ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.h(qs[1]).map_err(map_err)?;
+        }
+        "dcx" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'dcx'"));
+            }
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder.cx(qs[1], qs[0]).map_err(map_err)?;
+        }
+        "iswap" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'iswap'"));
+            }
+            builder.s(qs[0]).map_err(map_err)?;
+            builder.s(qs[1]).map_err(map_err)?;
+            builder.h(qs[0]).map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder.cx(qs[1], qs[0]).map_err(map_err)?;
+            builder.h(qs[1]).map_err(map_err)?;
+        }
+        "rxx" => {
+            expect_arity(&name, qubits, 2, params, 1)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'rxx'"));
+            }
+            builder.h(qs[0]).map_err(map_err)?;
+            builder.h(qs[1]).map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(params[0]))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder.h(qs[0]).map_err(map_err)?;
+            builder.h(qs[1]).map_err(map_err)?;
+        }
+        "ryy" => {
+            expect_arity(&name, qubits, 2, params, 1)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'ryy'"));
+            }
+            let hp = std::f64::consts::FRAC_PI_2;
+            builder
+                .rx(qs[0], ParameterExpr::constant(hp))
+                .map_err(map_err)?;
+            builder
+                .rx(qs[1], ParameterExpr::constant(hp))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rz(qs[1], ParameterExpr::constant(params[0]))
+                .map_err(map_err)?;
+            builder.cx(qs[0], qs[1]).map_err(map_err)?;
+            builder
+                .rx(qs[0], ParameterExpr::constant(-hp))
+                .map_err(map_err)?;
+            builder
+                .rx(qs[1], ParameterExpr::constant(-hp))
+                .map_err(map_err)?;
+        }
         "swap" => {
             expect_arity(&name, qubits, 2, params, 0)?;
             let qs = resolve_q_handles(q_handles, qubits, &name)?;
@@ -1104,6 +1238,7 @@ fn compile_circuit(
         )?
     };
     attach_optional_calibration(&mut target, calibration)?;
+    let effective_num_physical = target.num_qubits();
     let mut cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -1249,7 +1384,7 @@ fn compile_circuit(
     let mut total_dd_pulses = 0usize;
     let mut total_dd_suppressed_ns: Option<f64> = None;
     let mut all_segments_equiv =
-        verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
+        verification_enabled && !has_non_unitary && effective_num_physical <= 16;
 
     for (seg_idx, seg_ops) in segments.iter().enumerate() {
         if !seg_ops.is_empty() {
@@ -1296,7 +1431,7 @@ fn compile_circuit(
                     .iter()
                     .map(|&p| PhysicalQubitId::new(p as u32))
                     .collect();
-                let lmap = LayoutMap::from_slice(num_physical_qubits, &phys_ids)
+                let lmap = LayoutMap::from_slice(effective_num_physical, &phys_ids)
                     .map_err(|e| PyValueError::new_err(format!("layout chaining failed: {e}")))?;
                 seg_cfg = seg_cfg.with_initial_layout(lmap);
                 // Keep exact initial layout on downstream barrier-separated segments.
@@ -1357,7 +1492,7 @@ fn compile_circuit(
         ("disabled".to_string(), false)
     } else if has_non_unitary {
         ("skipped_non_unitary".to_string(), false)
-    } else if num_physical_qubits > 16 {
+    } else if effective_num_physical > 16 {
         ("skipped_exceeds_qubit_limit".to_string(), false)
     } else if all_segments_equiv {
         ("verified_equivalent".to_string(), true)
@@ -1369,7 +1504,7 @@ fn compile_circuit(
         physical_ops,
         physical_measures,
         num_logical_qubits: num_qubits,
-        num_physical_qubits,
+        num_physical_qubits: effective_num_physical,
         initial_layout: init_l,
         final_layout: final_l,
         global_phase: total_phase,
@@ -1655,6 +1790,146 @@ fn append_batched_op(
             expect_arity("cz", &qs_usize, 2, op.params, 0)?;
             builder
                 .cz(get_q(qs_usize[0], "cz")?, get_q(qs_usize[1], "cz")?)
+                .map_err(map_err)?;
+        }
+        OP_CY => {
+            expect_arity("cy", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "cy")?;
+            let q1 = get_q(qs_usize[1], "cy")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'cy'"));
+            }
+            builder.sdg(q1).map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder.s(q1).map_err(map_err)?;
+        }
+        OP_CS => {
+            expect_arity("cs", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "cs")?;
+            let q1 = get_q(qs_usize[1], "cs")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'cs'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder
+                .rz(q0, ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+        }
+        OP_CSDG => {
+            expect_arity("csdg", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "csdg")?;
+            let q1 = get_q(qs_usize[1], "csdg")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'csdg'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder
+                .rz(q0, ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+        }
+        OP_CSX => {
+            expect_arity("csx", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "csx")?;
+            let q1 = get_q(qs_usize[1], "csx")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'csx'"));
+            }
+            let qtr = std::f64::consts::FRAC_PI_4;
+            builder.h(q1).map_err(map_err)?;
+            builder
+                .rz(q0, ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(-qtr))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(qtr))
+                .map_err(map_err)?;
+            builder.h(q1).map_err(map_err)?;
+        }
+        OP_DCX => {
+            expect_arity("dcx", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "dcx")?;
+            let q1 = get_q(qs_usize[1], "dcx")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'dcx'"));
+            }
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder.cx(q1, q0).map_err(map_err)?;
+        }
+        OP_ISWAP => {
+            expect_arity("iswap", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "iswap")?;
+            let q1 = get_q(qs_usize[1], "iswap")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'iswap'"));
+            }
+            builder.s(q0).map_err(map_err)?;
+            builder.s(q1).map_err(map_err)?;
+            builder.h(q0).map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder.cx(q1, q0).map_err(map_err)?;
+            builder.h(q1).map_err(map_err)?;
+        }
+        OP_RXX => {
+            expect_arity("rxx", &qs_usize, 2, op.params, 1)?;
+            let q0 = get_q(qs_usize[0], "rxx")?;
+            let q1 = get_q(qs_usize[1], "rxx")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'rxx'"));
+            }
+            builder.h(q0).map_err(map_err)?;
+            builder.h(q1).map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(op.params[0]))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder.h(q0).map_err(map_err)?;
+            builder.h(q1).map_err(map_err)?;
+        }
+        OP_RYY => {
+            expect_arity("ryy", &qs_usize, 2, op.params, 1)?;
+            let q0 = get_q(qs_usize[0], "ryy")?;
+            let q1 = get_q(qs_usize[1], "ryy")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'ryy'"));
+            }
+            let hp = std::f64::consts::FRAC_PI_2;
+            builder
+                .rx(q0, ParameterExpr::constant(hp))
+                .map_err(map_err)?;
+            builder
+                .rx(q1, ParameterExpr::constant(hp))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rz(q1, ParameterExpr::constant(op.params[0]))
+                .map_err(map_err)?;
+            builder.cx(q0, q1).map_err(map_err)?;
+            builder
+                .rx(q0, ParameterExpr::constant(-hp))
+                .map_err(map_err)?;
+            builder
+                .rx(q1, ParameterExpr::constant(-hp))
                 .map_err(map_err)?;
         }
         OP_SWAP => {
@@ -2113,6 +2388,7 @@ fn compile_circuit_batched(
         )?
     };
     attach_optional_calibration(&mut target, calibration)?;
+    let effective_num_physical = target.num_qubits();
     let mut cfg = build_compiler_config(
         opt_level,
         elide_swaps,
@@ -2255,7 +2531,7 @@ fn compile_circuit_batched(
     let mut total_dd_pulses = 0usize;
     let mut total_dd_suppressed_ns: Option<f64> = None;
     let mut all_segments_equiv =
-        verification_enabled && !has_non_unitary && num_physical_qubits <= 16;
+        verification_enabled && !has_non_unitary && effective_num_physical <= 16;
 
     for (seg_idx, seg_ops) in segments.iter().enumerate() {
         if !seg_ops.is_empty() {
@@ -2299,7 +2575,7 @@ fn compile_circuit_batched(
                     .iter()
                     .map(|&p| PhysicalQubitId::new(p as u32))
                     .collect();
-                let lmap = LayoutMap::from_slice(num_physical_qubits, &phys_ids)
+                let lmap = LayoutMap::from_slice(effective_num_physical, &phys_ids)
                     .map_err(|e| PyValueError::new_err(format!("layout chaining failed: {e}")))?;
                 seg_cfg = seg_cfg.with_initial_layout(lmap);
                 if let RouterChoice::MultiCandidate(_) = seg_cfg.router {
@@ -2384,7 +2660,7 @@ fn compile_circuit_batched(
         ("disabled".to_string(), false)
     } else if has_non_unitary {
         ("skipped_non_unitary".to_string(), false)
-    } else if num_physical_qubits > 16 {
+    } else if effective_num_physical > 16 {
         ("skipped_exceeds_qubit_limit".to_string(), false)
     } else if all_segments_equiv {
         ("verified_equivalent".to_string(), true)
@@ -2403,7 +2679,7 @@ fn compile_circuit_batched(
         custom_names: out_custom_names,
         physical_measures,
         num_logical_qubits: num_qubits,
-        num_physical_qubits,
+        num_physical_qubits: effective_num_physical,
         initial_layout: init_l,
         final_layout: final_l,
         global_phase: total_phase,
@@ -2459,6 +2735,14 @@ fn _qcc_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OP_U1", OP_U1)?;
     m.add("OP_CX", OP_CX)?;
     m.add("OP_CZ", OP_CZ)?;
+    m.add("OP_CY", OP_CY)?;
+    m.add("OP_CS", OP_CS)?;
+    m.add("OP_CSDG", OP_CSDG)?;
+    m.add("OP_CSX", OP_CSX)?;
+    m.add("OP_DCX", OP_DCX)?;
+    m.add("OP_ISWAP", OP_ISWAP)?;
+    m.add("OP_RXX", OP_RXX)?;
+    m.add("OP_RYY", OP_RYY)?;
     m.add("OP_SWAP", OP_SWAP)?;
     m.add("OP_RZZ", OP_RZZ)?;
     m.add("OP_CP", OP_CP)?;

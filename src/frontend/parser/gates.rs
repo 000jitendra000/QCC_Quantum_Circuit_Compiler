@@ -65,7 +65,15 @@ pub const SUPPORTED_GATES: &[GateSignature] = &[
     // Two-qubit entangling gates
     GateSignature::fixed("cx", 2),
     GateSignature::fixed("cz", 2),
+    GateSignature::fixed("cy", 2),
+    GateSignature::fixed("cs", 2),
+    GateSignature::fixed("csdg", 2),
+    GateSignature::fixed("csx", 2),
+    GateSignature::fixed("dcx", 2),
+    GateSignature::fixed("iswap", 2),
     GateSignature::fixed("swap", 2),
+    GateSignature::parameterized("rxx", 2, 1),
+    GateSignature::parameterized("ryy", 2, 1),
 ];
 
 /// Looks up the gate signature for the given gate name.
@@ -222,14 +230,11 @@ impl<'a> GateParser<'a> {
                         | "p"
                         | "sx"
                         | "sxdg"
-                        | "cy"
                         | "ch"
                         | "crx"
                         | "cry"
                         | "crz"
                         | "cu"
-                        | "rxx"
-                        | "ryy"
                         | "rzz"
                 ) {
                     return Err(Box::new(qasm::unsupported_gate(

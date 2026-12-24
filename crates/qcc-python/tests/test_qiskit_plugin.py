@@ -869,3 +869,186 @@ cx q[0], q[1];
     # O2 default (None) enables KAK identically to explicit True.
     assert q_o2_def == q_o2_on
     assert r_o2_def.cx_count == r_o2_on.cx_count
+
+
+def test_sprint1_cy_and_standard_2q_gates_exact():
+    from qiskit.circuit.library import (
+        CSdgGate,
+        CSGate,
+        CSXGate,
+        CYGate,
+        DCXGate,
+        RXXGate,
+        RYYGate,
+        iSwapGate,
+    )
+
+    gates = [
+        ("cy", CYGate()),
+        ("cs", CSGate()),
+        ("csdg", CSdgGate()),
+        ("csx", CSXGate()),
+        ("dcx", DCXGate()),
+        ("iswap", iSwapGate()),
+        ("rxx", RXXGate(0.73)),
+        ("ryy", RYYGate(-0.61)),
+    ]
+    cm = CouplingMap.from_line(3)
+    for name, gate in gates:
+        qc = QuantumCircuit(2)
+        qc.h(0)
+        qc.append(gate, [0, 1])
+        qc.rz(0.3, 1)
+        for opt in (0, 1, 2, 3):
+            out = compile_with_qcc(qc, coupling_map=cm, opt_level=opt)
+            _assert_unitary_statevector_equiv(qc, out, tol=1e-12)
+
+
+def test_sprint1_20q_clifford_with_cy_heavy_hex_27():
+    from qiskit.quantum_info import random_clifford
+
+    qc = QuantumCircuit(20)
+    # Build deterministic 20q Clifford mixing H/S/CX/CZ/CY (matching Benchpress clifford_20 shape)
+    c4 = random_clifford(4, seed=2026).to_circuit()
+    for base in range(0, 20, 4):
+        qc.compose(c4, qubits=range(base, base + 4), inplace=True)
+    for q in range(0, 19, 2):
+        qc.cy(q, q + 1)
+    for q in range(1, 19, 2):
+        qc.cy(q + 1, q)
+    for opt in (0, 1, 2, 3):
+        qcc_pass = QccTranspilePass(opt_level=opt, target_preset="heavy_hex_27")
+        pm = PassManager([qcc_pass])
+        out = pm.run(qc)
+        assert out.num_qubits == 27
+        assert qcc_pass.last_result is not None
+        assert qcc_pass.last_result.is_legal is True
+
+
+def _strip_measures_and_barriers(qc: QuantumCircuit) -> tuple[QuantumCircuit, dict[int, int]]:
+    """Extracts pure unitary circuit and `{clbit_idx: qubit_idx}` map from a circuit."""
+    unitary = QuantumCircuit(qc.num_qubits)
+    unitary.global_phase = qc.global_phase
+    c_to_q: dict[int, int] = {}
+    q_idx = {q: i for i, q in enumerate(qc.qubits)}
+    c_idx = {c: i for i, c in enumerate(qc.clbits)}
+    for inst in qc.data:
+        name = inst.operation.name
+        if name == "barrier":
+            continue
+        if name == "measure":
+            c_to_q[c_idx[inst.clbits[0]]] = q_idx[inst.qubits[0]]
+            continue
+        unitary.append(inst.operation, [q_idx[q] for q in inst.qubits])
+    return unitary, c_to_q
+
+
+def _marginal_clbit_probs(qc: QuantumCircuit) -> dict[str, float]:
+    """Computes exact computational-basis probabilities for classical bits from Statevector."""
+    unitary, c_to_q = _strip_measures_and_barriers(qc)
+    sv = Statevector.from_instruction(unitary).data
+    probs = np.abs(sv) ** 2
+    n_c = qc.num_clbits
+    dist: dict[str, float] = {}
+    for basis_idx, p in enumerate(probs):
+        if p < 1e-15:
+            continue
+        c_bits = ["0"] * n_c
+        for ci, qi in c_to_q.items():
+            if (basis_idx >> qi) & 1:
+                c_bits[n_c - 1 - ci] = "1"
+        key = "".join(c_bits)
+        dist[key] = dist.get(key, 0.0) + float(p)
+    return dist
+
+
+def _compact_active_clbit_probs(qc: QuantumCircuit, max_sv_qubits: int = 10) -> dict[str, float]:
+    """Computes exact classical-bit probabilities without allocating 2^27 statevectors.
+
+    When `qc.num_qubits > max_sv_qubits`, asserts that zero gates act on untouched ancillas
+    (ADR-0001 clean |0> policy) and compacts only active physical qubits into a small circuit.
+    """
+    if qc.num_qubits <= max_sv_qubits:
+        return _marginal_clbit_probs(qc)
+
+    unitary_full, c_to_q = _strip_measures_and_barriers(qc)
+    q_idx = {q: i for i, q in enumerate(unitary_full.qubits)}
+    active = sorted(
+        {q_idx[q] for inst in unitary_full.data for q in inst.qubits} | set(c_to_q.values())
+    )
+    assert len(active) <= max_sv_qubits, f"too many active qubits: {len(active)}"
+    remap = {old: new for new, old in enumerate(active)}
+    compact = QuantumCircuit(len(active))
+    compact.global_phase = unitary_full.global_phase
+    for inst in unitary_full.data:
+        compact.append(inst.operation, [remap[q_idx[q]] for q in inst.qubits])
+
+    sv = Statevector.from_instruction(compact).data
+    probs = np.abs(sv) ** 2
+    n_c = qc.num_clbits
+    dist: dict[str, float] = {}
+    for basis_idx, p in enumerate(probs):
+        if p < 1e-15:
+            continue
+        c_bits = ["0"] * n_c
+        for ci, old_qi in c_to_q.items():
+            if (basis_idx >> remap[old_qi]) & 1:
+                c_bits[n_c - 1 - ci] = "1"
+        key = "".join(c_bits)
+        dist[key] = dist.get(key, 0.0) + float(p)
+    return dist
+
+
+def test_sprint1_unstripped_terminal_measure_routing_and_probabilities():
+    # 1. Bell (2q)
+    bell = QuantumCircuit(2)
+    bell.h(0)
+    bell.cx(0, 1)
+    bell.measure_all()
+
+    # 2. GHZ (5q) — exact Bug B reproducer on heavy_hex_27
+    ghz5 = QuantumCircuit(5)
+    ghz5.h(0)
+    for i in range(4):
+        ghz5.cx(i, i + 1)
+    ghz5.measure_all()
+
+    # 3. Asymmetric 5q routed circuit (non-trivial probabilities across |01011> etc.)
+    asym5 = QuantumCircuit(5, 5)
+    asym5.x(0)
+    asym5.x(1)
+    asym5.x(3)
+    asym5.ry(0.65, 2)
+    asym5.cx(0, 4)
+    asym5.cx(2, 4)
+    asym5.cx(1, 3)
+    asym5.barrier()
+    for i in range(5):
+        asym5.measure(i, i)
+
+    cases = [
+        ("bell_hh27", bell, "heavy_hex_27", 27),
+        ("ghz5_linear", ghz5, "linear", 5),
+        ("ghz5_hh27", ghz5, "heavy_hex_27", 27),
+        ("asym5_linear", asym5, "linear", 5),
+        ("asym5_hh27", asym5, "heavy_hex_27", 27),
+    ]
+    for label, qc, preset, expected_phys in cases:
+        ref_dist = _marginal_clbit_probs(qc)
+        for opt in (0, 1, 2, 3):
+            qcc_pass = QccTranspilePass(opt_level=opt, target_preset=preset)
+            pm = PassManager([qcc_pass])
+            out = pm.run(qc)
+            assert out.num_qubits == expected_phys, f"{label} O{opt}"
+            assert qcc_pass.last_result is not None
+            assert qcc_pass.last_result.is_legal is True, f"{label} O{opt}"
+            assert qcc_pass.last_result.num_physical_qubits == expected_phys
+            assert len(qcc_pass.property_set["layout"].get_virtual_bits()) == expected_phys
+            assert len(qcc_pass.property_set["final_layout"].get_virtual_bits()) == expected_phys
+
+            out_dist = _compact_active_clbit_probs(out)
+            all_keys = set(ref_dist) | set(out_dist)
+            max_diff = max(abs(ref_dist.get(k, 0.0) - out_dist.get(k, 0.0)) for k in all_keys)
+            assert max_diff < 1e-12, (
+                f"{label} O{opt}: max_prob_diff={max_diff}, ref={ref_dist}, out={out_dist}"
+            )

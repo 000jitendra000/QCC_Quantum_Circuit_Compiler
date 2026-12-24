@@ -7,7 +7,6 @@ edition = "2021"
 rust-version = "1.80"
 description = "Isolated C99 ABI bindings for the Quantum Circuit Compiler (QCC)"
 repository = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
-homepage = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler"
 documentation = "https://github.com/000jitendra000/QCC_Quantum_Circuit_Compiler#readme"
 license = "MIT"
 

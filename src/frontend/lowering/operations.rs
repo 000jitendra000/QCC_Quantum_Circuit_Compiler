@@ -409,14 +409,158 @@ pub fn lower_gate_statement(
             add_operation_with_span(circuit, op, call.span, file_path)
         }
 
+        // Exact decompositions (zero global phase difference vs. Qiskit 2.x standard gates)
+        gate_name @ ("cy" | "cs" | "csdg" | "csx" | "dcx" | "iswap") => {
+            if !call.parameters.is_empty() {
+                return Err(Box::new(qasm::gate_param_arity(
+                    &call.name,
+                    0,
+                    call.parameters.len(),
+                    call.span,
+                    file_path,
+                )));
+            }
+            if call.qubits.len() != 2 {
+                return Err(Box::new(qasm::gate_qubit_arity(
+                    &call.name,
+                    2,
+                    call.qubits.len(),
+                    call.span,
+                    file_path,
+                )));
+            }
+            let q0 = resolve_qubit_operand(symbols, &call.qubits[0], file_path)?;
+            let q1 = resolve_qubit_operand(symbols, &call.qubits[1], file_path)?;
+            if q0 == q1 {
+                return Err(Box::new(qasm::duplicate_qubit_operand(
+                    gate_name,
+                    &call.qubits[1].to_string(),
+                    call.qubits[1].span,
+                    file_path,
+                )));
+            }
+            let mut emit =
+                |op: Operation| add_operation_with_span(circuit, op, call.span, file_path);
+            match gate_name {
+                "cy" => {
+                    // S · CX(c,t) · S† == CY(c,t) (exact, zero global phase)
+                    emit(Operation::gate(&Gate::Sdg, vec![q1]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::gate(&Gate::S, vec![q1]))
+                }
+                "cs" => {
+                    // diag(1, 1, 1, i) == CP(pi/2) (exact, zero global phase)
+                    let qtr = ParameterExpr::Constant(std::f64::consts::FRAC_PI_4);
+                    let neg_qtr = ParameterExpr::Constant(-std::f64::consts::FRAC_PI_4);
+                    emit(Operation::custom_gate("rz", vec![q0], vec![qtr.clone()]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![neg_qtr]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![qtr]))
+                }
+                "csdg" => {
+                    // diag(1, 1, 1, -i) == CP(-pi/2) (exact, zero global phase)
+                    let qtr = ParameterExpr::Constant(std::f64::consts::FRAC_PI_4);
+                    let neg_qtr = ParameterExpr::Constant(-std::f64::consts::FRAC_PI_4);
+                    emit(Operation::custom_gate(
+                        "rz",
+                        vec![q0],
+                        vec![neg_qtr.clone()],
+                    ))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![qtr]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![neg_qtr]))
+                }
+                "csx" => {
+                    // H(t) · CP(pi/2)(c,t) · H(t) == CSX(c,t) (exact, zero global phase)
+                    let qtr = ParameterExpr::Constant(std::f64::consts::FRAC_PI_4);
+                    let neg_qtr = ParameterExpr::Constant(-std::f64::consts::FRAC_PI_4);
+                    emit(Operation::gate(&Gate::H, vec![q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q0], vec![qtr.clone()]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![neg_qtr]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::custom_gate("rz", vec![q1], vec![qtr]))?;
+                    emit(Operation::gate(&Gate::H, vec![q1]))
+                }
+                "dcx" => {
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q1, q0]))
+                }
+                "iswap" => {
+                    emit(Operation::gate(&Gate::S, vec![q0]))?;
+                    emit(Operation::gate(&Gate::S, vec![q1]))?;
+                    emit(Operation::gate(&Gate::H, vec![q0]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                    emit(Operation::gate(&Gate::CX, vec![q1, q0]))?;
+                    emit(Operation::gate(&Gate::H, vec![q1]))
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        gate_name @ ("rxx" | "ryy") => {
+            if call.parameters.len() != 1 {
+                return Err(Box::new(qasm::gate_param_arity(
+                    &call.name,
+                    1,
+                    call.parameters.len(),
+                    call.span,
+                    file_path,
+                )));
+            }
+            if call.qubits.len() != 2 {
+                return Err(Box::new(qasm::gate_qubit_arity(
+                    &call.name,
+                    2,
+                    call.qubits.len(),
+                    call.span,
+                    file_path,
+                )));
+            }
+            let q0 = resolve_qubit_operand(symbols, &call.qubits[0], file_path)?;
+            let q1 = resolve_qubit_operand(symbols, &call.qubits[1], file_path)?;
+            if q0 == q1 {
+                return Err(Box::new(qasm::duplicate_qubit_operand(
+                    gate_name,
+                    &call.qubits[1].to_string(),
+                    call.qubits[1].span,
+                    file_path,
+                )));
+            }
+            let theta = lower_parameter_expr(&call.parameters[0], env, file_path)?;
+            let mut emit =
+                |op: Operation| add_operation_with_span(circuit, op, call.span, file_path);
+            if gate_name == "rxx" {
+                emit(Operation::gate(&Gate::H, vec![q0]))?;
+                emit(Operation::gate(&Gate::H, vec![q1]))?;
+                emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                emit(Operation::custom_gate("rz", vec![q1], vec![theta]))?;
+                emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                emit(Operation::gate(&Gate::H, vec![q0]))?;
+                emit(Operation::gate(&Gate::H, vec![q1]))
+            } else {
+                let hp = ParameterExpr::Constant(std::f64::consts::FRAC_PI_2);
+                let nhp = ParameterExpr::Constant(-std::f64::consts::FRAC_PI_2);
+                emit(Operation::custom_gate("rx", vec![q0], vec![hp.clone()]))?;
+                emit(Operation::custom_gate("rx", vec![q1], vec![hp]))?;
+                emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                emit(Operation::custom_gate("rz", vec![q1], vec![theta]))?;
+                emit(Operation::gate(&Gate::CX, vec![q0, q1]))?;
+                emit(Operation::custom_gate("rx", vec![q0], vec![nhp.clone()]))?;
+                emit(Operation::custom_gate("rx", vec![q1], vec![nhp]))
+            }
+        }
+
         // --- Unsupported 3-Qubit Gates ---
         "ccx" | "cswap" => Err(Box::new(qasm::unsupported_3q_gate(
             &call.name, call.span, file_path,
         ))),
 
         // --- Unsupported Standard Gates Requiring Decomposition ---
-        "u1" | "u2" | "u3" | "u" | "p" | "sx" | "sxdg" | "cy" | "ch" | "crx" | "cry" | "crz"
-        | "cu" | "rxx" | "ryy" | "rzz" => Err(Box::new(qasm::unsupported_gate(
+        "u1" | "u2" | "u3" | "u" | "p" | "sx" | "sxdg" | "ch" | "crx" | "cry" | "crz" | "cu"
+        | "rzz" => Err(Box::new(qasm::unsupported_gate(
             &call.name, call.span, file_path,
         ))),
 

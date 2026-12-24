@@ -23,3 +23,6 @@ mod post_kak_scoring;
 
 #[path = "compiler/o3_nonlocal.rs"]
 mod o3_nonlocal;
+
+#[path = "compiler/sprint1_v1_1_regressions.rs"]
+mod sprint1_v1_1_regressions;

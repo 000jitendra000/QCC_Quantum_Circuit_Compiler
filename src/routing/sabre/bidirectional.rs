@@ -23,10 +23,14 @@
 //! - **Target Legality**:
 //!   - All routed physical operations satisfy the hardware target's coupling graph and directionality constraints.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ir::circuit::Circuit;
+use crate::ir::node::OperationId;
 use crate::ir::operation::Operation;
+use crate::ir::wire::{ClassicalBitId, QubitId};
 use crate::optimizer::algebra::invert_operation;
 use crate::routing::cost::RoutingCostWeights;
 use crate::routing::layout::CircuitLayout;
@@ -239,6 +243,76 @@ pub fn reverse_circuit(circuit: &Circuit) -> Result<Circuit, RoutingError> {
     Ok(rev)
 }
 
+type TerminalMeasureList = Vec<(QubitId, ClassicalBitId, OperationId)>;
+
+/// Splits a circuit into a pure unitary body (plus barriers/box boundaries) and a strictly
+/// terminal measurement tail, returning `Ok(None)` if the circuit has no measurements or
+/// contains any non-terminal measurement, reset, classical operation, or control flow.
+fn split_terminal_measures(
+    circuit: &Circuit,
+) -> Result<Option<(Circuit, TerminalMeasureList)>, RoutingError> {
+    let topo_order = circuit
+        .graph
+        .deterministic_topological_order()
+        .map_err(|e| RoutingError::Ir(e.to_string()))?;
+
+    let mut measured_qubits = BTreeSet::new();
+    let mut terminal_measures = Vec::new();
+    let mut body_ops = Vec::with_capacity(topo_order.len());
+
+    for &op_id in &topo_order {
+        let op = circuit
+            .graph
+            .get_operation(op_id)
+            .ok_or_else(|| RoutingError::Ir(format!("operation {op_id} not found in graph")))?;
+        match op {
+            Operation::Measure { qubit, destination } => {
+                if !measured_qubits.insert(*qubit) {
+                    // Re-measuring the same qubit is not strictly terminal.
+                    return Ok(None);
+                }
+                terminal_measures.push((*qubit, *destination, op_id));
+            }
+            Operation::Reset { .. }
+            | Operation::Classical { .. }
+            | Operation::ControlFlow { .. } => {
+                return Ok(None);
+            }
+            Operation::Gate { qubits, .. }
+            | Operation::Barrier { qubits }
+            | Operation::BoxBoundary { qubits, .. } => {
+                if qubits.iter().any(|q| measured_qubits.contains(q)) {
+                    // Subsequent operation touches an already-measured qubit.
+                    return Ok(None);
+                }
+                body_ops.push((op_id, op.clone()));
+            }
+        }
+    }
+
+    if terminal_measures.is_empty() {
+        return Ok(None);
+    }
+
+    let mut body = Circuit::new(circuit.name.clone());
+    for qreg in &circuit.quantum_registers {
+        body.add_quantum_register(&qreg.name, qreg.size)
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    }
+    for creg in &circuit.classical_registers {
+        body.add_classical_register(&creg.name, creg.size)
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    }
+    body.set_global_phase(circuit.global_phase().clone());
+
+    for (op_id, op) in body_ops {
+        body.add_operation_with_provenance(op, vec![op_id])
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    }
+
+    Ok(Some((body, terminal_measures)))
+}
+
 /// The SABRE Bidirectional Router with multi-round layout refinement.
 #[derive(Clone, Debug)]
 pub struct SabreBidirectionalRouter {
@@ -318,6 +392,42 @@ impl SabreBidirectionalRouter {
         target: &Target,
         initial_layout: Option<LayoutMap>,
     ) -> Result<(Circuit, SabreRouterReport), RoutingError> {
+        // Detach strictly terminal measurements before bidirectional SABRE so the unitary body
+        // benefits from reverse layout refinement without attempting to invert non-unitary ops.
+        // Mid-circuit measurements, resets, classical ops, and control flow stay on the existing
+        // fail-closed / forward-only path.
+        if let Some((body_circuit, terminal_measures)) = split_terminal_measures(circuit)? {
+            let (mut routed, mut report) =
+                self.route_circuit(&body_circuit, target, initial_layout)?;
+            let final_layout = report.layout.final_layout();
+            for (logical_q, cbit, orig_op_id) in terminal_measures {
+                let phys_q = final_layout.get_physical(logical_q).ok_or_else(|| {
+                    RoutingError::Layout(format!(
+                        "missing final layout mapping for terminal measure on {logical_q}"
+                    ))
+                })?;
+                let phys_op = Operation::measure(QubitId(phys_q.index()), cbit);
+                let phys_id = routed
+                    .add_operation_with_provenance(phys_op, vec![orig_op_id])
+                    .map_err(|e| RoutingError::Ir(e.to_string()))?;
+                report
+                    .provenance
+                    .record_logical_operation(phys_id, orig_op_id, "terminal measure");
+            }
+            report.original_operations = circuit.num_operations();
+            report.routed_operations = routed.num_operations();
+            if self.config.validate_target_legality {
+                let validator = TargetLegalityValidator::new(target.clone());
+                let leg_report = validator
+                    .check_circuit(&routed)
+                    .map_err(|e| RoutingError::TargetLegality(e.to_string()))?;
+                if !leg_report.is_valid() {
+                    return Err(RoutingError::TargetLegality(leg_report.summary()));
+                }
+            }
+            return Ok((routed, report));
+        }
+
         let num_logical = circuit.num_qubits();
         let num_physical = target.num_qubits();
 

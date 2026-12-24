@@ -354,18 +354,39 @@ fn test_reverse_circuit_rejects_non_unitary_operations() {
         "Expected NonUnitaryReverseTraversal, got {err2:?}"
     );
 
-    // 3. Multi-round router rejection on circuits with measurement
+    // 3. Multi-round router rejection on non-unitary reset and non-terminal mid-circuit measurement
     let target = make_linear_target("line2", 2);
     let config = SabreRouterConfig {
         refinement_rounds: 3, // multi-round triggers reverse traversal
         ..Default::default()
     };
     let router = SabreBidirectionalRouter::with_config(config);
-    let err3 = router.route_circuit(&c_measure, &target, None).unwrap_err();
+    let err3 = router.route_circuit(&c_reset, &target, None).unwrap_err();
     assert!(
         matches!(err3, RoutingError::NonUnitaryReverseTraversal(_)),
-        "Multi-round refinement on non-unitary circuit must fail explicitly, got {err3:?}"
+        "Multi-round refinement on reset circuit must fail explicitly, got {err3:?}"
     );
+
+    let mut b3 = CircuitBuilder::new("has_mid_measure");
+    let q3 = b3.add_quantum_register("q", 2).unwrap();
+    let c3 = b3.add_classical_register("c", 1).unwrap();
+    b3.h(q3[0]).unwrap();
+    b3.measure(q3[0], c3[0]).unwrap();
+    b3.x(q3[0]).unwrap();
+    let c_mid_measure = b3.finish().unwrap();
+    let err4 = router
+        .route_circuit(&c_mid_measure, &target, None)
+        .unwrap_err();
+    assert!(
+        matches!(err4, RoutingError::NonUnitaryReverseTraversal(_)),
+        "Multi-round refinement on non-terminal measurement must fail explicitly, got {err4:?}"
+    );
+
+    // 3b. Multi-round router supports strictly terminal measurement by detaching the tail
+    let (routed_term, report_term) = router.route_circuit(&c_measure, &target, None).unwrap();
+    assert_eq!(report_term.original_operations, 2);
+    assert!(report_term.routed_operations >= 2);
+    assert_eq!(routed_term.num_qubits(), 2);
 
     // 4. Single-round router (forward-only pass) supports circuits with measurement
     let forward_config = SabreRouterConfig {

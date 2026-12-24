@@ -41,16 +41,24 @@ from ._qcc_py import (
     OP_CCX,
     OP_CP,
     OP_CRZ,
+    OP_CS,
+    OP_CSDG,
+    OP_CSX,
     OP_CUSTOM,
     OP_CX,
+    OP_CY,
     OP_CZ,
+    OP_DCX,
     OP_H,
     OP_ID,
+    OP_ISWAP,
     OP_MEASURE,
     OP_P,
     OP_RESET,
     OP_RX,
+    OP_RXX,
     OP_RY,
+    OP_RYY,
     OP_RZ,
     OP_RZZ,
     OP_S,
@@ -102,6 +110,14 @@ _GATE_NAME_TO_OPCODE: dict[str, int] = {
     "u1": OP_U1,
     "cx": OP_CX,
     "cz": OP_CZ,
+    "cy": OP_CY,
+    "cs": OP_CS,
+    "csdg": OP_CSDG,
+    "csx": OP_CSX,
+    "dcx": OP_DCX,
+    "iswap": OP_ISWAP,
+    "rxx": OP_RXX,
+    "ryy": OP_RYY,
     "swap": OP_SWAP,
     "rzz": OP_RZZ,
     "cp": OP_CP,
@@ -689,18 +705,23 @@ class QccTranspilePass(TransformationPass):
 
         l_init = list(compiled.initial_layout)
         l_final = list(compiled.final_layout)
-        unused_init = [p for p in range(num_physical) if p not in set(l_init)]
-        unused_final = [p for p in range(num_physical) if p not in set(l_final)]
+        effective_num_physical = int(compiled.num_physical_qubits)
+        unused_init = [p for p in range(effective_num_physical) if p not in set(l_init)]
+        unused_final = [p for p in range(effective_num_physical) if p not in set(l_final)]
 
         existing_layout = self.property_set.get("layout") if self.routing_stage_mode else None
-        if self.routing_stage_mode and existing_layout is not None and num_qubits == num_physical:
+        if (
+            self.routing_stage_mode
+            and existing_layout is not None
+            and num_qubits == effective_num_physical
+        ):
             existing_virt_bits = existing_layout.get_virtual_bits()
             self.property_set["layout"] = Layout(
                 {virt: l_init[int(phys_idx)] for virt, phys_idx in existing_virt_bits.items()}
             )
             self.property_set["virtual_permutation_layout"] = None
             self.property_set["final_layout"] = Layout(
-                {phys_qubits[l_init[i]]: l_final[i] for i in range(num_physical)}
+                {phys_qubits[l_init[i]]: l_final[i] for i in range(effective_num_physical)}
             )
             return phys_dag
 
@@ -711,8 +732,8 @@ class QccTranspilePass(TransformationPass):
         )
         init_map: dict[Any, int] = {orig_virt[q]: l_init[q] for q in range(num_qubits)}
 
-        if num_physical > num_qubits:
-            anc_reg = QuantumRegister(num_physical - num_qubits, "ancilla")
+        if effective_num_physical > num_qubits:
+            anc_reg = QuantumRegister(effective_num_physical - num_qubits, "ancilla")
             for j, aq in enumerate(anc_reg):
                 orig_indices[aq] = num_qubits + j
                 init_map[aq] = unused_init[j]
