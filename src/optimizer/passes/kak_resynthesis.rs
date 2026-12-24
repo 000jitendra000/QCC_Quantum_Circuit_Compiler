@@ -146,7 +146,20 @@ impl KakResynthesisPass {
             ..Default::default()
         };
 
-        let mut skipped_seed_2q_ids: HashSet<OperationId> = HashSet::new();
+        let mut skipped_seed_2q_ids: HashMap<OperationId, (QubitId, QubitId)> = HashMap::new();
+        let mut skipped_by_qubit: HashMap<QubitId, Vec<OperationId>> = HashMap::new();
+        let record_skipped = |skipped: &mut HashMap<OperationId, (QubitId, QubitId)>,
+                              by_q: &mut HashMap<QubitId, Vec<OperationId>>,
+                              ids: &[OperationId],
+                              q0: QubitId,
+                              q1: QubitId| {
+            for &id in ids {
+                if skipped.insert(id, (q0, q1)).is_none() {
+                    by_q.entry(q0).or_default().push(id);
+                    by_q.entry(q1).or_default().push(id);
+                }
+            }
+        };
 
         // Reusable scratch buffers shared across all blocks in every sweep (zero per-block allocs).
         struct KakScratch {
@@ -184,12 +197,16 @@ impl KakResynthesisPass {
             phase_adjustments: usize,
             removed: usize,
             added: usize,
-            created_zero_cx_hole: bool,
+            dirty_qubits: HashSet<QubitId>,
         }
 
         let mut collect_sweep = |current_graph: &CircuitGraph,
                                  stats: &mut KakResynthesisStats,
-                                 skipped_seed_2q_ids: &mut HashSet<OperationId>,
+                                 skipped_seed_2q_ids: &mut HashMap<
+            OperationId,
+            (QubitId, QubitId),
+        >,
+                                 skipped_by_qubit: &mut HashMap<QubitId, Vec<OperationId>>,
                                  scratch: &mut KakScratch|
          -> Result<KakSweepPlan, String> {
             let order = current_graph
@@ -204,14 +221,16 @@ impl KakResynthesisPass {
             let mut consumed_in_sweep: HashSet<OperationId> = HashSet::new();
             let mut pending_batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
                 Vec::new();
-            let mut created_zero_cx_hole = false;
+            let mut dirty_qubits: HashSet<QubitId> = HashSet::new();
             let mut pending_phase_delta = 0.0f64;
             let mut pending_phase_adjustments = 0usize;
             let mut pending_removed = 0usize;
             let mut pending_added = 0usize;
 
             for &node_id in &order {
-                if consumed_in_sweep.contains(&node_id) || skipped_seed_2q_ids.contains(&node_id) {
+                if consumed_in_sweep.contains(&node_id)
+                    || skipped_seed_2q_ids.contains_key(&node_id)
+                {
                     continue;
                 }
                 let Some(node) = current_graph.get_node(node_id) else {
@@ -238,7 +257,13 @@ impl KakResynthesisPass {
                     &mut scratch.block_set,
                     &mut scratch.block_ids,
                 ) {
-                    skipped_seed_2q_ids.insert(node.id);
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &[node.id],
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 }
 
@@ -265,28 +290,39 @@ impl KakResynthesisPass {
                 }
                 let block_2q_count = scratch.block_2q_ids.len();
                 if block_2q_count < 2 {
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 }
 
                 stats.blocks_examined += 1;
 
-                // Verify DAG convexity strictly within [min_topo, max_topo] window.
-                if !check_convexity_bounded_scratch(
-                    current_graph,
-                    &scratch.block_ids,
-                    &topo_pos,
-                    &mut scratch.target_set,
-                    &mut scratch.descendants,
-                    &mut scratch.visited,
-                    &mut scratch.queue,
-                ) {
+                // Two contiguous 2Q nodes meeting directly on both wires are trivially convex.
+                let is_trivially_convex = scratch.block_ids.len() == 2 && block_2q_count == 2;
+                if !is_trivially_convex
+                    && !check_convexity_bounded_scratch(
+                        current_graph,
+                        &scratch.block_ids,
+                        &topo_pos,
+                        &mut scratch.target_set,
+                        &mut scratch.descendants,
+                        &mut scratch.visited,
+                        &mut scratch.queue,
+                    )
+                {
                     stats.blocks_failed_verification += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 }
 
@@ -334,17 +370,25 @@ impl KakResynthesisPass {
 
                 let Some((native_basis, flip_sym_2q_operands)) = pair_info.native else {
                     stats.blocks_skipped_illegal += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 };
 
                 let Some(common_basis) = pair_info.common_basis else {
                     stats.blocks_skipped_illegal += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 };
 
@@ -357,9 +401,13 @@ impl KakResynthesisPass {
                     &self.config.symbol_env,
                 ) else {
                     stats.blocks_failed_verification += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 };
 
@@ -375,9 +423,13 @@ impl KakResynthesisPass {
                     synth.synthesize_with_basis(&block_unitary, local_0, local_1, native_basis)
                 else {
                     stats.blocks_failed_verification += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 };
 
@@ -449,18 +501,26 @@ impl KakResynthesisPass {
                 };
                 if !should_replace {
                     stats.blocks_skipped_no_gain += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 }
 
                 // Verify every emitted operation is legal on `target` before committing.
                 if !all_operations_legal(target, &kak_res.operations) {
                     stats.blocks_skipped_illegal += 1;
-                    for &id in &scratch.block_2q_ids {
-                        skipped_seed_2q_ids.insert(id);
-                    }
+                    record_skipped(
+                        skipped_seed_2q_ids,
+                        skipped_by_qubit,
+                        &scratch.block_2q_ids,
+                        local_0,
+                        local_1,
+                    );
                     continue;
                 }
 
@@ -484,7 +544,8 @@ impl KakResynthesisPass {
                 pending_removed += rem_count;
                 pending_added += add_count;
                 if kak_2q_count == 0 {
-                    created_zero_cx_hole = true;
+                    dirty_qubits.insert(local_0);
+                    dirty_qubits.insert(local_1);
                 }
                 pending_batches.push((scratch.block_ids.clone(), anchor_id, kak_res.operations));
             }
@@ -495,7 +556,7 @@ impl KakResynthesisPass {
                 phase_adjustments: pending_phase_adjustments,
                 removed: pending_removed,
                 added: pending_added,
-                created_zero_cx_hole,
+                dirty_qubits,
             })
         };
 
@@ -503,6 +564,7 @@ impl KakResynthesisPass {
             &circuit.graph,
             &mut stats,
             &mut skipped_seed_2q_ids,
+            &mut skipped_by_qubit,
             &mut scratch,
         )?;
 
@@ -527,14 +589,20 @@ impl KakResynthesisPass {
             stats.operations_removed += plan.removed;
             stats.operations_added += plan.added;
 
-            if plan.created_zero_cx_hole {
-                skipped_seed_2q_ids.clear();
+            // Only evict cached skipped blocks touching qubits freed by a 0-2Q collapse.
+            for dq in &plan.dirty_qubits {
+                if let Some(ids) = skipped_by_qubit.remove(dq) {
+                    for id in ids {
+                        skipped_seed_2q_ids.remove(&id);
+                    }
+                }
             }
 
             plan = collect_sweep(
                 &tx.circuit().graph,
                 &mut stats,
                 &mut skipped_seed_2q_ids,
+                &mut skipped_by_qubit,
                 &mut scratch,
             )?;
             if plan.batches.is_empty() {

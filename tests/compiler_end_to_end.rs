@@ -29,3 +29,6 @@ mod sprint1_v1_1_regressions;
 
 #[path = "compiler/sprint2_v1_1_routing.rs"]
 mod sprint2_v1_1_routing;
+
+#[path = "compiler/sprint3_v1_1_perf.rs"]
+mod sprint3_v1_1_perf;

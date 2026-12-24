@@ -12,12 +12,12 @@ use crate::quantum::gate_matrix::{
     Matrix4x4,
 };
 use crate::synthesis::templates::matrix::Matrix8x8;
-use crate::target::cost::CostModel;
+use crate::target::cost::{CircuitCost, CostModel};
 use crate::target::model::Target;
 use crate::target::operation::PhysicalQubitId;
 use crate::translation::rules::{
-    check_operation_legality_with_exprs, is_operation_legal_on_target, DecompositionCandidate,
-    SingleQubitSynthesisRule, TranslationRuleRegistry,
+    check_operation_legality_with_exprs, DecompositionCandidate, SingleQubitSynthesisRule,
+    TranslationRuleRegistry,
 };
 use crate::translation::{TranslationError, TranslationReport};
 
@@ -123,17 +123,7 @@ impl BasisTranslationEngine {
 
         // Fast-path: if every operation is already legal on target, clone circuit directly
         // without rebuilding the DAG operation-by-operation.
-        let mut examined_fast = 0usize;
-        let mut all_legal = true;
-        for node in circuit.graph.nodes() {
-            examined_fast += 1;
-            if matches!(node.operation, Operation::ControlFlow { .. })
-                || is_operation_legal_on_target(&self.target, &node.operation).is_err()
-            {
-                all_legal = false;
-                break;
-            }
-        }
+        let (examined_fast, all_legal) = scan_all_operations_legal(&self.target, circuit);
         if all_legal {
             circuit.validate()?;
             let mut translated = circuit.clone();
@@ -242,11 +232,28 @@ impl BasisTranslationEngine {
         Ok((translated, report))
     }
 
-    /// In-place variant of circuit translation.
+    /// In-place variant of circuit translation with zero-alloc, zero-clone bypass when all
+    /// operations are already legal on `target`.
     pub fn translate_circuit_in_place(
         &self,
         circuit: &mut Circuit,
     ) -> Result<TranslationReport, TranslationError> {
+        let (examined, all_legal) = scan_all_operations_legal(&self.target, circuit);
+        if all_legal {
+            let cost = CircuitCost {
+                total_gates: examined,
+                ..CircuitCost::empty()
+            };
+            return Ok(TranslationReport {
+                operations_examined: examined,
+                operations_preserved: examined,
+                operations_decomposed: 0,
+                total_emitted_operations: examined,
+                global_phase_delta: 0.0,
+                initial_cost: cost.clone(),
+                final_cost: cost,
+            });
+        }
         let (translated, report) = self.translate_circuit(circuit)?;
         *circuit = translated;
         Ok(report)
@@ -311,15 +318,7 @@ impl BasisTranslationEngine {
         &self,
         circuit: &mut Circuit,
     ) -> Result<Option<TranslationReport>, TranslationError> {
-        let mut all_legal = true;
-        for node in circuit.graph.nodes() {
-            if matches!(node.operation, Operation::ControlFlow { .. })
-                || is_operation_legal_on_target(&self.target, &node.operation).is_err()
-            {
-                all_legal = false;
-                break;
-            }
-        }
+        let (_, all_legal) = scan_all_operations_legal(&self.target, circuit);
         if all_legal {
             return Ok(None);
         }
@@ -837,4 +836,38 @@ impl BasisTranslationEngineBuilder {
             equivalence_tolerance: self.equivalence_tolerance,
         }
     }
+}
+
+fn scan_all_operations_legal(target: &Target, circuit: &Circuit) -> (usize, bool) {
+    let mut examined = 0usize;
+    let mut stack_phys = [PhysicalQubitId(0); 4];
+    let mut heap_phys = Vec::new();
+    for node in circuit.graph.nodes() {
+        examined += 1;
+        if matches!(node.operation, Operation::ControlFlow { .. }) {
+            return (examined, false);
+        }
+        let qubits = node.operation.qubits();
+        let phys: &[PhysicalQubitId] = if qubits.len() <= stack_phys.len() {
+            for (dst, q) in stack_phys.iter_mut().zip(qubits.iter()) {
+                *dst = PhysicalQubitId(q.0 as u32);
+            }
+            &stack_phys[..qubits.len()]
+        } else {
+            heap_phys.clear();
+            heap_phys.extend(qubits.iter().map(|q| PhysicalQubitId(q.0 as u32)));
+            &heap_phys
+        };
+        if check_operation_legality_with_exprs(
+            target,
+            node.operation.name(),
+            phys,
+            node.operation.parameters(),
+        )
+        .is_err()
+        {
+            return (examined, false);
+        }
+    }
+    (examined, true)
 }

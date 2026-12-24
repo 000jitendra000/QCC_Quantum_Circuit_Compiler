@@ -658,11 +658,27 @@ impl TwoQubitDirectionCorrector {
         Ok((corrected, report))
     }
 
-    /// In-place variant of direction correction.
+    /// In-place variant of direction correction with zero-alloc, zero-clone bypass when all
+    /// two-qubit operations are already legal on `target`.
     pub fn correct_circuit_in_place(
         &self,
         circuit: &mut Circuit,
     ) -> Result<DirectionCorrectionReport, DirectionError> {
+        let (examined, all_legal) = scan_all_two_qubit_ops_legal(&self.target, circuit);
+        if all_legal {
+            let cost = CircuitCost {
+                total_gates: examined,
+                ..CircuitCost::empty()
+            };
+            return Ok(DirectionCorrectionReport {
+                operations_examined: examined,
+                operations_preserved: examined,
+                operations_corrected: 0,
+                total_emitted_operations: examined,
+                initial_cost: cost.clone(),
+                final_cost: cost,
+            });
+        }
         let (corrected, report) = self.correct_circuit(circuit)?;
         *circuit = corrected;
         Ok(report)
@@ -725,24 +741,40 @@ impl TwoQubitDirectionCorrector {
         &self,
         circuit: &mut Circuit,
     ) -> Result<(usize, usize), DirectionError> {
-        let mut examined = 0usize;
-        let mut needs_correction = false;
-        for node in circuit.graph.nodes() {
-            examined += 1;
-            if matches!(node.operation, Operation::ControlFlow { .. })
-                || (node.operation.qubits().len() == 2
-                    && is_operation_legal_on_target(&self.target, &node.operation).is_err())
-            {
-                needs_correction = true;
-                break;
-            }
-        }
-        if !needs_correction {
+        let (examined, all_legal) = scan_all_two_qubit_ops_legal(&self.target, circuit);
+        if all_legal {
             return Ok((examined, 0));
         }
         let report = self.correct_circuit_in_place(circuit)?;
         Ok((report.operations_examined, report.operations_corrected))
     }
+}
+
+fn scan_all_two_qubit_ops_legal(target: &Target, circuit: &Circuit) -> (usize, bool) {
+    let mut examined = 0usize;
+    let mut stack_phys = [PhysicalQubitId(0); 4];
+    for node in circuit.graph.nodes() {
+        examined += 1;
+        if matches!(node.operation, Operation::ControlFlow { .. }) {
+            return (examined, false);
+        }
+        let qubits = node.operation.qubits();
+        if qubits.len() == 2 {
+            stack_phys[0] = PhysicalQubitId(qubits[0].0 as u32);
+            stack_phys[1] = PhysicalQubitId(qubits[1].0 as u32);
+            if check_operation_legality_with_exprs(
+                target,
+                node.operation.name(),
+                &stack_phys[..2],
+                node.operation.parameters(),
+            )
+            .is_err()
+            {
+                return (examined, false);
+            }
+        }
+    }
+    (examined, true)
 }
 
 // ============================================================================

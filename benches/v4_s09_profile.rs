@@ -341,7 +341,7 @@ fn profile_stages(circuit: &Circuit, target: &Target, label: &str) -> Vec<StageS
     });
     stages.push(st3);
 
-    // 4. Direction Correction + Post-routing translate
+    // 4. Direction Correction + Post-routing translate (zero-clone fast paths matching CompilerPipeline)
     let post_trans = BasisTranslationEngine::new(target.clone());
     let (mut post_circ, st4) = measure_stage("4_post_route_direction", || {
         let mut c = routed_res.0.clone();

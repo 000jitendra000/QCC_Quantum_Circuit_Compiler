@@ -702,13 +702,14 @@ fn build_internal_trial_specs(
     .map(|r| r.layout);
 
     // Hyperparameter diversification table inspired by LightSABRE multi-trial sweeps.
+    // Trials 0..=1 run 3 refinement rounds; extra diverse trials run 2 rounds to keep 127q/156q snappy.
     const PARAMS: [(usize, f64, f64, usize); 6] = [
         (20, 0.5, 0.001, 3),
-        (30, 0.7, 0.002, 3),
-        (20, 0.35, 0.005, 3),
-        (10, 0.5, 0.0005, 3),
-        (25, 0.6, 0.003, 3),
-        (20, 0.5, 0.01, 3),
+        (30, 0.7, 0.002, 2),
+        (20, 0.35, 0.005, 2),
+        (10, 0.5, 0.0005, 2),
+        (25, 0.6, 0.003, 2),
+        (20, 0.5, 0.01, 2),
     ];
 
     for tid in 1..num_trials {

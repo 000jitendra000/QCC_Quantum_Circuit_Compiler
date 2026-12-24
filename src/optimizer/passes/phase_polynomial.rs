@@ -264,10 +264,15 @@ impl PhasePolynomialPass {
             };
             let (new_cx, new_non_cx) = count_slice_cx_and_non_cx(cand_ops.iter());
 
-            // Hard ADR-0011 cost gate: strictly non-increasing CX; in pre-routing O3 mode require
-            // strict CX reduction to avoid scrambling 2Q interaction locality for 1Q-only savings.
+            // Hard ADR-0011 cost gate: strictly non-increasing CX. In pre-routing O3 mode,
+            // require strict CX reduction on <=3q slices and >=25% CX reduction on wide slices
+            // (>=4q) so marginal wide-slice rewrites never scramble heavy-hex routing locality.
             let accepted = if self.config.require_strict_2q_reduction {
-                new_cx < orig_cx
+                if slice.qubits.len() >= 4 {
+                    new_cx * 4 <= orig_cx * 3 && new_cx < orig_cx
+                } else {
+                    new_cx < orig_cx
+                }
             } else {
                 new_cx < orig_cx || (new_cx == orig_cx && new_non_cx < orig_non_cx)
             };
