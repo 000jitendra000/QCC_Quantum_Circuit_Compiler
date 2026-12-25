@@ -4,11 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "qcc-py"
-version = "1.1.0"
+version = "1.1.1"
 description = "In-process Python bindings and Qiskit 2.6 transpiler plugin for the Quantum Circuit Compiler (QCC)"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
+
+[project.optional-dependencies]
+qiskit = ["qiskit>=2.0,<3"]
 
 [project.entry-points."qiskit.transpiler.routing"]
 qcc = "qcc_py.qiskit_plugin:QccRoutingStagePlugin"

@@ -5,6 +5,11 @@ All notable changes to QCC (**Quantum Circuit Compiler**) across Roadmap v4.0
 stable surfaces follow [Semantic Versioning 2.0.0](https://semver.org/) per
 [`docs/SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md).
 
+## [1.1.1] - 2026-12-25
+
+### Changed
+- **Optional `qcc-py[qiskit]` extra (`crates/qcc-python/pyproject.toml`)**: Declared `[project.optional-dependencies] qiskit = ["qiskit>=2.0,<3"]` in `qcc-py` package metadata for the registered `qiskit.transpiler.routing` entry point. Core `pip install qcc-py` remains zero-dependency. (`qcc` and `qcc-ftqc` crates remain at `1.1.0` on crates.io.)
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

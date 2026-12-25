@@ -45,7 +45,17 @@ class TestAbi3WheelCleanRoom(unittest.TestCase):
             metadata = zf.read(meta_files[0]).decode("utf-8")
             self.assertIn("Name: qcc-py", metadata)
             self.assertIn("Requires-Python: >=3.10", metadata)
-            self.assertNotIn("Requires-Dist:", metadata)
+            self.assertIn("Provides-Extra: qiskit", metadata)
+            req_lines = [ln for ln in metadata.splitlines() if ln.startswith("Requires-Dist:")]
+            self.assertEqual(len(req_lines), 1, f"Unexpected Requires-Dist lines: {req_lines}")
+            norm_req = req_lines[0].replace(" ", "").replace('"', "'")
+            self.assertIn(
+                norm_req,
+                {
+                    "Requires-Dist:qiskit>=2.0,<3;extra=='qiskit'",
+                    "Requires-Dist:qiskit<3,>=2.0;extra=='qiskit'",
+                },
+            )
 
             wheel_files = [n for n in names if n.endswith(".dist-info/WHEEL")]
             self.assertEqual(len(wheel_files), 1)

@@ -70,12 +70,20 @@ class TestReleasePackaging(unittest.TestCase):
             assert fobj is not None
             sdist_meta = _parse_headers(fobj.read().decode("utf-8"))
 
-        for field in ("Name", "Version", "Requires-Python"):
+        for field in ("Name", "Version", "Requires-Python", "Provides-Extra", "Requires-Dist"):
             self.assertEqual(whl_meta.get(field), sdist_meta.get(field), f"Mismatch on {field}")
         self.assertEqual(whl_meta.get("Name"), "qcc-py")
         self.assertEqual(whl_meta.get("Requires-Python"), ">=3.10")
-        self.assertIsNone(whl_meta.get("Requires-Dist"))
-        self.assertIsNone(sdist_meta.get("Requires-Dist"))
+        self.assertEqual(whl_meta.get("Provides-Extra"), "qiskit")
+        req_dist = whl_meta.get("Requires-Dist") or ""
+        norm_req = req_dist.replace(" ", "").replace('"', "'")
+        self.assertIn(
+            norm_req,
+            {
+                "qiskit>=2.0,<3;extra=='qiskit'",
+                "qiskit<3,>=2.0;extra=='qiskit'",
+            },
+        )
 
     def test_cargo_package_list_hygiene_root_and_ftqc(self) -> None:
         root_proc = subprocess.run(

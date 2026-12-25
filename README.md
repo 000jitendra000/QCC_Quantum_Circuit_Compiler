@@ -40,7 +40,7 @@ independent verification oracle.
 
 ### Install & Live Registries
 
-- **Python (`qcc-py`, `cp310-abi3`, zero required dependencies)**: `pip install qcc-py` — [PyPI](https://pypi.org/project/qcc-py/)
+- **Python (`qcc-py`, `cp310-abi3`, zero required dependencies)**: `pip install qcc-py` (standalone) or `pip install "qcc-py[qiskit]"` (with optional `qiskit>=2.0,<3`) — [PyPI](https://pypi.org/project/qcc-py/)
 - **Rust (`qcc` compiler & CLI)**: `cargo add qcc` / `cargo install qcc` — [crates.io/crates/qcc](https://crates.io/crates/qcc)
 - **Rust FTQC (`qcc-ftqc`)**: `cargo add qcc-ftqc` — [crates.io/crates/qcc-ftqc](https://crates.io/crates/qcc-ftqc)
 - **Browser WASM Playground**: [000jitendra000.github.io/QCC_Quantum_Circuit_Compiler](https://000jitendra000.github.io/QCC_Quantum_Circuit_Compiler/) *(deployed automatically from [`web/playground/`](./web/playground/README.md) via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml))*
@@ -335,7 +335,7 @@ Measured in-process via `QccTranspilePass` (`qcc-py 0.6.5`) vs. `qiskit.transpil
 
 ## Python & Qiskit 2.6 Integration (`crates/qcc-python`)
 
-`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 1.1.0`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
+`crates/qcc-python/` is a standalone `cdylib` PyO3 crate (`qcc-py 1.1.1`) that links against root `qcc` without adding any Python/Qiskit dependency to the Rust library or CLI:
 
 ```python
 from qiskit import QuantumCircuit, transpile
