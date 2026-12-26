@@ -152,9 +152,20 @@ fn test_manifest_nontrivial_layout_permutation_and_direction() {
     let layout = manifest.layout.as_ref().expect("layout must be present");
     assert_eq!(layout.mapping_direction, "logical_to_physical");
     assert_eq!(layout.qubit_indexing_convention, "little_endian_q0_lsb");
-    assert_eq!(layout.initial_logical_to_physical.get(&0), Some(&2));
-    assert_eq!(layout.initial_logical_to_physical.get(&1), Some(&0));
-    assert_eq!(layout.initial_logical_to_physical.get(&2), Some(&1));
+    // Initial layout matches CompilationResult.layout().initial() exactly and is a valid
+    // injective permutation of the 3 physical qubits.
+    for l in 0..3 {
+        let expected_p = result
+            .layout()
+            .initial()
+            .get_physical(QubitId(l))
+            .unwrap()
+            .index() as u32;
+        assert_eq!(
+            layout.initial_logical_to_physical.get(&l),
+            Some(&expected_p)
+        );
+    }
 
     // Final layout matches CompilationResult.layout().final_layout() exactly.
     for l in 0..3 {

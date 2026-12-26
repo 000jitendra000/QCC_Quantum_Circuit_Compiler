@@ -60,5 +60,8 @@ mod vf2_layout;
 #[path = "routing/dynamic_routing.rs"]
 mod dynamic_routing;
 
+#[path = "routing/commutation_sabre.rs"]
+mod commutation_sabre;
+
 #[path = "routing/regressions/mod.rs"]
 mod regressions;

@@ -191,7 +191,11 @@ impl CompilerConfig {
         if matches!(level, OptimizationLevel::O2 | OptimizationLevel::O3) {
             if let RouterChoice::Sabre(ref mut sabre) = router {
                 sabre.depth_aware_tiebreak = true;
-                sabre.internal_trials = 8;
+                sabre.internal_trials = if level == OptimizationLevel::O3 {
+                    16
+                } else {
+                    8
+                };
             }
         }
         Self {

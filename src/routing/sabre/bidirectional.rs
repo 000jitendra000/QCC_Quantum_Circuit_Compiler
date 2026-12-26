@@ -683,12 +683,18 @@ fn build_internal_trial_specs(
     base_cfg: &SabreRouterConfig,
     num_trials: usize,
 ) -> Result<Vec<(usize, LayoutMap, SabreRouterConfig)>, RoutingError> {
-    let mut specs = Vec::with_capacity(num_trials);
-    // Trial 0: strict anchor (exact baseline layout & hyperparameters).
-    specs.push((0, base_initial.clone(), base_cfg.clone()));
-
     let num_logical = circuit.num_qubits();
     let num_physical = cache.num_physical;
+    // Taper high O3 trial counts gently on > 65q targets so 100q–156q stay fast.
+    let eff_trials = if num_logical > 65 {
+        num_trials.min(12)
+    } else {
+        num_trials
+    };
+    let mut specs = Vec::with_capacity(eff_trials);
+    // Trial 0: strict anchor (exact baseline layout & hyperparameters, guarantees monotonicity).
+    specs.push((0, base_initial.clone(), base_cfg.clone()));
+
     let seed_base = base_cfg.random_seed.unwrap_or(0x5AB8_E110_0000_0042);
 
     // Precompute Degree layout once (hub-to-hub mapping critical for DJ star graphs).
@@ -702,23 +708,28 @@ fn build_internal_trial_specs(
     .map(|r| r.layout);
 
     // Hyperparameter diversification table inspired by LightSABRE multi-trial sweeps.
-    // Trials 0..=1 run 3 refinement rounds; extra diverse trials run 2 rounds to keep 127q/156q snappy.
-    const PARAMS: [(usize, f64, f64, usize); 6] = [
-        (20, 0.5, 0.001, 3),
-        (30, 0.7, 0.002, 2),
-        (20, 0.35, 0.005, 2),
-        (10, 0.5, 0.0005, 2),
-        (25, 0.6, 0.003, 2),
-        (20, 0.5, 0.01, 2),
+    const PARAMS: [(usize, f64, f64); 8] = [
+        (20, 0.50, 0.001),
+        (25, 0.55, 0.001),
+        (30, 0.70, 0.002),
+        (20, 0.35, 0.005),
+        (15, 0.50, 0.0005),
+        (28, 0.65, 0.003),
+        (20, 0.50, 0.01),
+        (35, 0.60, 0.0015),
     ];
 
-    for tid in 1..num_trials {
+    for tid in 1..eff_trials {
         let mut tcfg = base_cfg.clone();
-        let (ls, lw, dd, rounds) = PARAMS[tid % PARAMS.len()];
+        let (ls, lw, dd) = PARAMS[tid % PARAMS.len()];
         tcfg.lookahead_config.max_size = ls;
         tcfg.heuristic_config.lookahead_weight = lw;
         tcfg.heuristic_config.decay_delta = dd;
-        tcfg.refinement_rounds = rounds;
+        tcfg.refinement_rounds = if num_logical <= 65 && tid <= 2 {
+            base_cfg.refinement_rounds.max(3)
+        } else {
+            2
+        };
         let mut rng = seed_base.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         tcfg.random_seed = Some(splitmix64_step(&mut rng));
 
@@ -726,13 +737,13 @@ fn build_internal_trial_specs(
             1 => degree_layout
                 .clone()
                 .unwrap_or_else(|| base_initial.clone()),
-            2..=4 => base_initial.clone(),
+            3 => base_initial.clone(),
             _ => {
-                // Connected BFS cluster layouts (alternating hub-rooted and arbitrary-rooted)
-                // keep dense circuits (QFT, adder, QV) compact on heavy-hex topologies.
+                // Alternate hub-rooted and arbitrary-rooted connected BFS clusters so QFT/QAOA/
+                // adder circuits explore genuinely distinct physical embeddings immediately.
                 if num_logical <= num_physical && num_physical > 1 {
                     let seed = tcfg.random_seed.unwrap_or(tid as u64);
-                    build_connected_cluster_layout(num_logical, cache, seed, tid % 2 == 1)
+                    build_connected_cluster_layout(num_logical, cache, seed, tid % 2 == 0)
                         .unwrap_or_else(|_| base_initial.clone())
                 } else {
                     base_initial.clone()
@@ -990,7 +1001,13 @@ impl SabreBidirectionalRouter {
             },
         };
 
-        let fwd_indexed = FastIndexedCircuit::from_circuit(circuit, &mut cache, target)?;
+        let use_commutation = !self.config.fidelity_aware;
+        let fwd_indexed = FastIndexedCircuit::from_circuit_with_commutation(
+            circuit,
+            &mut cache,
+            target,
+            use_commutation,
+        )?;
 
         // If refinement_rounds <= 1, OR VF2 found an exact 0-SWAP embedding for a unitary circuit,
         // execute a single forward pass with 0 SWAPs (skipping redundant reverse refinement).
@@ -1068,7 +1085,12 @@ impl SabreBidirectionalRouter {
 
         // 2. Multi-round bidirectional refinement (deferred CircuitGraph materialization + PassScratch reuse)
         let reversed_circuit = reverse_circuit(circuit)?;
-        let rev_indexed = FastIndexedCircuit::from_circuit(&reversed_circuit, &mut cache, target)?;
+        let rev_indexed = FastIndexedCircuit::from_circuit_with_commutation(
+            &reversed_circuit,
+            &mut cache,
+            target,
+            use_commutation,
+        )?;
 
         let run_internal_multi_trial = self.config.internal_trials > 1
             && fidelity_matrix.is_none()

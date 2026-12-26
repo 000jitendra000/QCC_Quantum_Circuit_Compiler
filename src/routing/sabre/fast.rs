@@ -236,7 +236,58 @@ pub(crate) struct FastIndexedCircuit {
     pub(crate) init_ready_non2q: Vec<u32>,
     pub(crate) init_ready_2q: Vec<u32>,
     pub(crate) has_classical: bool,
+    pub(crate) qubit_2q_deg: Vec<u32>,
+    pub(crate) commutation_enabled: bool,
 }
+
+/// Single-qubit Pauli-commutation axis for safe commuting-run DAG relaxation in SABRE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommuteAxis {
+    None,
+    Z,
+    X,
+}
+
+/// Classifies an operation's Pauli-commutation axis on operand position `operand_idx`.
+#[inline]
+fn commute_axis_for_op(op: &Operation, operand_idx: usize) -> CommuteAxis {
+    let Operation::Gate { gate_name, .. } = op else {
+        return CommuteAxis::None;
+    };
+    if gate_name.eq_ignore_ascii_case("cx") {
+        return match operand_idx {
+            0 => CommuteAxis::Z,
+            1 => CommuteAxis::X,
+            _ => CommuteAxis::None,
+        };
+    }
+    if gate_name.eq_ignore_ascii_case("rz")
+        || gate_name.eq_ignore_ascii_case("p")
+        || gate_name.eq_ignore_ascii_case("u1")
+        || gate_name.eq_ignore_ascii_case("z")
+        || gate_name.eq_ignore_ascii_case("s")
+        || gate_name.eq_ignore_ascii_case("sdg")
+        || gate_name.eq_ignore_ascii_case("t")
+        || gate_name.eq_ignore_ascii_case("tdg")
+        || gate_name.eq_ignore_ascii_case("cz")
+        || gate_name.eq_ignore_ascii_case("cp")
+        || gate_name.eq_ignore_ascii_case("crz")
+        || gate_name.eq_ignore_ascii_case("rzz")
+    {
+        CommuteAxis::Z
+    } else if gate_name.eq_ignore_ascii_case("rx")
+        || gate_name.eq_ignore_ascii_case("x")
+        || gate_name.eq_ignore_ascii_case("rxx")
+    {
+        CommuteAxis::X
+    } else {
+        CommuteAxis::None
+    }
+}
+
+/// Caps commuting run fan-in/fan-out per qubit to keep CSR edge memory strictly `O(1)` per op
+/// and prevent `u16` in-degree overflow.
+const MAX_COMMUTING_RUN: usize = 64;
 
 impl FastIndexedCircuit {
     pub(crate) fn from_circuit(
@@ -244,19 +295,133 @@ impl FastIndexedCircuit {
         cache: &mut FastTargetCache,
         target: &Target,
     ) -> Result<Self, RoutingError> {
-        let mut nodes: Vec<_> = circuit.graph.nodes().collect();
-        nodes.sort_unstable_by_key(|n| n.id);
-        let num_ops = nodes.len();
+        Self::from_circuit_with_commutation(circuit, cache, target, true)
+    }
+
+    pub(crate) fn from_circuit_with_commutation(
+        circuit: &Circuit,
+        cache: &mut FastTargetCache,
+        target: &Target,
+        use_commutation: bool,
+    ) -> Result<Self, RoutingError> {
+        if !use_commutation {
+            let mut nodes: Vec<_> = circuit.graph.nodes().collect();
+            nodes.sort_unstable_by_key(|n| n.id);
+            let num_ops = nodes.len();
+
+            let mut op_ids = Vec::with_capacity(num_ops);
+            let mut op_kinds = Vec::with_capacity(num_ops);
+            let mut init_in_deg = Vec::with_capacity(num_ops);
+            let mut init_ready_non2q = Vec::new();
+            let mut init_ready_2q = Vec::new();
+
+            for (slot, node) in nodes.iter().enumerate() {
+                op_ids.push(node.id);
+                let kind = match &node.operation {
+                    Operation::Gate {
+                        gate_name, qubits, ..
+                    } if qubits.len() == 2 => {
+                        let gate_idx = cache.register_gate_name(gate_name, target);
+                        FastOpKind::TwoQ {
+                            q1: qubits[0].0,
+                            q2: qubits[1].0,
+                            gate_idx,
+                        }
+                    }
+                    _ => FastOpKind::Non2Q,
+                };
+                op_kinds.push(kind);
+
+                let deg = circuit.graph.predecessors(node.id).len();
+                init_in_deg.push(deg as u16);
+                if deg == 0 {
+                    match kind {
+                        FastOpKind::Non2Q => init_ready_non2q.push(slot as u32),
+                        FastOpKind::TwoQ { .. } => init_ready_2q.push(slot as u32),
+                    }
+                }
+            }
+
+            let mut succ_offsets = Vec::with_capacity(num_ops + 1);
+            let mut succ_targets = Vec::with_capacity(num_ops * 2);
+            let mut scratch_succs: Vec<u32> = Vec::new();
+
+            for &id in &op_ids {
+                succ_offsets.push(succ_targets.len());
+                scratch_succs.clear();
+                for (succ_id, _) in circuit.graph.successors(id) {
+                    if let Ok(succ_slot) = op_ids.binary_search(&succ_id) {
+                        scratch_succs.push(succ_slot as u32);
+                    }
+                }
+                scratch_succs.sort_unstable();
+                succ_targets.extend_from_slice(&scratch_succs);
+            }
+            succ_offsets.push(succ_targets.len());
+
+            let mut qubit_2q_deg = vec![0u32; circuit.num_qubits()];
+            for k in &op_kinds {
+                if let FastOpKind::TwoQ { q1, q2, .. } = *k {
+                    if q1 < qubit_2q_deg.len() {
+                        qubit_2q_deg[q1] += 1;
+                    }
+                    if q2 < qubit_2q_deg.len() {
+                        qubit_2q_deg[q2] += 1;
+                    }
+                }
+            }
+
+            return Ok(Self {
+                num_ops,
+                op_ids,
+                op_kinds,
+                init_in_deg,
+                succ_offsets,
+                succ_targets,
+                init_ready_non2q,
+                init_ready_2q,
+                has_classical: !circuit.classical_registers.is_empty(),
+                qubit_2q_deg,
+                commutation_enabled: false,
+            });
+        }
+
+        // Order slots in deterministic topological order so every commuting-run edge satisfies
+        // `pred_slot < succ_slot` (guaranteed acyclic by construction).
+        let topo_ids = circuit
+            .graph
+            .deterministic_topological_order()
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+        let num_ops = topo_ids.len();
 
         let mut op_ids = Vec::with_capacity(num_ops);
         let mut op_kinds = Vec::with_capacity(num_ops);
-        let mut init_in_deg = Vec::with_capacity(num_ops);
-        let mut init_ready_non2q = Vec::new();
-        let mut init_ready_2q = Vec::new();
+        let mut init_in_deg = vec![0u16; num_ops];
+        let mut succ_lists: Vec<Vec<u32>> = vec![Vec::new(); num_ops];
 
-        for (slot, node) in nodes.iter().enumerate() {
-            op_ids.push(node.id);
-            let kind = match &node.operation {
+        // Per-qubit commuting-run state:
+        // `prev_group[q]` holds the closed immediately preceding barrier/run slots on `q`.
+        // `cur_run[q]` holds slots in the open same-axis (`Z` or `X`) commuting run on `q`.
+        let num_q = circuit.num_qubits();
+        let mut prev_group: Vec<Vec<u32>> = vec![Vec::new(); num_q];
+        let mut cur_run: Vec<Vec<u32>> = vec![Vec::new(); num_q];
+        let mut cur_axis: Vec<CommuteAxis> = vec![CommuteAxis::None; num_q];
+
+        let mut slot_by_id: std::collections::HashMap<OperationId, u32> =
+            std::collections::HashMap::with_capacity(num_ops);
+
+        for (slot, &id) in topo_ids.iter().enumerate() {
+            let slot_u32 = slot as u32;
+            slot_by_id.insert(id, slot_u32);
+            op_ids.push(id);
+
+            let Some(node) = circuit.graph.get_node(id) else {
+                op_kinds.push(FastOpKind::Non2Q);
+                continue;
+            };
+            let op = &node.operation;
+
+            let kind = match op {
                 Operation::Gate {
                     gate_name, qubits, ..
                 } if qubits.len() == 2 => {
@@ -271,36 +436,100 @@ impl FastIndexedCircuit {
             };
             op_kinds.push(kind);
 
-            let deg = circuit.graph.predecessors(node.id).len();
-            init_in_deg.push(deg as u16);
-            if deg == 0 {
-                match kind {
+            let has_cl_dep = circuit.graph.has_classical_or_nonquantum_dependency(id);
+            let is_strict_op = has_cl_dep || !matches!(op, Operation::Gate { .. });
+            let qubits = op.qubits();
+
+            // Deduplicate incoming predecessor slots for this operation across its qubits.
+            let mut preds: Vec<u32> = Vec::new();
+            for (op_idx, &q) in qubits.iter().enumerate() {
+                let qi = q.0;
+                if qi >= num_q {
+                    continue;
+                }
+                let ax = if is_strict_op {
+                    CommuteAxis::None
+                } else {
+                    commute_axis_for_op(op, op_idx)
+                };
+
+                if ax == CommuteAxis::None {
+                    if !cur_run[qi].is_empty() {
+                        std::mem::swap(&mut prev_group[qi], &mut cur_run[qi]);
+                        cur_run[qi].clear();
+                        cur_axis[qi] = CommuteAxis::None;
+                    }
+                    preds.extend_from_slice(&prev_group[qi]);
+                    prev_group[qi].clear();
+                    prev_group[qi].push(slot_u32);
+                } else if cur_axis[qi] == ax && cur_run[qi].len() < MAX_COMMUTING_RUN {
+                    // Same uninterrupted Z/X run: depend ONLY on `prev_group`, NOT on `cur_run`.
+                    preds.extend_from_slice(&prev_group[qi]);
+                    cur_run[qi].push(slot_u32);
+                } else {
+                    // Axis switched or run hit cap: close previous run and start a fresh one.
+                    if !cur_run[qi].is_empty() {
+                        std::mem::swap(&mut prev_group[qi], &mut cur_run[qi]);
+                        cur_run[qi].clear();
+                    }
+                    preds.extend_from_slice(&prev_group[qi]);
+                    cur_axis[qi] = ax;
+                    cur_run[qi].push(slot_u32);
+                }
+            }
+
+            // Preserve any explicit classical-wire hazard edges (RAW/WAR/WAW) verbatim.
+            if has_cl_dep {
+                circuit.graph.for_each_predecessor_id(id, |pid| {
+                    if let Some(&pslot) = slot_by_id.get(&pid) {
+                        preds.push(pslot);
+                    }
+                });
+            }
+
+            if preds.len() > 1 {
+                preds.sort_unstable();
+                preds.dedup();
+            }
+            init_in_deg[slot] = preds.len() as u16;
+            for p in preds {
+                succ_lists[p as usize].push(slot_u32);
+            }
+        }
+
+        let mut init_ready_non2q = Vec::new();
+        let mut init_ready_2q = Vec::new();
+        let mut succ_offsets = Vec::with_capacity(num_ops + 1);
+        let mut succ_targets = Vec::with_capacity(num_ops * 2);
+
+        for slot in 0..num_ops {
+            if init_in_deg[slot] == 0 {
+                match op_kinds[slot] {
                     FastOpKind::Non2Q => init_ready_non2q.push(slot as u32),
                     FastOpKind::TwoQ { .. } => init_ready_2q.push(slot as u32),
                 }
             }
-        }
-
-        // Preserve parallel multi-wire dependency edges in CSR successor lists (no dedup),
-        // matching `predecessors(id).len()` and `SabreFrontier::advance`.
-        let mut succ_offsets = Vec::with_capacity(num_ops + 1);
-        let mut succ_targets = Vec::with_capacity(num_ops * 2);
-        let mut scratch_succs: Vec<u32> = Vec::new();
-
-        for &id in &op_ids {
             succ_offsets.push(succ_targets.len());
-            scratch_succs.clear();
-            for (succ_id, _) in circuit.graph.successors(id) {
-                if let Ok(succ_slot) = op_ids.binary_search(&succ_id) {
-                    scratch_succs.push(succ_slot as u32);
-                }
+            let list = &mut succ_lists[slot];
+            if list.len() > 1 {
+                list.sort_unstable();
             }
-            scratch_succs.sort_unstable();
-            succ_targets.extend_from_slice(&scratch_succs);
+            succ_targets.extend_from_slice(list);
         }
         succ_offsets.push(succ_targets.len());
 
         let has_classical = !circuit.classical_registers.is_empty();
+        let mut qubit_2q_deg = vec![0u32; num_q];
+        for k in &op_kinds {
+            if let FastOpKind::TwoQ { q1, q2, .. } = *k {
+                if q1 < qubit_2q_deg.len() {
+                    qubit_2q_deg[q1] += 1;
+                }
+                if q2 < qubit_2q_deg.len() {
+                    qubit_2q_deg[q2] += 1;
+                }
+            }
+        }
 
         Ok(Self {
             num_ops,
@@ -312,6 +541,8 @@ impl FastIndexedCircuit {
             init_ready_non2q,
             init_ready_2q,
             has_classical,
+            qubit_2q_deg,
+            commutation_enabled: true,
         })
     }
 }
@@ -803,6 +1034,7 @@ pub(crate) fn fast_route_single_pass_with_scratch(
 
             let mut best_score: Option<ScoreComponents> = None;
             let mut best_proj_depth = u32::MAX;
+            let mut best_hub_align = 0usize;
             for &(u, v) in &scratch.cand_list {
                 let cand = CandidateSwap::new(
                     PhysicalQubitId::new(u as u32),
@@ -850,15 +1082,28 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                         (fc, lc, sw_eff)
                     } else {
                         let mut f_sum = 0usize;
+                        let mut min_f = usize::MAX;
                         for &(p1, p2) in &scratch.front_pairs {
                             let mp1 = apply_virtual_swap(p1, u, v);
                             let mp2 = apply_virtual_swap(p2, u, v);
-                            f_sum += cache.distance_or_penalty(mp1, mp2);
+                            let d = cache.distance_or_penalty(mp1, mp2);
+                            f_sum += d;
+                            if d < min_f {
+                                min_f = d;
+                            }
                         }
-                        let fc = if scratch.front_pairs.is_empty() {
+                        let avg_fc = if scratch.front_pairs.is_empty() {
                             0.0
                         } else {
                             f_sum as f64 / front_len
+                        };
+                        // On wide commuting/star front layers (>= 12 ready 2Q gates), add a gentle
+                        // nearest-gate pull so a hub qubit takes a short local tour instead of
+                        // dithering in the chip center while marching every distant leaf inward.
+                        let fc = if depth_aware && scratch.front_pairs.len() >= 12 {
+                            avg_fc + 0.12 * (min_f as f64)
+                        } else {
+                            avg_fc
                         };
 
                         let mut e_sum = 0usize;
@@ -901,12 +1146,30 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                     total_score,
                 );
 
+                let hub_align = if fidelity_distances.is_none() && indexed.commutation_enabled {
+                    let du = scratch.phys_to_log[u]
+                        .and_then(|q| indexed.qubit_2q_deg.get(q).copied())
+                        .unwrap_or(0) as usize;
+                    let dv = scratch.phys_to_log[v]
+                        .and_then(|q| indexed.qubit_2q_deg.get(q).copied())
+                        .unwrap_or(0) as usize;
+                    // After swapping (u, v), logical qubit at u moves to v and vice versa.
+                    du * cache.neighbors[v].len() + dv * cache.neighbors[u].len()
+                } else {
+                    0
+                };
+
                 let take = match &best_score {
                     None => true,
                     Some(curr) => {
-                        if depth_aware && (sc.total_score - curr.total_score).abs() <= 1e-9 {
-                            if proj_depth != best_proj_depth {
+                        if (sc.total_score - curr.total_score).abs() <= 1e-9 {
+                            if depth_aware && proj_depth != best_proj_depth {
                                 proj_depth < best_proj_depth
+                            } else if fidelity_distances.is_none()
+                                && indexed.commutation_enabled
+                                && hub_align != best_hub_align
+                            {
+                                hub_align > best_hub_align
                             } else {
                                 sc.cmp_deterministic_with_seed(curr, seed).is_lt()
                             }
@@ -918,6 +1181,7 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                 if take {
                     best_score = Some(sc);
                     best_proj_depth = proj_depth;
+                    best_hub_align = hub_align;
                 }
             }
             best_score.expect("non-empty candidate list").candidate
@@ -2245,8 +2509,10 @@ mod tests {
                     reference_single_pass(&circuit, &target, &init, &cfg);
 
                 let mut cache = FastTargetCache::new(&target);
-                let indexed =
-                    FastIndexedCircuit::from_circuit(&circuit, &mut cache, &target).expect("index");
+                let indexed = FastIndexedCircuit::from_circuit_with_commutation(
+                    &circuit, &mut cache, &target, false,
+                )
+                .expect("index");
                 let out = fast_route_single_pass(&circuit, &indexed, &cache, &target, &init, &cfg)
                     .expect("fast route");
                 let (fast_c, _) =

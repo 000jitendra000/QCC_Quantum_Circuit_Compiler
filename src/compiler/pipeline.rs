@@ -522,27 +522,52 @@ impl CompilerPipeline {
                         &routing_target,
                         effective_search_cfg,
                     );
-                    let execution_report = if initial_layout_input.is_none()
-                        && matches!(effective_placement_strategy, PlacementStrategy::Vf2 { .. })
-                        && matches!(
-                            effective_search_cfg.layout_strategy,
-                            crate::routing::search::LayoutStrategy::Single(
-                                PlacementStrategy::Weighted
-                            ) | crate::routing::search::LayoutStrategy::Diversified
-                        ) {
-                        // Anchor Candidate 0 with the exact VF2 0-SWAP layout (zero-regression guarantee).
+                    let execution_report = if self.config.optimization.level
+                        == OptimizationLevel::O2
+                        || self.config.optimization.level == OptimizationLevel::O3
+                        || (initial_layout_input.is_none()
+                            && matches!(
+                                effective_placement_strategy,
+                                PlacementStrategy::Vf2 { .. }
+                            )
+                            && matches!(
+                                effective_search_cfg.layout_strategy,
+                                crate::routing::search::LayoutStrategy::Single(
+                                    PlacementStrategy::Weighted
+                                ) | crate::routing::search::LayoutStrategy::Diversified
+                            )) {
+                        // Always propagate `depth_aware_tiebreak = true` on O2/O3 across ALL
+                        // multi-candidate descriptors (both VF2 and non-VF2), anchor Candidate 0
+                        // with VF2 (when applicable) and B=1's `internal_trials = 8` budget, and
+                        // keep Candidates 1.. at `internal_trials = 1` to avoid naive 4x8=32x cost.
                         let mut descriptors = effective_search_cfg
                             .derive_candidate_descriptors(&routing_target)
                             .map_err(|e| CompilerError::Routing(RoutingError::SearchConfig(e)))?;
-                        if let Some(c0) = descriptors.first_mut() {
-                            c0.config.placement_strategy = effective_placement_strategy;
-                            c0.identity.placement_strategy = effective_placement_strategy;
+                        let anchor_vf2 = initial_layout_input.is_none()
+                            && matches!(
+                                effective_placement_strategy,
+                                PlacementStrategy::Vf2 { .. }
+                            )
+                            && matches!(
+                                effective_search_cfg.layout_strategy,
+                                crate::routing::search::LayoutStrategy::Single(
+                                    PlacementStrategy::Weighted
+                                ) | crate::routing::search::LayoutStrategy::Diversified
+                            );
+                        if anchor_vf2 {
+                            if let Some(c0) = descriptors.first_mut() {
+                                c0.config.placement_strategy = effective_placement_strategy;
+                                c0.identity.placement_strategy = effective_placement_strategy;
+                            }
                         }
                         if self.config.optimization.level == OptimizationLevel::O2
                             || self.config.optimization.level == OptimizationLevel::O3
                         {
-                            for d in &mut descriptors {
+                            for (idx, d) in descriptors.iter_mut().enumerate() {
                                 d.config.depth_aware_tiebreak = true;
+                                if idx == 0 && d.config.internal_trials < 8 {
+                                    d.config.internal_trials = 8;
+                                }
                             }
                         }
                         runner.run_with_descriptors(descriptors).map_err(|e| {
@@ -578,7 +603,26 @@ impl CompilerPipeline {
                             .unwrap_or_default();
 
                         let mut work: Vec<PostKakWorkItem> = Vec::new();
-                        for (pre_rank, cid) in eligible_ids.into_iter().take(top_k).enumerate() {
+                        let mut selected_ids: Vec<(usize, String)> = eligible_ids
+                            .iter()
+                            .take(top_k)
+                            .enumerate()
+                            .map(|(r, id)| (r, id.clone()))
+                            .collect();
+                        // Ensure the baseline Candidate 0 is always evaluated post-KAK when
+                        // eligible so B=4+skak never drops B=1's winning route before KAK.
+                        if let Some((base_rank, base_id)) =
+                            eligible_ids.iter().enumerate().find(|(_, id)| {
+                                execution_report.candidates.iter().any(|c| {
+                                    c.descriptor.identity.id == **id && c.descriptor.is_baseline
+                                })
+                            })
+                        {
+                            if base_rank >= top_k {
+                                selected_ids.push((base_rank, base_id.clone()));
+                            }
+                        }
+                        for (pre_rank, cid) in selected_ids {
                             if let Some(rec) = execution_report
                                 .candidates
                                 .iter()
@@ -961,6 +1005,8 @@ impl CompilerPipeline {
             } else {
                 None
             };
+
+            normalize_terminal_measure_order(&mut phys)?;
 
             (phys, dir_exam, dir_corr, post_rep, diag)
         };
@@ -1877,6 +1923,7 @@ impl CompilerPipeline {
             &self.config.optimization.symbol_env,
         )?;
         cleanup_consecutive_rotations(&mut phys)?;
+        normalize_terminal_measure_order(&mut phys)?;
 
         let kak_duration_ms = kak_start.map(|s| s.elapsed().as_secs_f64() * 1000.0);
         let legality_report =
@@ -2032,5 +2079,100 @@ fn cleanup_consecutive_rotations(circuit: &mut Circuit) -> Result<(), CompilerEr
             }),
             diagnostics: Vec::new(),
         })?;
+    Ok(())
+}
+
+/// Ensures disjoint terminal measurements always receive higher `OperationId`s
+/// than any preceding reversible gate.
+///
+/// Stage 4/4.5 direction correction, final lowering, and KAK resynthesis can
+/// allocate fresh `OperationId`s for newly rewritten gates on disjoint qubits.
+/// Because `CircuitGraph::deterministic_topological_order` breaks ties by
+/// `OperationId`, a newly rewritten gate could otherwise be ordered after an
+/// unrelated terminal `Measure`, causing QIR Base Profile emission to reject
+/// an otherwise purely terminal-measurement circuit.
+///
+/// This is a strict no-op when there are no measurements, when measurements are
+/// already strictly ordered after all non-measurement operations, or when any
+/// measurement is non-terminal (repeated on the same qubit/clbit, followed by an
+/// operation touching the same qubit or clbit, or accompanied by control flow).
+fn normalize_terminal_measure_order(circuit: &mut Circuit) -> Result<(), CompilerError> {
+    use std::collections::HashSet;
+
+    let nodes = circuit
+        .graph
+        .ordered_nodes()
+        .map_err(|e| CompilerError::InvalidInput(format!("cannot order physical DAG: {e}")))?;
+
+    let mut measured_qubits = HashSet::new();
+    let mut written_clbits = HashSet::new();
+    let mut seen_measure = false;
+    let mut needs_reorder = false;
+
+    for node in &nodes {
+        match &node.operation {
+            Operation::ControlFlow { .. } => return Ok(()),
+            Operation::Measure { qubit, destination } => {
+                if !measured_qubits.insert(*qubit) || !written_clbits.insert(*destination) {
+                    return Ok(());
+                }
+                seen_measure = true;
+            }
+            op => {
+                if seen_measure {
+                    needs_reorder = true;
+                }
+                let effects = op.wire_effects();
+                if effects
+                    .quantum_writes
+                    .iter()
+                    .any(|q| measured_qubits.contains(q))
+                    || effects
+                        .classical_reads
+                        .iter()
+                        .chain(&effects.classical_writes)
+                        .any(|c| written_clbits.contains(c))
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    if !seen_measure || !needs_reorder {
+        return Ok(());
+    }
+
+    let mut rebuilt = Circuit::new(circuit.name.clone());
+    rebuilt.set_global_phase(circuit.global_phase.clone());
+    rebuilt.quantum_registers = circuit.quantum_registers.clone();
+    rebuilt.classical_registers = circuit.classical_registers.clone();
+    rebuilt.metadata = circuit.metadata.clone();
+
+    let mut deferred_measures = Vec::with_capacity(measured_qubits.len());
+    for node in nodes {
+        if matches!(node.operation, Operation::Measure { .. }) {
+            deferred_measures.push(node);
+        } else {
+            rebuilt
+                .add_operation_with_provenance(node.operation, node.provenance)
+                .map_err(|e| {
+                    CompilerError::InvalidInput(format!(
+                        "failed to rebuild gate during terminal measurement normalization: {e}"
+                    ))
+                })?;
+        }
+    }
+    for node in deferred_measures {
+        rebuilt
+            .add_operation_with_provenance(node.operation, node.provenance)
+            .map_err(|e| {
+                CompilerError::InvalidInput(format!(
+                    "failed to rebuild measure during terminal measurement normalization: {e}"
+                ))
+            })?;
+    }
+
+    *circuit = rebuilt;
     Ok(())
 }
