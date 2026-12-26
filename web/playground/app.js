@@ -26,8 +26,8 @@ const PREVIEW_MSG = "WASM bundle not built, so this is preview mode. Build the w
 
 const state = { api: null, tab: "qasm", dialect: "ref", profile: "base", manual: false, dyn: false, text: { qasm: "", mlir: "", qir: "" } };
 const el = {
-  src: $("#source"), gutter: $("#gutter"), target: $("#target"), custom: $("#custom-target"), customToggle: $("#custom-toggle"),
-  run: $("#run-btn"), note: $("#run-note"), badge: $("#engine-badge"), ver: $("#version-pill"), layout: $("#layout-view"),
+  src: $("#source"), gutter: $("#gutter"), target: $("#target"), targetSlot: $("#target-slot"), custom: $("#custom-target"), customToggle: $("#custom-toggle"),
+  run: $("#run-btn"), note: $("#run-note"), badge: $("#engine-badge"), ver: $("#version-pill"), layout: $("#layout-view"), layoutSum: $("#layout-summary"),
 };
 
 /* syntax highlighting: [regex, class for each capture group] */
@@ -96,20 +96,30 @@ function renderLayout(r) {
     const body = cls === "idle" ? "idle" : s === e ? `q[${s}]` : `${s === undefined ? "\u2013" : "q[" + s + "]"}&rarr;${e === undefined ? "\u2013" : "q[" + e + "]"}`;
     cells += `<div class="cell ${cls}" title="Physical qubit ${p}"><b>P${p}</b>${body}</div>`;
   }
-  el.layout.innerHTML = `<p class="lay-sum">${moved} of ${a.length} logical qubits ended on a different physical qubit after routing. ${used} of ${P} physical qubits are occupied at start or end; ${P - used} stay idle in |0&#10217;.</p>` +
-    `<div class="lay-cols"><div><h3>Logical to physical (start, then end)</h3><ul class="map">${rows}</ul></div><div><h3>Physical qubit occupancy (start &rarr; end)</h3><div class="grid">${cells}</div></div></div>`;
+  const summary = `${moved} of ${a.length} logical qubits ended on a different physical qubit after routing. ${used} of ${P} physical qubits are occupied at start or end; ${P - used} stay idle in |0\u27E9.`;
+  el.layoutSum.textContent = summary;
+  el.layoutSum.title = summary;
+  el.layout.innerHTML = `<div class="lay-cols"><div><h3>Logical to physical (start, then end)</h3><ul class="map">${rows}</ul></div><div><h3>Physical qubit occupancy (start &rarr; end)</h3><div class="grid">${cells}</div></div></div>`;
+}
+
+function setRunNote(text) {
+  el.note.textContent = text;
+  el.note.title = text;
 }
 
 function renderCompile(r, ms) {
   if (!r.ok) {
-    setMetrics(null); setOutput("qasm", ""); el.layout.innerHTML = '<p class="empty">No layout: the compile failed.</p>';
+    setMetrics(null); setOutput("qasm", "");
+    el.layoutSum.textContent = "No layout: the compile failed.";
+    el.layoutSum.title = el.layoutSum.textContent;
+    el.layout.innerHTML = '<p class="empty">No layout: the compile failed.</p>';
     setBanner("qasm", r.error); setBanner("layout", r.error);
-    el.note.textContent = "Compile failed.";
+    setRunNote("Compile failed.");
     return;
   }
   clearBanner("qasm"); clearBanner("layout");
   setMetrics(r, ms); setOutput("qasm", r.qasm); renderLayout(r);
-  el.note.textContent = `Compiled for ${r.target} at O${r.opt_level} in ${ms.toFixed(1)} ms.`;
+  setRunNote(`Compiled for ${r.target} at O${r.opt_level} in ${ms.toFixed(1)} ms.`);
 }
 
 function emit(kind) {
@@ -251,7 +261,15 @@ function init() {
   document.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); run(); } });
   el.run.addEventListener("click", run);
 
-  el.customToggle.addEventListener("change", () => { el.custom.hidden = !el.customToggle.checked; el.target.disabled = el.customToggle.checked; if (el.customToggle.checked) el.custom.focus(); });
+  el.customToggle.addEventListener("change", () => {
+    const on = el.customToggle.checked;
+    el.targetSlot.classList.toggle("is-custom", on);
+    el.target.disabled = on;
+    el.target.tabIndex = on ? -1 : 0;
+    el.custom.disabled = !on;
+    el.custom.tabIndex = on ? 0 : -1;
+    if (on) el.custom.focus();
+  });
   $$(".tabs [role=tab]").forEach((b, i, all) => {
     b.addEventListener("click", () => setTab(b.dataset.tab));
     b.addEventListener("keydown", (e) => {

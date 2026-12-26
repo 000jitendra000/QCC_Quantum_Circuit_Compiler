@@ -62,10 +62,12 @@
       <div class="controls">
         <div class="field">
           <label for="target">Hardware target</label>
-          <select id="target"></select>
+          <div class="target-slot" id="target-slot">
+            <select id="target"></select>
+            <input type="text" id="custom-target" placeholder="grid:4x4, ring:8, ion_rxx:6" aria-label="Custom target"
+              autocomplete="off" spellcheck="false" disabled tabindex="-1">
+          </div>
           <label class="check"><input type="checkbox" id="custom-toggle"> Use a custom target</label>
-          <input type="text" id="custom-target" placeholder="grid:4x4, ring:8, ion_rxx:6" aria-label="Custom target"
-            autocomplete="off" spellcheck="false" hidden>
         </div>
         <fieldset class="field seg" id="opt-group">
           <legend>Optimization level</legend>
@@ -99,13 +101,13 @@
           <dt>Total gates</dt>
           <dd id="m-gates">&ndash;</dd>
         </div>
-        <div class="metric wide">
-          <dt>Two-qubit gates</dt>
-          <dd><span id="m-2q">&ndash;</span><span class="pills" id="m-2q-pills"></span></dd>
-        </div>
         <div class="metric">
           <dt>Depth</dt>
           <dd id="m-depth">&ndash;</dd>
+        </div>
+        <div class="metric wide">
+          <dt>Two-qubit gates</dt>
+          <dd><span id="m-2q">&ndash;</span><span class="pills" id="m-2q-pills"></span></dd>
         </div>
         <div class="metric">
           <dt>SWAPs inserted</dt>
@@ -133,10 +135,12 @@
           <button type="button" class="tool" data-copy="qasm">Copy</button>
           <button type="button" class="tool" data-dl="qasm">Download .qasm</button>
         </div>
-        <div class="banner" id="b-qasm" role="alert" hidden><span class="msg"></span><button type="button" class="act"
-            hidden></button></div>
-        <pre
-          class="code"><code id="out-qasm" class="empty">Compile a circuit to see the target-ready OpenQASM 3 here.</code></pre>
+        <div class="output-stage">
+          <div class="banner" id="b-qasm" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+              hidden></button></div>
+          <pre
+            class="code"><code id="out-qasm" class="empty">Compile a circuit to see the target-ready OpenQASM 3 here.</code></pre>
+        </div>
       </div>
 
       <div class="panel" id="p-mlir" role="tabpanel" aria-labelledby="t-mlir" hidden>
@@ -148,9 +152,11 @@
           <button type="button" class="tool" data-copy="mlir">Copy</button>
           <button type="button" class="tool" data-dl="mlir">Download .mlir</button>
         </div>
-        <div class="banner" id="b-mlir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
-            hidden></button></div>
-        <pre class="code"><code id="out-mlir" class="empty">Compile a circuit to emit MLIR.</code></pre>
+        <div class="output-stage">
+          <div class="banner" id="b-mlir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+              hidden></button></div>
+          <pre class="code"><code id="out-mlir" class="empty">Compile a circuit to emit MLIR.</code></pre>
+        </div>
       </div>
 
       <div class="panel" id="p-qir" role="tabpanel" aria-labelledby="t-qir" hidden>
@@ -164,16 +170,23 @@
           <button type="button" class="tool" data-copy="qir">Copy</button>
           <button type="button" class="tool" data-dl="qir">Download .ll</button>
         </div>
-        <div class="banner" id="b-qir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
-            hidden>Switch to Adaptive Profile</button></div>
-        <pre class="code"><code id="out-qir" class="empty">Compile a circuit to emit QIR 2.0 (LLVM IR).</code></pre>
+        <div class="output-stage">
+          <div class="banner" id="b-qir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+              hidden>Switch to Adaptive Profile</button></div>
+          <pre class="code"><code id="out-qir" class="empty">Compile a circuit to emit QIR 2.0 (LLVM IR).</code></pre>
+        </div>
       </div>
 
       <div class="panel" id="p-layout" role="tabpanel" aria-labelledby="t-layout" hidden>
-        <div class="banner" id="b-layout" role="alert" hidden><span class="msg"></span><button type="button" class="act"
-            hidden></button></div>
-        <div id="layout-view">
-          <p class="empty">Compile a circuit to see how logical qubits map onto the device.</p>
+        <div class="toolbar">
+          <span class="lay-sum" id="layout-summary">Compile a circuit to see how logical qubits map onto the device.</span>
+        </div>
+        <div class="output-stage">
+          <div class="banner" id="b-layout" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+              hidden></button></div>
+          <div id="layout-view">
+            <p class="empty">Compile a circuit to see how logical qubits map onto the device.</p>
+          </div>
         </div>
       </div>
     </section>
