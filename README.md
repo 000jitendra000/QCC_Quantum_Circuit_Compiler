@@ -354,6 +354,54 @@ phys_qc = compile_with_qcc(qc, coupling_map=cm, routing_candidates=4)
 qiskit_qc = transpile(qc, coupling_map=cm, basis_gates=["rz", "sx", "cx"], routing_method="qcc")
 ```
 
+### Composable 4-Stage Qiskit 2.x Plugins & Multi-Vendor Targets
+
+`qcc-py` registers QCC under all four core Qiskit 2.x transpiler stage plugin groups (`layout_method="qcc"`, `routing_method="qcc"`, `translation_method="qcc"`, `optimization_method="qcc"`), which can be used together or mixed freely with Qiskit built-in stages:
+
+```python
+from qiskit import QuantumCircuit, transpile
+from qiskit.circuit import Parameter
+from qiskit.circuit.library import CZGate, Measure, Reset, RXGate, RZGate, SXGate, XGate
+from qiskit.transpiler import Target
+
+# 2x2 Google-style grid target with native {rz, sx, x, rx, cz}
+theta = Parameter("theta")
+target = Target(num_qubits=4)
+q1 = {(i,): None for i in range(4)}
+for gate in (RZGate(theta), SXGate(), XGate(), RXGate(theta), Measure(), Reset()):
+    target.add_instruction(gate, q1)
+edges = {(u, v): None for u, v in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 3), (3, 1), (2, 3), (3, 2)]}
+target.add_instruction(CZGate(), edges)
+
+qc = QuantumCircuit(4)
+qc.h(0)
+qc.cx(0, 3)
+
+compiled = transpile(
+    qc,
+    target=target,
+    optimization_level=2,
+    layout_method="qcc",
+    routing_method="qcc",
+    translation_method="qcc",
+    optimization_method="qcc",
+    seed_transpiler=42,
+)
+print(compiled.count_ops(), compiled.layout.initial_index_layout(filter_ancillas=True))
+```
+
+Supported multi-vendor hardware targets (available across the `qcc` CLI `--target`, Rust builders, `qcc-py`, and `qcc-wasm`):
+
+| Target Preset | Topology | Native 2Q Basis |
+|---|---|---|
+| `google_grid_cz:<R>x<C>` | 2D grid (`R×C`) | `cz` (`{rz, sx, x, rx, cz}`) |
+| `google_grid_iswap:<R>x<C>` | 2D grid (`R×C`) | `iswap` (`{rz, sx, x, rx, iswap}`) |
+| `ion_rxx:<N>` (`trapped_ion_rxx`) | All-to-All (`N` qubits) | `rxx(θ)` (`{rz, sx, x, rx, rxx}`) |
+| `ion_rzz:<N>` (`trapped_ion_rzz`) | All-to-All (`N` qubits) | `rzz(θ)` (`{rz, sx, x, rx, rzz}`) |
+| `neutral_atom_kings:<R>x<C>` | 8-neighbor King's grid (`R×C`) | `cz` (`{rz, sx, x, rx, cz}`) |
+| `heavy_hex_27_ecr` | 27q Heavy-Hex | `ecr` (`{rz, sx, x, ecr}`) |
+| `heavy_hex_127_ecr` | 127q Heavy-Hex | `ecr` (`{rz, sx, x, ecr}`) |
+
 ### Qiskit V2 Primitives (`StatevectorSampler`) Quickstart
 
 ```python
@@ -465,7 +513,7 @@ The `qcc compile` subcommand provides comprehensive per-pass diagnostic and intr
 | Option | Argument | Description | Default |
 |---|---|---|---|
 | `-O, --opt-level` | `<0\|1\|2\|3>` | Optimization aggressiveness level (0 = none, 1 = basic, 2 = standard, 3 = aggressive) | `2` |
-| `--target` | `<TARGET>` | Target topology (`linear`, `ring`, `grid:<R>x<C>`, `heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`) | `None` (frontend only) |
+| `--target` | `<TARGET>` | Target topology (`linear`, `ring`, `grid:<R>x<C>`, `heavy_hex_27`, `heavy_hex_65`, `heavy_hex_127`, `heavy_hex_133`, `heavy_hex_156`, `heavy_hex_27_ecr`, `heavy_hex_127_ecr`, `google_grid_cz:<R>x<C>`, `google_grid_iswap:<R>x<C>`, `ion_rxx:<N>`, `ion_rzz:<N>`, `neutral_atom_kings:<R>x<C>`) | `None` (frontend only) |
 | `--elide-swaps` / `--no-elide-swaps` | *(none)* | Enable or disable logical SWAP elision into layout permutations ([`ADR-0006`](./docs/decisions/ADR-0006-logical-swap-elision.md)) | `true` |
 | `--kak-resynthesis` / `--no-kak-resynthesis` | *(none)* | Enable or disable post-routing KAK two-qubit block resynthesis ([`ADR-0007`](./docs/decisions/ADR-0007-kak-two-qubit-resynthesis.md)) | `true` (off at `-O0`) |
 | `--pass-report` | `<FILE>` | Export `qcc.pass_diagnostic` JSON report array to `<FILE>` | `None` |

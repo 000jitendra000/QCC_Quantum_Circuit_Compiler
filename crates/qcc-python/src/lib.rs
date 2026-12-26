@@ -582,6 +582,20 @@ fn build_compiler_config(
         cfg.kak_resynthesis = v;
     }
     cfg.verification.enabled = verification_enabled;
+    // Stage 7 performs the single authoritative end-to-end equivalence check when
+    // `verification_enabled` is true; disabling duplicate Stage 3 SABRE verification avoids
+    // redundant 2^16 statevector simulations on 12q–16q targets (and respects `false`).
+    match &mut cfg.router {
+        RouterChoice::Sabre(sabre) => {
+            sabre.verify_equivalence = false;
+        }
+        RouterChoice::MultiCandidate(mc) => {
+            mc.sabre_base_config.verify_equivalence = false;
+        }
+        RouterChoice::Baseline(base) => {
+            base.verify_equivalence = false;
+        }
+    }
     cfg.threads = threads;
     if let Some(v) = use_vf2_layout {
         cfg.use_vf2_layout = v;

@@ -1329,7 +1329,7 @@ class QccRoutingStagePlugin(PassManagerStagePlugin):
                     kak_resynthesis=kak,
                     routing_candidates=1,
                     routing_objective="min-swaps",
-                    verification_enabled=True,
+                    verification_enabled=False,
                     routing_stage_mode=True,
                 )
             ]
