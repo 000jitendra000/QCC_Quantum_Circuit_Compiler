@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a bug, crash, wrong compilation output, or target legality issue in QCC.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! For security vulnerabilities, please use GitHub Private Vulnerability Reporting (see `SECURITY.md`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which QCC crate or tool is affected?
+      options:
+        - qcc (Rust core)
+        - qcc-py (Python / Qiskit plugin)
+        - qcc-ftqc
+        - qcc-wasm / Playground
+        - CLI / Docs
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Crate/package version or commit hash (e.g., `qcc 1.1.0`, `qcc-py 1.1.1`, or `git rev-parse --short HEAD`).
+      placeholder: "1.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: target_and_opt
+    attributes:
+      label: Target & optimization level
+      description: Hardware target preset / topology and optimization level used.
+      placeholder: "e.g., heavy_hex_27, O2"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal reproducer
+      description: Provide the smallest OpenQASM 3 circuit, Python snippet, or CLI command that reproduces the bug.
+      placeholder: |
+        OPENQASM 3.0;
+        include "stdgates.inc";
+        qubit[2] q;
+        h q[0];
+        cx q[0], q[1];
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual output
+      description: Describe what you expected to happen and paste the actual output, error message, or metric discrepancy.
+    validations:
+      required: true

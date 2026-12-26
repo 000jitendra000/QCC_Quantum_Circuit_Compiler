@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest an enhancement, target preset, pass, or API improvement for QCC.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which QCC crate or area does this request relate to?
+      options:
+        - qcc (Rust core)
+        - qcc-py (Python / Qiskit plugin)
+        - qcc-ftqc
+        - qcc-wasm / Playground
+        - CLI / Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: What problem does this solve, or what workflow/hardware target would benefit from it?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_design
+    attributes:
+      label: Proposed design
+      description: Outline the API, compiler pass, CLI flag, or behavior you have in mind (and any invariants or alternatives considered).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: pr_willingness
+    attributes:
+      label: Would you be interested in submitting a PR?
+      options:
+        - Yes, I would like to implement this
+        - Maybe, with some guidance
+        - No, just suggesting the idea
+    validations:
+      required: true
