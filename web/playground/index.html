@@ -1,75 +1,184 @@
 <!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>QCC Browser Playground (Static Preview)</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1220'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-size='14' font-weight='700' fill='%2360a5fa'%3EQ%3C/text%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="./styles.css" />
-  </head>
-  <body>
-    <header class="topbar">
-      <div>
-        <h1>QCC Playground</h1>
-        <p class="subtitle">Quantum Circuit Compiler — OpenQASM 3, MLIR &amp; QIR 2.0 (static zero-bundler UI)</p>
+<html lang="en" data-theme="dark">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>QCC Playground</title>
+  <meta name="description"
+    content="Compile OpenQASM 3 for real hardware targets and emit MLIR or QIR, entirely in your browser with the QCC WebAssembly engine.">
+  <link rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23171c33'/%3E%3Cpath d='M9 16L23 9M9 16L23 23' stroke='%23e8ebf7' stroke-width='2'/%3E%3Ccircle cx='9' cy='16' r='3.5' fill='%23ffb454'/%3E%3Ccircle cx='23' cy='9' r='3' fill='%237aa2ff'/%3E%3Ccircle cx='23' cy='23' r='3' fill='%237aa2ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+        <path d="M7 16L25 8M7 16L25 24" stroke="currentColor" stroke-width="2" fill="none" />
+        <circle cx="7" cy="16" r="3.5" class="dot-a" />
+        <circle cx="25" cy="8" r="3" class="dot-b" />
+        <circle cx="25" cy="24" r="3" class="dot-b" />
+      </svg>
+      <h1>QCC Playground</h1>
+      <span class="pill" id="version-pill" title="qcc-wasm version">v&hairsp;&ndash;</span>
+    </div>
+    <div class="top-right">
+      <span class="pill status" id="engine-badge" role="status" aria-live="polite" data-state="loading">Loading
+        engine&hellip;</span>
+      <button class="icon-btn" id="theme-btn" type="button" aria-label="Switch to light theme" title="Toggle theme">
+        <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+          stroke-width="2" aria-hidden="true">
+          <path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z" />
+        </svg>
+        <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+          aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5" />
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="pane" aria-labelledby="src-h">
+      <h2 id="src-h" class="pane-title">OpenQASM 3 source</h2>
+      <div class="chips" id="starters" role="group" aria-label="Starter circuits">
+        <button type="button" class="chip" data-starter="bell">Bell</button>
+        <button type="button" class="chip" data-starter="ghz">GHZ</button>
+        <button type="button" class="chip" data-starter="qft">QFT</button>
+        <button type="button" class="chip" data-starter="loop">For-loop GHZ</button>
+        <button type="button" class="chip" data-starter="tele">Teleportation</button>
       </div>
-      <span id="wasm-status" class="badge badge-warn">WASM bundle not loaded</span>
-    </header>
+      <div class="editor">
+        <div class="gutter" id="gutter" aria-hidden="true">1</div>
+        <textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
+          aria-label="OpenQASM 3 source code"></textarea>
+      </div>
 
-    <main class="layout">
-      <section class="panel">
-        <div class="controls">
-          <label>
-            Sample
-            <select id="sample-select">
-              <option value="bell">Bell (2q)</option>
-              <option value="ghz4">GHZ (4q)</option>
-              <option value="qft4">QFT (4q)</option>
-              <option value="teleport">Teleportation (dynamic)</option>
-            </select>
-          </label>
-          <label>
-            Target
-            <select id="target-select">
-              <option value="linear:5">linear:5</option>
-              <option value="ring:5">ring:5</option>
-              <option value="grid:2x2">grid:2x2</option>
-              <option value="heavy_hex_27">heavy_hex_27</option>
-              <option value="heron_line_5_fractional">heron_line_5_fractional</option>
-            </select>
-          </label>
-          <label>
-            Opt Level
-            <select id="opt-select">
-              <option value="0">O0</option>
-              <option value="1">O1</option>
-              <option value="2" selected>O2</option>
-              <option value="3">O3</option>
-            </select>
-          </label>
-          <button id="compile-btn" type="button">Compile</button>
+      <div class="controls">
+        <div class="field">
+          <label for="target">Hardware target</label>
+          <select id="target"></select>
+          <label class="check"><input type="checkbox" id="custom-toggle"> Use a custom target</label>
+          <input type="text" id="custom-target" placeholder="grid:4x4, ring:8, ion_rxx:6" aria-label="Custom target"
+            autocomplete="off" spellcheck="false" hidden>
         </div>
+        <fieldset class="field seg" id="opt-group">
+          <legend>Optimization level</legend>
+          <div class="segmented">
+            <label><input type="radio" name="opt" value="0"><span>O0</span></label>
+            <label><input type="radio" name="opt" value="1"><span>O1</span></label>
+            <label><input type="radio" name="opt" value="2" checked><span>O2</span></label>
+            <label><input type="radio" name="opt" value="3"><span>O3</span></label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="run-row">
+        <button type="button" class="primary" id="run-btn">Compile &amp; emit</button>
+        <span class="hint"><kbd>Ctrl</kbd>/<kbd>&#8984;</kbd> + <kbd>Enter</kbd></span>
+        <span class="run-note" id="run-note" role="status" aria-live="polite"></span>
+      </div>
+    </section>
 
-        <label class="editor-label" for="qasm-input">OpenQASM 3 Input</label>
-        <textarea id="qasm-input" spellcheck="false"></textarea>
-      </section>
-
-      <section class="panel">
-        <div class="tabs" role="tablist">
-          <button class="tab active" data-tab="qasm" type="button">OpenQASM 3</button>
-          <button class="tab" data-tab="mlir" type="button">MLIR</button>
-          <button class="tab" data-tab="qir" type="button">QIR 2.0</button>
-          <button class="tab" data-tab="metrics" type="button">Metrics JSON</button>
+    <section class="pane" aria-labelledby="out-h">
+      <h2 id="out-h" class="pane-title">Results</h2>
+      <dl class="metrics" id="metrics">
+        <div class="metric">
+          <dt>Compile time</dt>
+          <dd id="m-time">&ndash;</dd>
         </div>
-        <pre id="output-view" class="output"></pre>
-      </section>
-    </main>
+        <div class="metric">
+          <dt>Legality</dt>
+          <dd id="m-legal">&ndash;</dd>
+        </div>
+        <div class="metric">
+          <dt>Total gates</dt>
+          <dd id="m-gates">&ndash;</dd>
+        </div>
+        <div class="metric wide">
+          <dt>Two-qubit gates</dt>
+          <dd><span id="m-2q">&ndash;</span><span class="pills" id="m-2q-pills"></span></dd>
+        </div>
+        <div class="metric">
+          <dt>Depth</dt>
+          <dd id="m-depth">&ndash;</dd>
+        </div>
+        <div class="metric">
+          <dt>SWAPs inserted</dt>
+          <dd id="m-swaps">&ndash;</dd>
+        </div>
+        <div class="metric">
+          <dt>Qubits (logical / physical)</dt>
+          <dd id="m-qubits">&ndash;</dd>
+        </div>
+      </dl>
 
-    <footer class="footer">
-      Zero external CDNs, zero bundlers. Build <code>./pkg/qcc_wasm.js</code> with
-      <code>wasm-pack</code> on an online host (see <code>web/playground/README.md</code>).
-    </footer>
+      <div class="tabs" role="tablist" aria-label="Output views">
+        <button type="button" role="tab" id="t-qasm" data-tab="qasm" aria-selected="true"
+          aria-controls="p-qasm">Compiled QASM 3</button>
+        <button type="button" role="tab" id="t-mlir" data-tab="mlir" aria-selected="false" aria-controls="p-mlir"
+          tabindex="-1">MLIR</button>
+        <button type="button" role="tab" id="t-qir" data-tab="qir" aria-selected="false" aria-controls="p-qir"
+          tabindex="-1">QIR 2.0</button>
+        <button type="button" role="tab" id="t-layout" data-tab="layout" aria-selected="false" aria-controls="p-layout"
+          tabindex="-1">Qubit layout</button>
+      </div>
 
-    <script type="module" src="./app.js"></script>
-  </body>
+      <div class="panel" id="p-qasm" role="tabpanel" aria-labelledby="t-qasm">
+        <div class="toolbar"><span class="grow"></span>
+          <button type="button" class="tool" data-copy="qasm">Copy</button>
+          <button type="button" class="tool" data-dl="qasm">Download .qasm</button>
+        </div>
+        <div class="banner" id="b-qasm" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+            hidden></button></div>
+        <pre
+          class="code"><code id="out-qasm" class="empty">Compile a circuit to see the target-ready OpenQASM 3 here.</code></pre>
+      </div>
+
+      <div class="panel" id="p-mlir" role="tabpanel" aria-labelledby="t-mlir" hidden>
+        <div class="toolbar">
+          <div class="segmented small" role="group" aria-label="MLIR dialect">
+            <label><input type="radio" name="dialect" value="ref" checked><span>Ref</span></label>
+            <label><input type="radio" name="dialect" value="value"><span>Value (SSA)</span></label>
+          </div><span class="grow"></span>
+          <button type="button" class="tool" data-copy="mlir">Copy</button>
+          <button type="button" class="tool" data-dl="mlir">Download .mlir</button>
+        </div>
+        <div class="banner" id="b-mlir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+            hidden></button></div>
+        <pre class="code"><code id="out-mlir" class="empty">Compile a circuit to emit MLIR.</code></pre>
+      </div>
+
+      <div class="panel" id="p-qir" role="tabpanel" aria-labelledby="t-qir" hidden>
+        <div class="toolbar">
+          <div class="segmented small" role="group" aria-label="QIR profile">
+            <label><input type="radio" name="profile" value="base" checked><span>Base</span></label>
+            <label><input type="radio" name="profile" value="adaptive"><span>Adaptive</span></label>
+          </div>
+          <span class="note" id="qir-auto" hidden>Switched to Adaptive: the circuit uses control flow.</span>
+          <span class="grow"></span>
+          <button type="button" class="tool" data-copy="qir">Copy</button>
+          <button type="button" class="tool" data-dl="qir">Download .ll</button>
+        </div>
+        <div class="banner" id="b-qir" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+            hidden>Switch to Adaptive Profile</button></div>
+        <pre class="code"><code id="out-qir" class="empty">Compile a circuit to emit QIR 2.0 (LLVM IR).</code></pre>
+      </div>
+
+      <div class="panel" id="p-layout" role="tabpanel" aria-labelledby="t-layout" hidden>
+        <div class="banner" id="b-layout" role="alert" hidden><span class="msg"></span><button type="button" class="act"
+            hidden></button></div>
+        <div id="layout-view">
+          <p class="empty">Compile a circuit to see how logical qubits map onto the device.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="foot">Runs entirely in your browser with WebAssembly. Your circuits never leave this page.</footer>
+</body>
+
 </html>
