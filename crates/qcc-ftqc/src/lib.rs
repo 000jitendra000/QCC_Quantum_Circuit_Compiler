@@ -62,6 +62,7 @@ pub mod magic_state;
 pub mod mcx;
 pub mod resources;
 pub mod solovay_kitaev;
+pub mod t_opt;
 
 pub use error::FtqcError;
 pub use error_budget::{
@@ -100,4 +101,9 @@ pub use solovay_kitaev::{
     evaluate_sequence_matrix, group_commutator_decompose, peephole_simplify,
     phase_invariant_distance, spectral_norm_2x2, BasicApproximationNet, CliffordTGate,
     SolovayKitaevConfig, SolovayKitaevDecomposition, SolovayKitaevReport, SolovayKitaevResult,
+};
+pub use t_opt::{
+    apply_h_gadgetization, optimize_clifford_t, pauli_t_merge, t_par_optimize,
+    verify_h_gadget_branches, HGadgetResult, PauliTMergeResult, TOptConfig, TOptReport, TOptResult,
+    TParResult,
 };
