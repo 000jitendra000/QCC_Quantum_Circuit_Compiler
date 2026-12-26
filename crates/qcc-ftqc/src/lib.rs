@@ -54,6 +54,7 @@
 
 pub mod error;
 pub mod error_budget;
+pub mod estimator;
 #[cfg(feature = "experimental-qldpc")]
 pub mod experimental_qldpc;
 pub mod gridsynth;
@@ -69,6 +70,10 @@ pub use error_budget::{
     estimate_logical_error_budget, LogicalErrorBudget, SurfaceCodeModel,
     MAX_RECOMMENDED_CODE_DISTANCE,
 };
+pub use estimator::{
+    estimate_surface_code_resources, FtqcErrorBudgetSplit, FtqcOptimizationObjective,
+    SurfaceCodeEstimate, SurfaceCodeHardwareParams,
+};
 #[cfg(feature = "experimental-qldpc")]
 pub use experimental_qldpc::{
     bb_144_12_12_gross, bb_72_12_6, bivariate_bicycle_code, estimate_qldpc_pcs_surgery,
@@ -80,12 +85,16 @@ pub use gridsynth::{
     GridsynthResult,
 };
 pub use lattice_surgery::{
-    compile_lattice_surgery, extract_pbc, pbc_to_verification_circuit, route_pbc_vdp,
-    schedule_error_budget, validate_lattice_surgery_schedule, CodeFamily, DataPatchSpec, EdgeDir,
+    analyze_schedule_factory_contention, compile_lattice_surgery, compress_pbc, extract_pbc,
+    pbc_to_verification_circuit, route_pbc_vdp, schedule_error_budget,
+    validate_lattice_surgery_schedule, CodeFamily, DataPatchSpec, EdgeDir, FactoryContentionReport,
     GridCoord, LatticeFloorplan, LatticeSurgeryConfig, LatticeSurgerySchedule, PatchKind,
     PatchMove, PauliAxis, PauliTerm, PbcOp, PbcProgram, ScheduledSurgeryOp, SurgeryCycle,
 };
-pub use magic_state::{estimate_magic_state_demand, DistillationFactorySpec, MagicStateDemand};
+pub use magic_state::{
+    estimate_magic_state_demand, DistillationFactoryModel, DistillationFactorySpec,
+    MagicStateDemand, MagicStateFactoryPreset,
+};
 pub use mcx::{
     emit_logical_and_compute, emit_logical_and_uncompute_measurement,
     emit_logical_and_uncompute_unitary, synthesize_ccz_4t_measurement, synthesize_mcx,

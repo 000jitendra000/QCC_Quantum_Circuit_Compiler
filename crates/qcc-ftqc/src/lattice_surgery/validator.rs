@@ -10,10 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::FtqcError;
 use crate::lattice_surgery::floorplan::{CodeFamily, GridCoord, LatticeFloorplan, PatchKind};
 use crate::lattice_surgery::pbc::PauliAxis;
 use crate::lattice_surgery::vdp_router::LatticeSurgerySchedule;
+use crate::magic_state::MagicStateFactoryPreset;
 
 fn is_connected_4(tiles: &[GridCoord], rows: usize, cols: usize) -> bool {
     if tiles.is_empty() {
@@ -281,4 +284,86 @@ pub fn validate_lattice_surgery_schedule(
         ));
     }
     Ok(())
+}
+
+/// Multi-factory magic-state contention report for a routed lattice-surgery schedule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryContentionReport {
+    /// Total distilled `|T⟩` rotations scheduled in `schedule`.
+    pub total_t_rotations: usize,
+    /// Logical cycles produced by the VDP lattice-surgery router.
+    pub vdp_logical_cycles: usize,
+    /// Evaluated rotated surface-code distance (`>= 3`, odd).
+    pub code_distance: usize,
+    /// Selected distillation factory preset.
+    pub factory_preset: MagicStateFactoryPreset,
+    /// Number of parallel distillation factories provisioned.
+    pub num_factories: usize,
+    /// Additional stall cycles waiting on magic-state distillation.
+    pub magic_state_stall_cycles: usize,
+    /// Total effective surface-code cycles (`vdp_logical_cycles + magic_state_stall_cycles`).
+    pub effective_total_code_cycles: usize,
+    /// Minimum parallel factories required to eliminate all magic-state stalls
+    /// (or minimize stalls when `vdp_logical_cycles < factory.distillation_cycles()`).
+    pub min_factories_for_zero_stall: usize,
+}
+
+/// Analyzes magic-state factory supply vs. VDP schedule demand for `num_factories` parallel
+/// instances of `factory_preset`.
+pub fn analyze_schedule_factory_contention(
+    schedule: &LatticeSurgerySchedule,
+    code_distance: usize,
+    factory_preset: MagicStateFactoryPreset,
+    num_factories: usize,
+) -> Result<FactoryContentionReport, FtqcError> {
+    if code_distance < 3 || code_distance & 1 == 0 {
+        return Err(FtqcError::InvalidFactorySpec(format!(
+            "code_distance must be odd and >= 3 (got {code_distance})"
+        )));
+    }
+    let model = factory_preset.model();
+    let total_t_rotations = schedule.t_rotations;
+    let vdp_logical_cycles = schedule.logical_cycles;
+
+    if total_t_rotations == 0 {
+        return Ok(FactoryContentionReport {
+            total_t_rotations: 0,
+            vdp_logical_cycles,
+            code_distance,
+            factory_preset,
+            num_factories,
+            magic_state_stall_cycles: 0,
+            effective_total_code_cycles: vdp_logical_cycles,
+            min_factories_for_zero_stall: 0,
+        });
+    }
+    if num_factories == 0 {
+        return Err(FtqcError::InvalidFactorySpec(
+            "num_factories must be >= 1 when total_t_rotations > 0".to_string(),
+        ));
+    }
+
+    let rounds_needed = total_t_rotations.div_ceil(model.output_t_states_per_round());
+    let dist_cycles = model.distillation_cycles();
+    let min_factories_for_zero_stall = if vdp_logical_cycles < dist_cycles {
+        rounds_needed
+    } else {
+        rounds_needed.div_ceil(vdp_logical_cycles / dist_cycles)
+    };
+
+    let rounds_per_factory = rounds_needed.div_ceil(num_factories);
+    let total_dist_cycles = rounds_per_factory.saturating_mul(dist_cycles);
+    let magic_state_stall_cycles = total_dist_cycles.saturating_sub(vdp_logical_cycles);
+    let effective_total_code_cycles = vdp_logical_cycles.saturating_add(magic_state_stall_cycles);
+
+    Ok(FactoryContentionReport {
+        total_t_rotations,
+        vdp_logical_cycles,
+        code_distance,
+        factory_preset,
+        num_factories,
+        magic_state_stall_cycles,
+        effective_total_code_cycles,
+        min_factories_for_zero_stall,
+    })
 }

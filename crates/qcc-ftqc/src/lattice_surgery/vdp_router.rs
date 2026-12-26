@@ -20,6 +20,10 @@ pub struct LatticeSurgeryConfig {
     pub cycle_time_ns: Option<f64>,
     /// Hard safety limit on total scheduled logical cycles.
     pub max_cycles: usize,
+    /// Run commuting Pauli-rotation compression ([`crate::compress_pbc`]) before VDP routing
+    /// (default `false` to preserve exact baseline schedules).
+    #[serde(default)]
+    pub enable_pbc_compression: bool,
 }
 
 impl Default for LatticeSurgeryConfig {
@@ -28,6 +32,7 @@ impl Default for LatticeSurgeryConfig {
             allow_patch_moves: false,
             cycle_time_ns: None,
             max_cycles: 100_000,
+            enable_pbc_compression: false,
         }
     }
 }

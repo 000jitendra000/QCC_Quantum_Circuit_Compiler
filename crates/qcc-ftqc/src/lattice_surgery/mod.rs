@@ -15,23 +15,31 @@ use crate::resources::estimate_ftqc_resources;
 
 pub use floorplan::{CodeFamily, DataPatchSpec, EdgeDir, GridCoord, LatticeFloorplan, PatchKind};
 pub use pbc::{
-    extract_pbc, pbc_to_verification_circuit, FrameCliffordGate, PauliAxis, PauliTerm, PbcOp,
-    PbcProgram,
+    compress_pbc, extract_pbc, pbc_to_verification_circuit, FrameCliffordGate, PauliAxis,
+    PauliTerm, PbcOp, PbcProgram,
 };
-pub use validator::validate_lattice_surgery_schedule;
+pub use validator::{
+    analyze_schedule_factory_contention, validate_lattice_surgery_schedule, FactoryContentionReport,
+};
 pub use vdp_router::{
     route_pbc_vdp, LatticeSurgeryConfig, LatticeSurgerySchedule, PatchMove, ScheduledSurgeryOp,
     SurgeryCycle,
 };
 
 /// End-to-end helper compiling a `Clifford+T` [`Circuit`] through `PBC` extraction,
-/// cycle-by-cycle `VDP` routing, and independent schedule validation.
+/// optional `PBC` rotation compression, cycle-by-cycle `VDP` routing, and independent
+/// schedule validation.
 pub fn compile_lattice_surgery(
     circuit: &Circuit,
     floorplan: &LatticeFloorplan,
     config: &LatticeSurgeryConfig,
 ) -> Result<LatticeSurgerySchedule, FtqcError> {
-    let pbc = extract_pbc(circuit)?;
+    let raw_pbc = extract_pbc(circuit)?;
+    let pbc = if config.enable_pbc_compression {
+        compress_pbc(&raw_pbc)
+    } else {
+        raw_pbc
+    };
     let schedule = route_pbc_vdp(&pbc, floorplan, config)?;
     validate_lattice_surgery_schedule(&schedule, floorplan)?;
     Ok(schedule)

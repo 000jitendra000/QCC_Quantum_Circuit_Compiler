@@ -806,3 +806,273 @@ pub fn pbc_to_verification_circuit(pbc: &PbcProgram) -> Result<Circuit, FtqcErro
     }
     Ok(c)
 }
+
+/// Converts a Clifford Pauli rotation `exp(-i * k8 * (pi/8) * pauli)` (`k8 ∈ {2, 4, 6}`,
+/// `pauli.sign == false`) into exact `{h, s, sdg, z, cx}` frame gates.
+fn clifford_rotation_to_frame_gates(pauli: &PauliTerm, k8: u8) -> Vec<FrameCliffordGate> {
+    let supp = pauli.support();
+    if supp.is_empty() || !matches!(k8 % 8, 2 | 4 | 6) {
+        return Vec::new();
+    }
+    let mut gates = Vec::new();
+    let push = |gates: &mut Vec<FrameCliffordGate>, g: &str, qs: Vec<usize>| {
+        gates.push(FrameCliffordGate {
+            gate: g.to_string(),
+            qubits: qs,
+        });
+    };
+    for &(q, axis) in &supp {
+        match axis {
+            PauliAxis::X => push(&mut gates, "h", vec![q]),
+            PauliAxis::Y => {
+                push(&mut gates, "sdg", vec![q]);
+                push(&mut gates, "h", vec![q]);
+            }
+            PauliAxis::Z | PauliAxis::I => {}
+        }
+    }
+    let pivot = supp[supp.len() - 1].0;
+    for &(q, _) in &supp[..supp.len() - 1] {
+        push(&mut gates, "cx", vec![q, pivot]);
+    }
+    match k8 % 8 {
+        2 => push(&mut gates, "s", vec![pivot]),
+        4 => push(&mut gates, "z", vec![pivot]),
+        6 => push(&mut gates, "sdg", vec![pivot]),
+        _ => unreachable!(),
+    }
+    for &(q, _) in supp[..supp.len() - 1].iter().rev() {
+        push(&mut gates, "cx", vec![q, pivot]);
+    }
+    for &(q, axis) in &supp {
+        match axis {
+            PauliAxis::X => push(&mut gates, "h", vec![q]),
+            PauliAxis::Y => {
+                push(&mut gates, "h", vec![q]);
+                push(&mut gates, "s", vec![q]);
+            }
+            PauliAxis::Z | PauliAxis::I => {}
+        }
+    }
+    gates
+}
+
+/// Conjugates a subsequent Pauli term `target` when pushing a Clifford Pauli rotation
+/// `R_P(k_cliff * pi/4)` (`k_cliff ∈ {2, 4, 6}`) rightward past `target`.
+fn conjugate_term_by_clifford_rot(
+    target: &PauliTerm,
+    cliff_pauli: &PauliTerm,
+    k_cliff: u8,
+) -> PauliTerm {
+    if target.commutes_with(cliff_pauli) {
+        return target.clone();
+    }
+    match k_cliff {
+        2 => cliff_pauli.multiply_hermitian(target, 1),
+        4 => target.clone().negated(),
+        6 => cliff_pauli.multiply_hermitian(target, 3),
+        _ => unreachable!("expected k_cliff in {{2, 4, 6}}"),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompOp {
+    /// Unsigned Pauli rotation `exp(-i * k8 * (pi/8) * pauli)` (`pauli.sign == false`, `k8 ∈ {1, 7}`).
+    Rot { pauli: PauliTerm, k8: u8 },
+    /// Signed Hermitian Pauli measurement `M_P`.
+    Meas { pauli: PauliTerm, clbit: usize },
+}
+
+impl CompOp {
+    fn pauli(&self) -> &PauliTerm {
+        match self {
+            Self::Rot { pauli, .. } | Self::Meas { pauli, .. } => pauli,
+        }
+    }
+
+    fn normalize_rot(mut pauli: PauliTerm, k8: u8) -> Self {
+        let mut k = k8 % 8;
+        if pauli.sign {
+            pauli.sign = false;
+            k = (8 - k) % 8;
+        }
+        Self::Rot { pauli, k8: k }
+    }
+}
+
+/// Compresses a [`PbcProgram`] by commuting mutually commuting `MagicRotation` entries to
+/// merge identical unsigned Pauli strings modulo `8`:
+/// - `k ≡ 0 (mod 8)`: dropped completely (`-2` `T` rotations).
+/// - `k ∈ {2, 4, 6} (mod 8)`: collapsed into a `0`-`T` Clifford Pauli rotation pushed rightward
+///   via exact Heisenberg conjugation through all subsequent rotations and measurements into
+///   `final_frame_gates` (zero magic-state cycles!).
+/// - `k ∈ {1, 3, 5, 7} (mod 8)`: reduced to a single `T`/`Tdg` rotation (pushing the even
+///   Clifford part rightward when `k ∈ {3, 5}`).
+///
+/// Preserves exact unitary and measurement semantics (`< 1e-12`).
+pub fn compress_pbc(program: &PbcProgram) -> PbcProgram {
+    let mut ops: Vec<CompOp> = Vec::with_capacity(program.ops.len());
+    for op in &program.ops {
+        match op {
+            PbcOp::MagicRotation { pauli, is_dagger } => {
+                let k8 = if *is_dagger { 7 } else { 1 };
+                let norm = CompOp::normalize_rot(pauli.clone(), k8);
+                if let CompOp::Rot { ref pauli, k8 } = norm {
+                    if k8 != 0 && !pauli.support().is_empty() {
+                        ops.push(norm);
+                    }
+                }
+            }
+            PbcOp::PauliMeasure { pauli, clbit } => {
+                ops.push(CompOp::Meas {
+                    pauli: pauli.clone(),
+                    clbit: *clbit,
+                });
+            }
+        }
+    }
+
+    // Stored in reverse push order (newest pushed Clifford executes BEFORE older ones).
+    let mut extra_cliffords_rev: Vec<(PauliTerm, u8)> = Vec::new();
+    let mut absorbed = program.absorbed_cliffords;
+
+    let push_cliff_right = |ops: &mut [CompOp],
+                            start: usize,
+                            cliff_p: &PauliTerm,
+                            k_cliff: u8,
+                            extra_rev: &mut Vec<(PauliTerm, u8)>,
+                            absorbed: &mut usize| {
+        for op in &mut ops[start..] {
+            match op {
+                CompOp::Rot { pauli, k8 } => {
+                    let conj = conjugate_term_by_clifford_rot(pauli, cliff_p, k_cliff);
+                    *op = CompOp::normalize_rot(conj, *k8);
+                }
+                CompOp::Meas { pauli, .. } => {
+                    *pauli = conjugate_term_by_clifford_rot(pauli, cliff_p, k_cliff);
+                }
+            }
+        }
+        extra_rev.push((cliff_p.clone(), k_cliff));
+        *absorbed += 1;
+    };
+
+    loop {
+        let mut found: Option<(usize, usize)> = None;
+        'outer: for i in 0..ops.len() {
+            let CompOp::Rot { pauli: pi, .. } = &ops[i] else {
+                continue;
+            };
+            for (j, op_j) in ops.iter().enumerate().skip(i + 1) {
+                if !pi.commutes_with(op_j.pauli()) {
+                    break;
+                }
+                if let CompOp::Rot { pauli: pj, .. } = op_j {
+                    if pi.paulis == pj.paulis {
+                        found = Some((i, j));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        let Some((i, j)) = found else {
+            break;
+        };
+
+        let (merged_pauli, ki) = match &ops[i] {
+            CompOp::Rot { pauli, k8 } => (pauli.clone(), *k8),
+            CompOp::Meas { .. } => unreachable!(),
+        };
+        let kj = match &ops[j] {
+            CompOp::Rot { k8, .. } => *k8,
+            CompOp::Meas { .. } => unreachable!(),
+        };
+        let new_k = (ki + kj) % 8;
+        ops.remove(j);
+
+        match new_k {
+            0 => {
+                ops.remove(i);
+            }
+            2 | 4 | 6 => {
+                ops.remove(i);
+                push_cliff_right(
+                    &mut ops,
+                    i,
+                    &merged_pauli,
+                    new_k,
+                    &mut extra_cliffords_rev,
+                    &mut absorbed,
+                );
+            }
+            1 | 7 => {
+                ops[i] = CompOp::Rot {
+                    pauli: merged_pauli,
+                    k8: new_k,
+                };
+            }
+            3 => {
+                // 3 = 1 (T) + 2 (S)
+                ops[i] = CompOp::Rot {
+                    pauli: merged_pauli.clone(),
+                    k8: 1,
+                };
+                push_cliff_right(
+                    &mut ops,
+                    i + 1,
+                    &merged_pauli,
+                    2,
+                    &mut extra_cliffords_rev,
+                    &mut absorbed,
+                );
+            }
+            5 => {
+                // 5 = 1 (T) + 4 (Z)
+                ops[i] = CompOp::Rot {
+                    pauli: merged_pauli.clone(),
+                    k8: 1,
+                };
+                push_cliff_right(
+                    &mut ops,
+                    i + 1,
+                    &merged_pauli,
+                    4,
+                    &mut extra_cliffords_rev,
+                    &mut absorbed,
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let out_ops: Vec<PbcOp> = ops
+        .into_iter()
+        .map(|op| match op {
+            CompOp::Rot { pauli, k8 } => {
+                debug_assert!(k8 == 1 || k8 == 7);
+                PbcOp::MagicRotation {
+                    pauli,
+                    is_dagger: k8 == 7,
+                }
+            }
+            CompOp::Meas { pauli, clbit } => PbcOp::PauliMeasure { pauli, clbit },
+        })
+        .collect();
+
+    // Emit extra pushed Clifford rotations in true execution order, immediately before the
+    // original `final_frame_gates`.
+    let mut final_frame_gates = Vec::new();
+    for (p, k_cliff) in extra_cliffords_rev.iter().rev() {
+        final_frame_gates.extend(clifford_rotation_to_frame_gates(p, *k_cliff));
+    }
+    final_frame_gates.extend(program.final_frame_gates.iter().cloned());
+
+    PbcProgram {
+        name: program.name.clone(),
+        num_qubits: program.num_qubits,
+        ops: out_ops,
+        final_frame_gates,
+        absorbed_cliffords: absorbed,
+    }
+}

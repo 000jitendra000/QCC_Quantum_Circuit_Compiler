@@ -42,6 +42,10 @@ pub struct TOptConfig {
     pub max_h_ancillas: usize,
     /// Maximum fixpoint iterations (default `3`).
     pub max_passes: usize,
+    /// Optional CNOT-expansion guard for `pauli_t_merge`: when `Some(limit)`, rejects a
+    /// `pauli_t_merge` rewrite if `new_cnot - old_cnot > limit * t_saved` (default `None`).
+    #[serde(default)]
+    pub max_cnot_increase_per_t_saved: Option<usize>,
 }
 
 impl Default for TOptConfig {
@@ -52,6 +56,7 @@ impl Default for TOptConfig {
             enable_h_gadgetization: false,
             max_h_ancillas: 0,
             max_passes: 3,
+            max_cnot_increase_per_t_saved: None,
         }
     }
 }
@@ -435,10 +440,14 @@ pub fn optimize_clifford_t(
                 if pm.applied {
                     let pm_res = estimate_ftqc_resources(&pm.circuit)?;
                     let cur_res = estimate_ftqc_resources(&working)?;
-                    // Accept `pauli_t_merge` when it strictly reduces `t_count` (never allow
-                    // worse `t_depth` unless `t_count` strictly fell; top-level guard protects
-                    // final `(t_count, t_depth)` monotonicity).
-                    if pm_res.t_count < cur_res.t_count {
+                    // Accept `pauli_t_merge` when it strictly reduces `t_count` and honors any
+                    // configured CNOT-expansion guard (`new_cnot - old_cnot <= limit * t_saved`).
+                    let t_saved = cur_res.t_count.saturating_sub(pm_res.t_count);
+                    let cx_added = pm_res.cnot_count.saturating_sub(cur_res.cnot_count);
+                    let cnot_ok = config
+                        .max_cnot_increase_per_t_saved
+                        .map_or(true, |limit| cx_added <= limit.saturating_mul(t_saved));
+                    if pm_res.t_count < cur_res.t_count && cnot_ok {
                         working = pm.circuit;
                         pauli_merges_applied += pm.merges_performed;
                     }

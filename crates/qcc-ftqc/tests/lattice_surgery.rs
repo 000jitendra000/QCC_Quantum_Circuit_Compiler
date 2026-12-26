@@ -316,6 +316,7 @@ fn vdp_router_surface_color_fixed_and_movable_patches() {
                     allow_patch_moves: allow_moves,
                     cycle_time_ns: None,
                     max_cycles: 1_000,
+                    enable_pbc_compression: false,
                 };
                 let sched = compile_lattice_surgery(circ, &fp, &cfg).unwrap();
                 validate_lattice_surgery_schedule(&sched, &fp).unwrap();
@@ -362,6 +363,7 @@ fn vdp_router_surface_color_fixed_and_movable_patches() {
             allow_patch_moves: false,
             cycle_time_ns: Some(1_000.0),
             max_cycles: 1_000,
+            enable_pbc_compression: false,
         },
     )
     .unwrap();
