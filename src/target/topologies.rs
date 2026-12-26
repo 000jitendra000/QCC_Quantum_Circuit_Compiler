@@ -839,3 +839,191 @@ pub fn zoned_neutral_atom_target(
     target.validate()?;
     Ok(target)
 }
+
+// ============================================================================
+// Multi-Vendor Hardware Target Presets (Phase B1)
+// ============================================================================
+
+/// Constructs an uncalibrated target with `{rz, sx, x, rx}` (and `measure`, `reset`) plus the
+/// requested two-qubit native entangler gate(s) on `conn`.
+fn build_vendor_target(
+    name: impl Into<String>,
+    num_qubits: usize,
+    include_rx: bool,
+    two_q_ops: &[(&str, Option<ParameterDomain>)],
+    conn: OperationConnectivity,
+) -> Result<Target, TargetError> {
+    if num_qubits == 0 {
+        return Err(TargetError::ZeroQubits);
+    }
+    let mut builder = TargetBuilder::new(name, num_qubits);
+    let conn_1q = OperationConnectivity::all_single_qubits(num_qubits);
+    builder = builder
+        .add_operation(
+            TargetOperationBuilder::new("rz", 1)
+                .add_parameter_domain(ParameterDomain::Angle4Pi)
+                .connectivity(conn_1q.clone())
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("sx", 1)
+                .connectivity(conn_1q.clone())
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("x", 1)
+                .connectivity(conn_1q.clone())
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("measure", 1)
+                .connectivity(conn_1q.clone())
+                .build(),
+        )
+        .add_operation(
+            TargetOperationBuilder::new("reset", 1)
+                .connectivity(conn_1q.clone())
+                .build(),
+        );
+    if include_rx {
+        builder = builder.add_operation(
+            TargetOperationBuilder::new("rx", 1)
+                .add_parameter_domain(ParameterDomain::Angle4Pi)
+                .connectivity(conn_1q)
+                .build(),
+        );
+    }
+    for (op_name, domain) in two_q_ops {
+        let mut op_b = TargetOperationBuilder::new(*op_name, 2).connectivity(conn.clone());
+        if let Some(d) = *domain {
+            op_b = op_b.add_parameter_domain(d);
+        }
+        builder = builder.add_operation(op_b.build());
+    }
+    builder.build()
+}
+
+fn undirected_edges_from_coupling(
+    coupling: &CouplingGraph,
+) -> Vec<(PhysicalQubitId, PhysicalQubitId)> {
+    coupling
+        .edges
+        .iter()
+        .filter(|&&(u, v)| u < v)
+        .copied()
+        .collect()
+}
+
+/// Constructs an uncalibrated Google-style 2D Grid [`Target`] with native `{rz, sx, x, rx, cz}`.
+pub fn google_grid_cz(rows: usize, cols: usize) -> Result<Target, TargetError> {
+    let coupling = grid_coupling(rows, cols)?;
+    let n = coupling.num_qubits;
+    let edges = undirected_edges_from_coupling(&coupling);
+    build_vendor_target(
+        format!("google_grid_cz_{rows}x{cols}"),
+        n,
+        true,
+        &[("cz", None)],
+        OperationConnectivity::undirected_two_qubit(edges),
+    )
+}
+
+/// Constructs an uncalibrated Google-style 2D Grid [`Target`] with native `{rz, sx, x, rx, iswap}`.
+pub fn google_grid_iswap(rows: usize, cols: usize) -> Result<Target, TargetError> {
+    let coupling = grid_coupling(rows, cols)?;
+    let n = coupling.num_qubits;
+    let edges = undirected_edges_from_coupling(&coupling);
+    build_vendor_target(
+        format!("google_grid_iswap_{rows}x{cols}"),
+        n,
+        true,
+        &[("iswap", None)],
+        OperationConnectivity::undirected_two_qubit(edges),
+    )
+}
+
+/// Constructs an uncalibrated Trapped-Ion All-to-All [`Target`] with native `{rz, sx, x, rx, rxx}`.
+pub fn trapped_ion_rxx(num_qubits: usize) -> Result<Target, TargetError> {
+    build_vendor_target(
+        format!("trapped_ion_rxx_{num_qubits}q"),
+        num_qubits,
+        true,
+        &[("rxx", Some(ParameterDomain::Angle4Pi))],
+        OperationConnectivity::AllToAll,
+    )
+}
+
+/// Constructs an uncalibrated Trapped-Ion All-to-All [`Target`] with native `{rz, sx, x, rx, rzz}`.
+pub fn trapped_ion_rzz(num_qubits: usize) -> Result<Target, TargetError> {
+    build_vendor_target(
+        format!("trapped_ion_rzz_{num_qubits}q"),
+        num_qubits,
+        true,
+        &[("rzz", Some(ParameterDomain::Angle4Pi))],
+        OperationConnectivity::AllToAll,
+    )
+}
+
+/// Constructs an uncalibrated Neutral-Atom 8-neighbor King's-graph [`Target`] with native
+/// `{rz, sx, x, rx, cz}` (horizontal, vertical, and both diagonal edges).
+pub fn neutral_atom_kings_grid(rows: usize, cols: usize) -> Result<Target, TargetError> {
+    if rows == 0 || cols == 0 {
+        return Err(TargetError::ZeroQubits);
+    }
+    let n = rows.checked_mul(cols).ok_or(TargetError::ZeroQubits)?;
+    let mut edges = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let u = PhysicalQubitId::new((r * cols + c) as u32);
+            if c + 1 < cols {
+                edges.push((u, PhysicalQubitId::new((r * cols + c + 1) as u32)));
+            }
+            if r + 1 < rows {
+                edges.push((u, PhysicalQubitId::new(((r + 1) * cols + c) as u32)));
+                if c + 1 < cols {
+                    edges.push((u, PhysicalQubitId::new(((r + 1) * cols + c + 1) as u32)));
+                }
+                if c > 0 {
+                    edges.push((u, PhysicalQubitId::new(((r + 1) * cols + c - 1) as u32)));
+                }
+            }
+        }
+    }
+    build_vendor_target(
+        format!("neutral_atom_kings_{rows}x{cols}"),
+        n,
+        true,
+        &[("cz", None)],
+        OperationConnectivity::undirected_two_qubit(edges),
+    )
+}
+
+/// Constructs the 27-qubit Falcon-class Heavy-Hex [`Target`] with native `{rz, sx, x, ecr}`.
+pub fn heavy_hex_27_ecr() -> Target {
+    let coupling = heavy_hex_27_coupling();
+    let n = coupling.num_qubits;
+    let edges = undirected_edges_from_coupling(&coupling);
+    build_vendor_target(
+        "heavy_hex_27_ecr",
+        n,
+        false,
+        &[("ecr", None)],
+        OperationConnectivity::undirected_two_qubit(edges),
+    )
+    .expect("heavy_hex_27_ecr preset target must build")
+}
+
+/// Constructs the 127-qubit Eagle-class Heavy-Hex [`Target`] with native `{rz, sx, x, ecr}`.
+pub fn heavy_hex_127_ecr() -> Target {
+    let coupling = heavy_hex_127_coupling();
+    let n = coupling.num_qubits;
+    let edges = undirected_edges_from_coupling(&coupling);
+    build_vendor_target(
+        "heavy_hex_127_ecr",
+        n,
+        false,
+        &[("ecr", None)],
+        OperationConnectivity::undirected_two_qubit(edges),
+    )
+    .expect("heavy_hex_127_ecr preset target must build")
+}

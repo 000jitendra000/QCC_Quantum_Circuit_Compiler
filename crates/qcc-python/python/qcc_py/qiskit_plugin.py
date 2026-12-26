@@ -12,10 +12,12 @@ from qiskit.circuit.library import (
     CCXGate,
     CXGate,
     CZGate,
+    ECRGate,
     HGate,
     IGate,
     PhaseGate,
     RXGate,
+    RXXGate,
     RYGate,
     RZGate,
     RZZGate,
@@ -30,6 +32,7 @@ from qiskit.circuit.library import (
     XGate,
     YGate,
     ZGate,
+    iSwapGate,
 )
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.transpiler import CouplingMap, Layout, PassManager, Target, TransformationPass
@@ -49,6 +52,7 @@ from ._qcc_py import (
     OP_CY,
     OP_CZ,
     OP_DCX,
+    OP_ECR,
     OP_H,
     OP_ID,
     OP_ISWAP,
@@ -118,6 +122,7 @@ _GATE_NAME_TO_OPCODE: dict[str, int] = {
     "iswap": OP_ISWAP,
     "rxx": OP_RXX,
     "ryy": OP_RYY,
+    "ecr": OP_ECR,
     "swap": OP_SWAP,
     "rzz": OP_RZZ,
     "cp": OP_CP,
@@ -142,6 +147,8 @@ _SINGLETON_TDG = TdgGate()
 _SINGLETON_ID = IGate()
 _SINGLETON_CX = CXGate()
 _SINGLETON_CZ = CZGate()
+_SINGLETON_ECR = ECRGate()
+_SINGLETON_ISWAP = iSwapGate()
 _SINGLETON_SWAP = SwapGate()
 _SINGLETON_CCX = CCXGate()
 _SINGLETON_MEASURE = Measure()
@@ -161,6 +168,8 @@ _OPCODE_TO_SINGLETON: dict[int, Any] = {
     OP_ID: _SINGLETON_ID,
     OP_CX: _SINGLETON_CX,
     OP_CZ: _SINGLETON_CZ,
+    OP_ECR: _SINGLETON_ECR,
+    OP_ISWAP: _SINGLETON_ISWAP,
     OP_SWAP: _SINGLETON_SWAP,
     OP_CCX: _SINGLETON_CCX,
     OP_RESET: _SINGLETON_RESET,
@@ -181,6 +190,8 @@ _CUSTOM_NAME_TO_SINGLETON: dict[str, Any] = {
     "i": _SINGLETON_ID,
     "cx": _SINGLETON_CX,
     "cz": _SINGLETON_CZ,
+    "ecr": _SINGLETON_ECR,
+    "iswap": _SINGLETON_ISWAP,
     "swap": _SINGLETON_SWAP,
     "ccx": _SINGLETON_CCX,
     "toffoli": _SINGLETON_CCX,
@@ -194,10 +205,19 @@ def _infer_basis_mode(target: Target | None, basis_mode: str | None) -> str | No
     if target is None:
         return None
     op_names = {n.lower() for n in target.operation_names}
-    if "cx" not in op_names and "cz" in op_names:
+    if "cx" not in op_names:
+        if "cz" in op_names:
+            if "rzz" in op_names:
+                return "heron_fractional"
+            return "cz"
+        if "ecr" in op_names:
+            return "ecr"
+        if "iswap" in op_names:
+            return "iswap"
+        if "rxx" in op_names:
+            return "rxx"
         if "rzz" in op_names:
-            return "heron_fractional"
-        return "cz"
+            return "rzz"
     return None
 
 
@@ -518,6 +538,12 @@ def _batched_result_to_dag(compiled: BatchedCompileResult, orig_dag: DAGCircuit)
         elif code == OP_RZZ:
             apply_op(
                 rzz_cls(params[param_offs[i]]),
+                (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]),
+                empty_cargs,
+            )
+        elif code == OP_RXX:
+            apply_op(
+                RXXGate(params[param_offs[i]]),
                 (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]),
                 empty_cargs,
             )

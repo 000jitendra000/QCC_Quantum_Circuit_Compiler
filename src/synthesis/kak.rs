@@ -28,9 +28,9 @@ use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_h, matrix_rx, matrix_ry,
-    matrix_rz, matrix_rzz, matrix_s, matrix_sdg, matrix_sx, matrix_u3, matrix_x, Matrix2x2,
-    Matrix4x4,
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_ecr_c0_t1, matrix_ecr_c1_t0,
+    matrix_h, matrix_iswap, matrix_rx, matrix_rxx, matrix_ry, matrix_rz, matrix_rzz, matrix_s,
+    matrix_sdg, matrix_sx, matrix_u3, matrix_x, Matrix2x2, Matrix4x4,
 };
 use crate::quantum::parameter::{Angle, GlobalPhase};
 use crate::synthesis::fractional::{fold_rzz_angle, FoldedRzzEntangler};
@@ -73,6 +73,14 @@ pub enum TwoQubitNativeBasis {
         /// When `true`, emit native `CZ` instead of `RZZ(π/2)` at the upper boundary.
         prefer_cz_at_half_pi: bool,
     },
+    /// IBM echoed cross-resonance `ECR` entangler with explicit physical control/target orientation.
+    Ecr(KakCxDirection),
+    /// Symmetric `iSWAP` entangler (`<= 3` `iSWAP`s for any `SU(4)`, `1` for `iSWAP`, `2` for `CX`/`CZ`).
+    Iswap,
+    /// Standalone continuous `RXX(θ)` Mølmer–Sørensen basis (`<= 3` `RXX`s for any `SU(4)`).
+    Rxx,
+    /// Standalone continuous `RZZ(θ)` basis without requiring `CZ` (`<= 3` `RZZ`s for any `SU(4)`).
+    Rzz,
 }
 
 /// Canonical Weyl chamber interaction coordinates $(c_x, c_y, c_z)$ for
@@ -212,6 +220,12 @@ pub struct KakSynthesisResult {
     pub cz_count: usize,
     /// Number of physical fractional `rzz` gates in `operations` (`0`, `1`, `2`, or `3`).
     pub rzz_count: usize,
+    /// Number of physical `rxx` gates in `operations` (`0`, `1`, `2`, or `3`).
+    pub rxx_count: usize,
+    /// Number of physical `iswap` gates in `operations` (`0`, `1`, `2`, or `3`).
+    pub iswap_count: usize,
+    /// Number of physical `ecr` gates in `operations` (`0`, `1`, `2`, or `3`).
+    pub ecr_count: usize,
     /// Canonical Weyl coordinates of the synthesized unitary.
     pub weyl_coords: WeylCoordinates,
     /// Verified max-element reconstruction error $\|U_{\text{target}} - e^{i\Delta\phi} U_{\text{ops}}\|_{\max}$.
@@ -219,10 +233,15 @@ pub struct KakSynthesisResult {
 }
 
 impl KakSynthesisResult {
-    /// Returns the total number of native two-qubit entangling gates emitted (`cx + cz + rzz`).
+    /// Returns the total number of native two-qubit entangling gates emitted.
     #[inline]
     pub fn two_qubit_gate_count(&self) -> usize {
-        self.cx_count + self.cz_count + self.rzz_count
+        self.cx_count
+            + self.cz_count
+            + self.rzz_count
+            + self.rxx_count
+            + self.iswap_count
+            + self.ecr_count
     }
 
     /// Reconstructs the full $4 \times 4$ unitary matrix of `operations` (with `global_phase`)
@@ -487,12 +506,29 @@ impl KakSynthesizer {
         let one_q_synth = SingleQubitSynthesizer::new().with_tolerance(self.unitary_tolerance);
 
         let initial_tier = match basis {
-            TwoQubitNativeBasis::Cx(_) | TwoQubitNativeBasis::Cz => {
+            TwoQubitNativeBasis::Cx(_) | TwoQubitNativeBasis::Cz | TwoQubitNativeBasis::Ecr(_) => {
                 decomp.weyl.minimal_cx_count(self.weyl_tolerance)
             }
-            TwoQubitNativeBasis::CzRzz { .. } => {
-                decomp.weyl.minimal_fractional_count(self.weyl_tolerance)
+            TwoQubitNativeBasis::Iswap => {
+                if decomp.weyl.cx.abs() <= self.weyl_tolerance
+                    && decomp.weyl.cy.abs() <= self.weyl_tolerance
+                    && decomp.weyl.cz.abs() <= self.weyl_tolerance
+                {
+                    0
+                } else if (decomp.weyl.cx - FRAC_PI_4).abs() <= self.weyl_tolerance
+                    && (decomp.weyl.cy - FRAC_PI_4).abs() <= self.weyl_tolerance
+                    && decomp.weyl.cz.abs() <= self.weyl_tolerance
+                {
+                    1
+                } else if decomp.weyl.cz.abs() <= self.weyl_tolerance {
+                    2
+                } else {
+                    3
+                }
             }
+            TwoQubitNativeBasis::CzRzz { .. }
+            | TwoQubitNativeBasis::Rxx
+            | TwoQubitNativeBasis::Rzz => decomp.weyl.minimal_fractional_count(self.weyl_tolerance),
         };
 
         // Try the minimal predicted entangler tier first; if boundary rounding exceeds
@@ -535,6 +571,39 @@ impl KakSynthesizer {
                     synth_target,
                     &one_q_synth,
                 )?,
+                TwoQubitNativeBasis::Ecr(direction) => self.build_ecr_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    direction,
+                    synth_target,
+                    &one_q_synth,
+                )?,
+                TwoQubitNativeBasis::Iswap => self.build_iswap_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    synth_target,
+                    &one_q_synth,
+                )?,
+                TwoQubitNativeBasis::Rxx => self.build_rxx_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    synth_target,
+                    &one_q_synth,
+                )?,
+                TwoQubitNativeBasis::Rzz => self.build_rzz_operations_for_tier(
+                    &decomp,
+                    tier,
+                    q0,
+                    q1,
+                    synth_target,
+                    &one_q_synth,
+                )?,
             };
 
             let rec = reconstruct_operations_matrix(&ops, q0, q1);
@@ -547,12 +616,18 @@ impl KakSynthesizer {
                 let cx_count = ops.iter().filter(|op| op.name() == "cx").count();
                 let cz_count = ops.iter().filter(|op| op.name() == "cz").count();
                 let rzz_count = ops.iter().filter(|op| op.name() == "rzz").count();
+                let rxx_count = ops.iter().filter(|op| op.name() == "rxx").count();
+                let iswap_count = ops.iter().filter(|op| op.name() == "iswap").count();
+                let ecr_count = ops.iter().filter(|op| op.name() == "ecr").count();
                 return Ok(KakSynthesisResult {
                     operations: ops,
                     global_phase: phase,
                     cx_count,
                     cz_count,
                     rzz_count,
+                    rxx_count,
+                    iswap_count,
+                    ecr_count,
                     weyl_coords: decomp.weyl,
                     max_reconstruction_error: max_diff,
                 });
@@ -893,6 +968,292 @@ impl KakSynthesizer {
         Ok(ops)
     }
 
+    /// Synthesizes a decomposed $U(4)$ into `0`, `1`, `2`, or `3` IBM `ECR` gates with explicit
+    /// physical direction by absorbing `CX(c, t) = X(c) · ECR(c, t) · RX(-π/2)_t · Sdg(c)` into
+    /// adjacent single-qubit factors.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ecr_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        direction: KakCxDirection,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        // Synthesize raw CX sequence with exact local 2x2 absorption: walk CX ops in order and
+        // fold the exact 1Q pre/post wrappers of CX = X_c · ECR · RX(-pi/2)_t · Sdg_c.
+        let cx_ops = self.build_operations_for_tier(
+            decomp,
+            tier,
+            q0,
+            q1,
+            direction,
+            synth_target,
+            one_q_synth,
+        )?;
+        let mut ops = Vec::with_capacity(cx_ops.len() + 6);
+        let mut pending_0 = Matrix2x2::identity();
+        let mut pending_1 = Matrix2x2::identity();
+        let sdg = matrix_sdg();
+        let rx_neg = matrix_rx(Angle::from_radians(-FRAC_PI_2));
+        let x = matrix_x();
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                ops.extend(self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?);
+                Ok(())
+            };
+
+        for op in cx_ops {
+            match op.name() {
+                "cx" => {
+                    let qs = op.qubits();
+                    let (ctrl_is_0, ecr_qs) = if qs[0] == q0 {
+                        (true, vec![q0, q1])
+                    } else {
+                        (false, vec![q1, q0])
+                    };
+                    if ctrl_is_0 {
+                        pending_0 = sdg.matmul(&pending_0);
+                        pending_1 = rx_neg.matmul(&pending_1);
+                    } else {
+                        pending_1 = sdg.matmul(&pending_1);
+                        pending_0 = rx_neg.matmul(&pending_0);
+                    }
+                    push_1q(&mut ops, &pending_0, q0)?;
+                    push_1q(&mut ops, &pending_1, q1)?;
+                    ops.push(Operation::custom_gate("ecr", ecr_qs, vec![]));
+                    if ctrl_is_0 {
+                        pending_0 = x;
+                        pending_1 = Matrix2x2::identity();
+                    } else {
+                        pending_1 = x;
+                        pending_0 = Matrix2x2::identity();
+                    }
+                }
+                name => {
+                    let m = matrix_1q_from_op(&op).unwrap_or_else(|| {
+                        panic!("unexpected 1Q op '{name}' during ECR KAK absorption")
+                    });
+                    if op.qubits()[0] == q0 {
+                        pending_0 = m.matmul(&pending_0);
+                    } else {
+                        pending_1 = m.matmul(&pending_1);
+                    }
+                }
+            }
+        }
+        push_1q(&mut ops, &pending_0, q0)?;
+        push_1q(&mut ops, &pending_1, q1)?;
+        Ok(ops)
+    }
+
+    /// Synthesizes a decomposed $U(4)$ directly into `0`, `1`, `2`, or `3` symmetric `iSWAP` gates.
+    #[allow(clippy::too_many_arguments)]
+    fn build_iswap_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        let a0 = decomp.after_q0;
+        let a1 = decomp.after_q1;
+        let b0 = decomp.before_q0;
+        let b1 = decomp.before_q1;
+        let cx = decomp.weyl.cx;
+        let cy = decomp.weyl.cy;
+        let cz = decomp.weyl.cz;
+        let hpi = FRAC_PI_2;
+        let u = |th: f64, ph: f64, la: f64| {
+            matrix_u3(
+                Angle::from_radians(th),
+                Angle::from_radians(ph),
+                Angle::from_radians(la),
+            )
+        };
+        let mut ops = Vec::new();
+        let emit_iswap = |ops: &mut Vec<Operation>| {
+            ops.push(Operation::custom_gate("iswap", vec![q0, q1], vec![]));
+        };
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                ops.extend(self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?);
+                Ok(())
+            };
+
+        match tier {
+            0 => {
+                push_1q(&mut ops, &a0.matmul(&b0), q0)?;
+                push_1q(&mut ops, &a1.matmul(&b1), q1)?;
+            }
+            1 => {
+                // N(pi/4, pi/4, 0) = iSWAP(q0, q1) exactly.
+                push_1q(&mut ops, &b0, q0)?;
+                push_1q(&mut ops, &b1, q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &a0, q0)?;
+                push_1q(&mut ops, &a1, q1)?;
+            }
+            2 => {
+                // Exact 2-iSWAP decomposition of N(cx, cy, 0) = exp(i(cx XX + cy YY)).
+                push_1q(&mut ops, &u(hpi, -PI, -hpi).matmul(&b0), q0)?;
+                push_1q(&mut ops, &u(hpi, hpi, -PI).matmul(&b1), q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &u(PI - 2.0 * cy, -hpi, -PI), q0)?;
+                push_1q(&mut ops, &u(PI - 2.0 * cx, -PI, -hpi), q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &a0.matmul(&u(hpi, hpi, hpi)), q0)?;
+                push_1q(&mut ops, &a1.matmul(&u(hpi, -PI, -PI)), q1)?;
+            }
+            _ => {
+                // Exact 3-iSWAP decomposition of arbitrary N(cx, cy, cz) (verified < 1e-15).
+                push_1q(&mut ops, &u(hpi, 0.0, hpi).matmul(&b0), q0)?;
+                push_1q(&mut ops, &u(hpi, -hpi, -PI).matmul(&b1), q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &u(hpi, hpi - 2.0 * cy, -hpi), q0)?;
+                push_1q(&mut ops, &u(hpi - 2.0 * cx, hpi, -hpi), q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &u(hpi + 2.0 * cz, hpi, -PI), q0)?;
+                push_1q(&mut ops, &u(hpi, hpi, -PI), q1)?;
+                emit_iswap(&mut ops);
+                push_1q(&mut ops, &a0.matmul(&u(0.0, 0.0, hpi)), q0)?;
+                push_1q(&mut ops, &a1.matmul(&u(hpi, -hpi, hpi)), q1)?;
+            }
+        }
+        Ok(ops)
+    }
+
+    /// Synthesizes a decomposed $U(4)$ directly into `0`, `1`, `2`, or `3` continuous `RXX(θ)` gates.
+    #[allow(clippy::too_many_arguments)]
+    fn build_rxx_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        let mut ops = Vec::new();
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                ops.extend(self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?);
+                Ok(())
+            };
+        if tier == 0 {
+            push_1q(&mut ops, &decomp.after_q0.matmul(&decomp.before_q0), q0)?;
+            push_1q(&mut ops, &decomp.after_q1.matmul(&decomp.before_q1), q1)?;
+            return Ok(ops);
+        }
+
+        let id2 = Matrix2x2::identity();
+        let s = matrix_s();
+        let sdg = matrix_sdg();
+        let h = matrix_h();
+
+        // Commuting factors [X⊗X, Y⊗Y, Z⊗Z]:
+        // exp(+i c XX) = RXX(-2c)
+        // exp(+i c YY) = (S† ⊗ S†) RXX(-2c) (S ⊗ S)
+        // exp(+i c ZZ) = (H ⊗ H) RXX(-2c) (H ⊗ H)
+        let mut pending_q0 = decomp.before_q0;
+        let mut pending_q1 = decomp.before_q1;
+        let factors: [(f64, Matrix2x2, Matrix2x2); 3] = [
+            (decomp.weyl.cx, id2, id2),
+            (decomp.weyl.cy, s, sdg),
+            (decomp.weyl.cz, h, h),
+        ];
+
+        for (idx, (coord, u_pre, u_post)) in factors.into_iter().enumerate() {
+            if idx >= tier {
+                break;
+            }
+            if coord.abs() <= self.weyl_tolerance {
+                continue;
+            }
+            let pre0 = u_pre.matmul(&pending_q0);
+            let pre1 = u_pre.matmul(&pending_q1);
+            push_1q(&mut ops, &pre0, q0)?;
+            push_1q(&mut ops, &pre1, q1)?;
+            ops.push(Operation::custom_gate(
+                "rxx",
+                vec![q0, q1],
+                vec![ParameterExpr::constant(-2.0 * coord)],
+            ));
+            pending_q0 = u_post;
+            pending_q1 = u_post;
+        }
+        push_1q(&mut ops, &decomp.after_q0.matmul(&pending_q0), q0)?;
+        push_1q(&mut ops, &decomp.after_q1.matmul(&pending_q1), q1)?;
+        Ok(ops)
+    }
+
+    /// Synthesizes a decomposed $U(4)$ directly into `0`, `1`, `2`, or `3` standalone continuous
+    /// `RZZ(θ)` gates (no `CZ` required).
+    #[allow(clippy::too_many_arguments)]
+    fn build_rzz_operations_for_tier(
+        &self,
+        decomp: &KakDecomposition,
+        tier: usize,
+        q0: QubitId,
+        q1: QubitId,
+        synth_target: &Target,
+        one_q_synth: &SingleQubitSynthesizer,
+    ) -> Result<Vec<Operation>, KakError> {
+        let mut ops = Vec::new();
+        let push_1q =
+            |ops: &mut Vec<Operation>, mat: &Matrix2x2, qubit: QubitId| -> Result<(), KakError> {
+                ops.extend(self.lower_1q_matrix(mat, qubit, synth_target, one_q_synth)?);
+                Ok(())
+            };
+        if tier == 0 {
+            push_1q(&mut ops, &decomp.after_q0.matmul(&decomp.before_q0), q0)?;
+            push_1q(&mut ops, &decomp.after_q1.matmul(&decomp.before_q1), q1)?;
+            return Ok(ops);
+        }
+
+        let id2 = Matrix2x2::identity();
+        let s = matrix_s();
+        let sdg = matrix_sdg();
+        let h = matrix_h();
+        let sh = s.matmul(&h);
+        let h_sdg = h.matmul(&sdg);
+
+        let mut pending_q0 = decomp.before_q0;
+        let mut pending_q1 = decomp.before_q1;
+        let factors: [(f64, Matrix2x2, Matrix2x2); 3] = [
+            (decomp.weyl.cx, h, h),
+            (decomp.weyl.cy, h_sdg, sh),
+            (decomp.weyl.cz, id2, id2),
+        ];
+
+        for (idx, (coord, u_pre, u_post)) in factors.into_iter().enumerate() {
+            if idx >= tier {
+                break;
+            }
+            if coord.abs() <= self.weyl_tolerance {
+                continue;
+            }
+            let pre0 = u_pre.matmul(&pending_q0);
+            let pre1 = u_pre.matmul(&pending_q1);
+            push_1q(&mut ops, &pre0, q0)?;
+            push_1q(&mut ops, &pre1, q1)?;
+            ops.push(Operation::custom_gate(
+                "rzz",
+                vec![q0, q1],
+                vec![ParameterExpr::constant(-2.0 * coord)],
+            ));
+            pending_q0 = u_post;
+            pending_q1 = u_post;
+        }
+        push_1q(&mut ops, &decomp.after_q0.matmul(&pending_q0), q0)?;
+        push_1q(&mut ops, &decomp.after_q1.matmul(&pending_q1), q1)?;
+        Ok(ops)
+    }
+
     fn lower_1q_matrix(
         &self,
         matrix: &Matrix2x2,
@@ -1049,6 +1410,25 @@ fn build_local_synthesis_target(basis: SingleQubitBasis, has_native_x: bool) -> 
     builder.build().expect("valid local 1Q synthesis target")
 }
 
+/// Evaluates a single-qubit operation emitted by `SingleQubitSynthesizer` into its `2x2` matrix.
+fn matrix_1q_from_op(op: &Operation) -> Option<Matrix2x2> {
+    let p0 = op.parameters().first().and_then(|p| p.as_constant());
+    match op.name() {
+        "rz" => Some(matrix_rz(Angle::from_radians(p0.unwrap_or(0.0)))),
+        "rx" => Some(matrix_rx(Angle::from_radians(p0.unwrap_or(0.0)))),
+        "ry" => Some(matrix_ry(Angle::from_radians(p0.unwrap_or(0.0)))),
+        "sx" => Some(matrix_sx()),
+        "x" => Some(matrix_x()),
+        "h" => Some(matrix_h()),
+        "u3" | "u" => Some(matrix_u3(
+            Angle::from_radians(op.parameters()[0].as_constant().unwrap_or(0.0)),
+            Angle::from_radians(op.parameters()[1].as_constant().unwrap_or(0.0)),
+            Angle::from_radians(op.parameters()[2].as_constant().unwrap_or(0.0)),
+        )),
+        _ => None,
+    }
+}
+
 /// Reconstructs the $4 \times 4$ matrix of an operation sequence on `(q0, q1)` in little-endian
 /// basis `|q1 q0>` under left-multiplication order.
 pub fn reconstruct_operations_matrix(
@@ -1084,6 +1464,33 @@ pub fn reconstruct_operations_matrix(
                     matrix_rzz(theta)
                 } else {
                     panic!("unexpected RZZ operands {:?} for ({}, {})", qs, q0, q1);
+                }
+            }
+            "rxx" => {
+                let qs = op.qubits();
+                if (qs == [q0, q1]) || (qs == [q1, q0]) {
+                    let theta = op.parameters()[0].as_constant().unwrap_or(0.0);
+                    matrix_rxx(theta)
+                } else {
+                    panic!("unexpected RXX operands {:?} for ({}, {})", qs, q0, q1);
+                }
+            }
+            "iswap" => {
+                let qs = op.qubits();
+                if (qs == [q0, q1]) || (qs == [q1, q0]) {
+                    matrix_iswap()
+                } else {
+                    panic!("unexpected iSWAP operands {:?} for ({}, {})", qs, q0, q1);
+                }
+            }
+            "ecr" => {
+                let qs = op.qubits();
+                if qs == [q0, q1] {
+                    matrix_ecr_c0_t1()
+                } else if qs == [q1, q0] {
+                    matrix_ecr_c1_t0()
+                } else {
+                    panic!("unexpected ECR operands {:?} for ({}, {})", qs, q0, q1);
                 }
             }
             "rz" | "rx" | "ry" | "sx" | "x" | "h" | "u3" | "u" => {

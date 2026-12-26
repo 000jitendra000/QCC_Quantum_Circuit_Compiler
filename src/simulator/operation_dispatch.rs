@@ -167,6 +167,65 @@ pub fn dispatch_gate(
             let mat = crate::quantum::gate_matrix::matrix_crz_c0_t1(theta);
             state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
         }
+        "iswap" => {
+            if qubits.len() != 2 {
+                return Err(ExecutionError::Simulator(
+                    crate::simulator::error::SimulatorError::DimensionMismatch {
+                        num_qubits: state.num_qubits(),
+                        expected: 2,
+                        actual: qubits.len(),
+                    },
+                ));
+            }
+            let mat = crate::quantum::gate_matrix::matrix_iswap();
+            state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
+        }
+        "iswap_dg" => {
+            if qubits.len() != 2 {
+                return Err(ExecutionError::Simulator(
+                    crate::simulator::error::SimulatorError::DimensionMismatch {
+                        num_qubits: state.num_qubits(),
+                        expected: 2,
+                        actual: qubits.len(),
+                    },
+                ));
+            }
+            let mat = crate::quantum::gate_matrix::matrix_iswap_dg();
+            state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
+        }
+        "rxx" => {
+            if qubits.len() != 2 {
+                return Err(ExecutionError::Simulator(
+                    crate::simulator::error::SimulatorError::DimensionMismatch {
+                        num_qubits: state.num_qubits(),
+                        expected: 2,
+                        actual: qubits.len(),
+                    },
+                ));
+            }
+            if parameters.len() != 1 {
+                return Err(ExecutionError::UnsupportedGate {
+                    gate: gate_name.to_string(),
+                    reason: format!("gate 'rxx' expects 1 parameter, got {}", parameters.len()),
+                });
+            }
+            let theta = eval_parameter(&parameters[0], env)?;
+            let mat = crate::quantum::gate_matrix::matrix_rxx(theta);
+            state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
+        }
+        "ecr" => {
+            if qubits.len() != 2 {
+                return Err(ExecutionError::Simulator(
+                    crate::simulator::error::SimulatorError::DimensionMismatch {
+                        num_qubits: state.num_qubits(),
+                        expected: 2,
+                        actual: qubits.len(),
+                    },
+                ));
+            }
+            let mat = crate::quantum::gate_matrix::matrix_ecr_c0_t1();
+            state.apply_matrix4x4(qubits[0], qubits[1], &mat)?;
+        }
         "swap" => {
             state.apply_swap(qubits[0], qubits[1])?;
         }

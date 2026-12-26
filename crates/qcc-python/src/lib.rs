@@ -18,9 +18,9 @@ use crate::calibration_bridge::attach_optional_calibration;
 use crate::ffi_buffer::{
     decode_batched_ops, name_to_opcode, opcode_to_name, BatchedCompileResult, DecodedOp, NO_QUBIT,
     OP_BARRIER, OP_CCX, OP_CP, OP_CRZ, OP_CS, OP_CSDG, OP_CSX, OP_CUSTOM, OP_CX, OP_CY, OP_CZ,
-    OP_DCX, OP_H, OP_ID, OP_ISWAP, OP_MEASURE, OP_P, OP_RESET, OP_RX, OP_RXX, OP_RY, OP_RYY, OP_RZ,
-    OP_RZZ, OP_S, OP_SDG, OP_SWAP, OP_SX, OP_SXDG, OP_T, OP_TDG, OP_U, OP_U1, OP_U3, OP_X, OP_Y,
-    OP_Z,
+    OP_DCX, OP_ECR, OP_H, OP_ID, OP_ISWAP, OP_MEASURE, OP_P, OP_RESET, OP_RX, OP_RXX, OP_RY,
+    OP_RYY, OP_RZ, OP_RZZ, OP_S, OP_SDG, OP_SWAP, OP_SX, OP_SXDG, OP_T, OP_TDG, OP_U, OP_U1, OP_U3,
+    OP_X, OP_Y, OP_Z,
 };
 
 use qcc::gate_signature::ParameterDomain;
@@ -35,10 +35,11 @@ use qcc::routing::search::{
 use qcc::scheduler::asap::AsapScheduler;
 use qcc::scheduler::dynamical_decoupling::{DdSequence, DynamicalDecouplingConfig};
 use qcc::target::{
-    grid_target, heavy_hex_127, heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156,
-    heavy_hex_156_fractional, heavy_hex_27, heavy_hex_65, heron_line_5_fractional,
-    OperationConnectivity, PhysicalQubitId, ResourceModel, Target, TargetBuilder,
-    TargetOperationBuilder,
+    google_grid_cz, google_grid_iswap, grid_target, heavy_hex_127, heavy_hex_127_ecr,
+    heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156, heavy_hex_156_fractional, heavy_hex_27,
+    heavy_hex_27_ecr, heavy_hex_65, heron_line_5_fractional, neutral_atom_kings_grid,
+    trapped_ion_rxx, trapped_ion_rzz, OperationConnectivity, PhysicalQubitId, ResourceModel,
+    Target, TargetBuilder, TargetOperationBuilder,
 };
 use qcc::{
     emit_openqasm, lower_qasm_str, Circuit, CircuitBuilder, CompilationResult, CompilerConfig,
@@ -264,14 +265,25 @@ fn build_uncalibrated_edge_target_with_basis(
         .unwrap_or_else(|| "cx".to_string());
     if !matches!(
         mode.as_str(),
-        "cx" | "cz" | "heron_fractional" | "cz_rzz" | "fractional"
+        "cx" | "cz"
+            | "heron_fractional"
+            | "cz_rzz"
+            | "fractional"
+            | "ecr"
+            | "iswap"
+            | "rxx"
+            | "rzz"
     ) {
         return Err(PyValueError::new_err(format!(
-            "unsupported basis_mode '{mode}'; expected 'cx', 'cz', or 'heron_fractional'"
+            "unsupported basis_mode '{mode}'; expected 'cx', 'cz', 'heron_fractional', 'ecr', 'iswap', 'rxx', or 'rzz'"
         )));
     }
     let is_heron_frac = matches!(mode.as_str(), "heron_fractional" | "cz_rzz" | "fractional");
     let is_cz = mode == "cz";
+    let is_ecr = mode == "ecr";
+    let is_iswap = mode == "iswap";
+    let is_rxx = mode == "rxx";
+    let is_rzz = mode == "rzz";
 
     let mut validated_edges = Vec::with_capacity(coupling_edges.len());
     for &(u, v) in coupling_edges {
@@ -320,19 +332,22 @@ fn build_uncalibrated_edge_target_with_basis(
         .add_operation(meas_desc)
         .add_operation(reset_desc);
 
-    if is_heron_frac {
+    if is_heron_frac || is_ecr || is_iswap || is_rxx || is_rzz {
         let x_desc = TargetOperationBuilder::new("x", 1)
             .connectivity(OperationConnectivity::all_single_qubits(
                 num_physical_qubits,
             ))
             .build();
+        builder = builder.add_operation(x_desc);
+    }
+    if is_heron_frac || is_iswap || is_rxx || is_rzz {
         let rx_desc = TargetOperationBuilder::new("rx", 1)
             .add_parameter_domain(ParameterDomain::Angle4Pi)
             .connectivity(OperationConnectivity::all_single_qubits(
                 num_physical_qubits,
             ))
             .build();
-        builder = builder.add_operation(x_desc).add_operation(rx_desc);
+        builder = builder.add_operation(rx_desc);
     }
 
     if !validated_edges.is_empty() {
@@ -355,6 +370,28 @@ fn build_uncalibrated_edge_target_with_basis(
                 .connectivity(conn)
                 .build();
             builder = builder.add_operation(cz_desc);
+        } else if is_ecr {
+            let ecr_desc = TargetOperationBuilder::new("ecr", 2)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(ecr_desc);
+        } else if is_iswap {
+            let iswap_desc = TargetOperationBuilder::new("iswap", 2)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(iswap_desc);
+        } else if is_rxx {
+            let rxx_desc = TargetOperationBuilder::new("rxx", 2)
+                .add_parameter_domain(ParameterDomain::Angle4Pi)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(rxx_desc);
+        } else if is_rzz {
+            let rzz_desc = TargetOperationBuilder::new("rzz", 2)
+                .add_parameter_domain(ParameterDomain::Angle4Pi)
+                .connectivity(conn)
+                .build();
+            builder = builder.add_operation(rzz_desc);
         } else {
             let cx_desc = TargetOperationBuilder::new("cx", 2)
                 .connectivity(conn)
@@ -423,6 +460,42 @@ fn resolve_target_preset(
         "heavy_hex_156" | "heavy-hex-156" => Ok(heavy_hex_156()),
         "heavy_hex_156_fractional" | "heavy-hex-156-fractional" => Ok(heavy_hex_156_fractional()),
         "heron_line_5_fractional" | "heron-line-5-fractional" => Ok(heron_line_5_fractional()),
+        "heavy_hex_27_ecr" | "heavy-hex-27-ecr" => Ok(heavy_hex_27_ecr()),
+        "heavy_hex_127_ecr" | "heavy-hex-127-ecr" => Ok(heavy_hex_127_ecr()),
+        spec if spec.starts_with("google_grid_cz:")
+            || spec.starts_with("google_grid_iswap:")
+            || spec.starts_with("neutral_atom_kings:") =>
+        {
+            let (prefix, dims) = spec.split_once(':').expect("prefix matched");
+            let Some((r_str, c_str)) = dims.split_once('x') else {
+                return Err(PyValueError::new_err(format!(
+                    "invalid target specification '{target_spec}'; expected '{prefix}:<rows>x<cols>'"
+                )));
+            };
+            let rows: usize = r_str
+                .parse()
+                .map_err(|_| PyValueError::new_err(format!("invalid row count '{r_str}'")))?;
+            let cols: usize = c_str
+                .parse()
+                .map_err(|_| PyValueError::new_err(format!("invalid column count '{c_str}'")))?;
+            match prefix {
+                "google_grid_cz" => google_grid_cz(rows, cols),
+                "google_grid_iswap" => google_grid_iswap(rows, cols),
+                _ => neutral_atom_kings_grid(rows, cols),
+            }
+            .map_err(|e| PyValueError::new_err(format!("invalid target '{target_spec}': {e}")))
+        }
+        spec if spec.starts_with("ion_rxx:") || spec.starts_with("ion_rzz:") => {
+            let (prefix, n_str) = spec.split_once(':').expect("prefix matched");
+            let n: usize = n_str
+                .parse()
+                .map_err(|_| PyValueError::new_err(format!("invalid qubit count '{n_str}'")))?;
+            match prefix {
+                "ion_rxx" => trapped_ion_rxx(n),
+                _ => trapped_ion_rzz(n),
+            }
+            .map_err(|e| PyValueError::new_err(format!("invalid target '{target_spec}': {e}")))
+        }
         spec if spec.starts_with("grid:") => {
             let dims = &spec["grid:".len()..];
             let Some((r_str, c_str)) = dims.split_once('x') else {
@@ -818,12 +891,7 @@ fn append_structured_op(
             if qs[0] == qs[1] {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'iswap'"));
             }
-            builder.s(qs[0]).map_err(map_err)?;
-            builder.s(qs[1]).map_err(map_err)?;
-            builder.h(qs[0]).map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
-            builder.cx(qs[1], qs[0]).map_err(map_err)?;
-            builder.h(qs[1]).map_err(map_err)?;
+            builder.custom_gate("iswap", &qs, vec![]).map_err(map_err)?;
         }
         "rxx" => {
             expect_arity(&name, qubits, 2, params, 1)?;
@@ -831,15 +899,17 @@ fn append_structured_op(
             if qs[0] == qs[1] {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'rxx'"));
             }
-            builder.h(qs[0]).map_err(map_err)?;
-            builder.h(qs[1]).map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
             builder
-                .rz(qs[1], ParameterExpr::constant(params[0]))
+                .custom_gate("rxx", &qs, vec![ParameterExpr::constant(params[0])])
                 .map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
-            builder.h(qs[0]).map_err(map_err)?;
-            builder.h(qs[1]).map_err(map_err)?;
+        }
+        "ecr" => {
+            expect_arity(&name, qubits, 2, params, 0)?;
+            let qs = resolve_q_handles(q_handles, qubits, &name)?;
+            if qs[0] == qs[1] {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'ecr'"));
+            }
+            builder.custom_gate("ecr", &qs, vec![]).map_err(map_err)?;
         }
         "ryy" => {
             expect_arity(&name, qubits, 2, params, 1)?;
@@ -1846,12 +1916,9 @@ fn append_batched_op(
             if q0 == q1 {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'iswap'"));
             }
-            builder.s(q0).map_err(map_err)?;
-            builder.s(q1).map_err(map_err)?;
-            builder.h(q0).map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
-            builder.cx(q1, q0).map_err(map_err)?;
-            builder.h(q1).map_err(map_err)?;
+            builder
+                .custom_gate("iswap", &[q0, q1], vec![])
+                .map_err(map_err)?;
         }
         OP_RXX => {
             expect_arity("rxx", &qs_usize, 2, op.params, 1)?;
@@ -1860,15 +1927,24 @@ fn append_batched_op(
             if q0 == q1 {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'rxx'"));
             }
-            builder.h(q0).map_err(map_err)?;
-            builder.h(q1).map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
             builder
-                .rz(q1, ParameterExpr::constant(op.params[0]))
+                .custom_gate(
+                    "rxx",
+                    &[q0, q1],
+                    vec![ParameterExpr::constant(op.params[0])],
+                )
                 .map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
-            builder.h(q0).map_err(map_err)?;
-            builder.h(q1).map_err(map_err)?;
+        }
+        OP_ECR => {
+            expect_arity("ecr", &qs_usize, 2, op.params, 0)?;
+            let q0 = get_q(qs_usize[0], "ecr")?;
+            let q1 = get_q(qs_usize[1], "ecr")?;
+            if q0 == q1 {
+                return Err(PyValueError::new_err("duplicate operand qubit in 'ecr'"));
+            }
+            builder
+                .custom_gate("ecr", &[q0, q1], vec![])
+                .map_err(map_err)?;
         }
         OP_RYY => {
             expect_arity("ryy", &qs_usize, 2, op.params, 1)?;
@@ -2672,6 +2748,7 @@ fn _qcc_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("OP_ISWAP", OP_ISWAP)?;
     m.add("OP_RXX", OP_RXX)?;
     m.add("OP_RYY", OP_RYY)?;
+    m.add("OP_ECR", OP_ECR)?;
     m.add("OP_SWAP", OP_SWAP)?;
     m.add("OP_RZZ", OP_RZZ)?;
     m.add("OP_CP", OP_CP)?;

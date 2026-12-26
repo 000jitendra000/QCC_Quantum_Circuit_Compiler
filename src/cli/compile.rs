@@ -1540,6 +1540,42 @@ fn resolve_cli_target(target_spec: &str, circuit_min_qubits: usize) -> Result<Ta
         "heron_line_5_fractional" | "heron-line-5-fractional" => {
             Ok(crate::target::heron_line_5_fractional())
         }
+        "heavy_hex_27_ecr" | "heavy-hex-27-ecr" => Ok(crate::target::heavy_hex_27_ecr()),
+        "heavy_hex_127_ecr" | "heavy-hex-127-ecr" => Ok(crate::target::heavy_hex_127_ecr()),
+        spec if spec.starts_with("google_grid_cz:")
+            || spec.starts_with("google_grid_iswap:")
+            || spec.starts_with("neutral_atom_kings:") =>
+        {
+            let (prefix, dims) = spec.split_once(':').expect("prefix matched");
+            let Some((r_str, c_str)) = dims.split_once('x') else {
+                return Err(format!(
+                    "error: invalid target specification '{target_spec}'; expected '{prefix}:<rows>x<cols>'"
+                ));
+            };
+            let rows: usize = r_str.parse().map_err(|_| {
+                format!("error: invalid row count '{r_str}' in '{target_spec}'")
+            })?;
+            let cols: usize = c_str.parse().map_err(|_| {
+                format!("error: invalid column count '{c_str}' in '{target_spec}'")
+            })?;
+            match prefix {
+                "google_grid_cz" => crate::target::google_grid_cz(rows, cols),
+                "google_grid_iswap" => crate::target::google_grid_iswap(rows, cols),
+                _ => crate::target::neutral_atom_kings_grid(rows, cols),
+            }
+            .map_err(|e| format!("error: failed to build target '{target_spec}': {e}"))
+        }
+        spec if spec.starts_with("ion_rxx:") || spec.starts_with("ion_rzz:") => {
+            let (prefix, n_str) = spec.split_once(':').expect("prefix matched");
+            let n: usize = n_str.parse().map_err(|_| {
+                format!("error: invalid qubit count '{n_str}' in '{target_spec}'")
+            })?;
+            match prefix {
+                "ion_rxx" => crate::target::trapped_ion_rxx(n),
+                _ => crate::target::trapped_ion_rzz(n),
+            }
+            .map_err(|e| format!("error: failed to build target '{target_spec}': {e}"))
+        }
         spec if spec.starts_with("grid:") => {
             let dims = &spec["grid:".len()..];
             let Some((r_str, c_str)) = dims.split_once('x') else {

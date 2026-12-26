@@ -18,8 +18,8 @@ use crate::ir::parameter::ParameterExpr;
 use crate::ir::rewrite::CircuitTransaction;
 use crate::ir::wire::QubitId;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_rzz, matrix_swap, matrix_sx,
-    matrix_u3, Matrix2x2, Matrix4x4,
+    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_ecr_c0_t1, matrix_ecr_c1_t0,
+    matrix_iswap, matrix_rxx, matrix_rzz, matrix_swap, matrix_sx, matrix_u3, Matrix2x2, Matrix4x4,
 };
 use crate::quantum::parameter::Angle;
 use crate::synthesis::kak::{
@@ -354,6 +354,22 @@ impl KakResynthesisPass {
                         Some((TwoQubitNativeBasis::Cz, false))
                     } else if cz_10 {
                         Some((TwoQubitNativeBasis::Cz, true))
+                    } else if target.check_operand_legality("ecr", &[p0, p1]).is_ok() {
+                        Some((TwoQubitNativeBasis::Ecr(KakCxDirection::C0T1), false))
+                    } else if target.check_operand_legality("ecr", &[p1, p0]).is_ok() {
+                        Some((TwoQubitNativeBasis::Ecr(KakCxDirection::C1T0), false))
+                    } else if target.check_operand_legality("iswap", &[p0, p1]).is_ok() {
+                        Some((TwoQubitNativeBasis::Iswap, false))
+                    } else if target.check_operand_legality("iswap", &[p1, p0]).is_ok() {
+                        Some((TwoQubitNativeBasis::Iswap, true))
+                    } else if target.check_operand_legality("rxx", &[p0, p1]).is_ok() {
+                        Some((TwoQubitNativeBasis::Rxx, false))
+                    } else if target.check_operand_legality("rxx", &[p1, p0]).is_ok() {
+                        Some((TwoQubitNativeBasis::Rxx, true))
+                    } else if rzz_01 {
+                        Some((TwoQubitNativeBasis::Rzz, false))
+                    } else if rzz_10 {
+                        Some((TwoQubitNativeBasis::Rzz, true))
                     } else {
                         None
                     };
@@ -435,10 +451,12 @@ impl KakResynthesisPass {
                     continue;
                 };
 
-                // Exploit CZ / RZZ symmetry on directed edges without inserting Hadamards.
+                // Exploit symmetric 2Q gates on directed edges without inserting Hadamards.
                 if flip_sym_2q_operands {
                     for op in &mut kak_res.operations {
-                        if (op.name() == "cz" || op.name() == "rzz") && op.qubits().len() == 2 {
+                        if matches!(op.name(), "cz" | "rzz" | "rxx" | "iswap")
+                            && op.qubits().len() == 2
+                        {
                             *op = Operation::custom_gate(
                                 op.name(),
                                 vec![local_1, local_0],
@@ -456,7 +474,12 @@ impl KakResynthesisPass {
                 let kak_2q_count = kak_res.two_qubit_gate_count();
                 let should_replace = match native_basis {
                     TwoQubitNativeBasis::Cx(_) => kak_2q_count < block_2q_count,
-                    TwoQubitNativeBasis::Cz | TwoQubitNativeBasis::CzRzz { .. } => {
+                    TwoQubitNativeBasis::Cz
+                    | TwoQubitNativeBasis::CzRzz { .. }
+                    | TwoQubitNativeBasis::Ecr(_)
+                    | TwoQubitNativeBasis::Iswap
+                    | TwoQubitNativeBasis::Rxx
+                    | TwoQubitNativeBasis::Rzz => {
                         let has_illegal_rzz =
                             matches!(native_basis, TwoQubitNativeBasis::CzRzz { .. })
                                 && scratch.block_2q_ids.iter().any(|id| {
@@ -748,8 +771,11 @@ fn is_supported_2q_gate_name(name: &str, param_count: usize) -> bool {
     (param_count == 0
         && (name.eq_ignore_ascii_case("cx")
             || name.eq_ignore_ascii_case("cz")
+            || name.eq_ignore_ascii_case("iswap")
+            || name.eq_ignore_ascii_case("ecr")
             || name.eq_ignore_ascii_case("swap")))
-        || (param_count == 1 && name.eq_ignore_ascii_case("rzz"))
+        || (param_count == 1
+            && (name.eq_ignore_ascii_case("rzz") || name.eq_ignore_ascii_case("rxx")))
 }
 
 /// Checks if a node is an eligible unitary gate acting solely within `{local_0, local_1}` with no
@@ -999,6 +1025,18 @@ fn eval_2q_matrix(
         Some(matrix_cz())
     } else if name.eq_ignore_ascii_case("rzz") && params.len() == 1 && params[0].is_finite() {
         Some(matrix_rzz(params[0]))
+    } else if name.eq_ignore_ascii_case("rxx") && params.len() == 1 && params[0].is_finite() {
+        Some(matrix_rxx(params[0]))
+    } else if name.eq_ignore_ascii_case("iswap") && params.is_empty() {
+        Some(matrix_iswap())
+    } else if name.eq_ignore_ascii_case("ecr") && params.is_empty() {
+        if q_a == local_0 && q_b == local_1 {
+            Some(matrix_ecr_c0_t1())
+        } else if q_a == local_1 && q_b == local_0 {
+            Some(matrix_ecr_c1_t0())
+        } else {
+            None
+        }
     } else if name.eq_ignore_ascii_case("swap") && params.is_empty() {
         Some(matrix_swap())
     } else {

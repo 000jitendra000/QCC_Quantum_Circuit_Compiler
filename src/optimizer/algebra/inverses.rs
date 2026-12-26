@@ -55,7 +55,7 @@ pub fn invert_operation(op: &Operation) -> Result<Operation, AlgebraError> {
             if gate_name == "sxdg" {
                 return Ok(Operation::custom_gate("sx", qubits.clone(), vec![]));
             }
-            if (gate_name == "rzz" || gate_name == "cp" || gate_name == "crz")
+            if (gate_name == "rzz" || gate_name == "rxx" || gate_name == "cp" || gate_name == "crz")
                 && qubits.len() == 2
                 && parameters.len() == 1
             {
@@ -69,6 +69,15 @@ pub fn invert_operation(op: &Operation) -> Result<Operation, AlgebraError> {
                     qubits.clone(),
                     vec![inv_param],
                 ));
+            }
+            if gate_name == "ecr" && qubits.len() == 2 && parameters.is_empty() {
+                return Ok(Operation::custom_gate("ecr", qubits.clone(), vec![]));
+            }
+            if gate_name == "iswap" && qubits.len() == 2 && parameters.is_empty() {
+                return Ok(Operation::custom_gate("iswap_dg", qubits.clone(), vec![]));
+            }
+            if gate_name == "iswap_dg" && qubits.len() == 2 && parameters.is_empty() {
+                return Ok(Operation::custom_gate("iswap", qubits.clone(), vec![]));
             }
 
             let sig = GateCatalog::lookup(gate_name).ok_or_else(|| {

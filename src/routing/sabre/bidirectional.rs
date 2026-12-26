@@ -676,6 +676,155 @@ fn build_connected_cluster_layout(
     LayoutMap::from_slice(n, &phys_ids).map_err(RoutingError::from)
 }
 
+/// Checks whether every 2Q gate in `circuit` maps directly to a strictly legal operand tuple
+/// on `target` under `layout` (respecting directed coupling edges and `>2Q` rejection), and
+/// whether all operations are unitary when `require_unitary` is true.
+fn is_direct_zero_swap_legal(
+    circuit: &Circuit,
+    target: &Target,
+    layout: &LayoutMap,
+    require_unitary: bool,
+) -> bool {
+    for node in circuit.graph.nodes() {
+        match &node.operation {
+            Operation::Gate {
+                gate_name, qubits, ..
+            } => {
+                if qubits.len() > 2 {
+                    return false;
+                }
+                if qubits.len() == 2 {
+                    let (Some(p0), Some(p1)) = (
+                        layout.get_physical(qubits[0]),
+                        layout.get_physical(qubits[1]),
+                    ) else {
+                        return false;
+                    };
+                    if !target.is_valid_operand_tuple(gate_name, &[p0, p1]) {
+                        return false;
+                    }
+                }
+            }
+            Operation::Measure { .. }
+            | Operation::Reset { .. }
+            | Operation::Classical { .. }
+            | Operation::ControlFlow { .. }
+                if require_unitary =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn target_is_all_to_all(target: &Target, num_logical: usize) -> bool {
+    if target.num_qubits() < num_logical {
+        return false;
+    }
+    let mut saw_2q = false;
+    for (op_id, desc) in target.operations() {
+        if desc.is_two_qubit() && op_id.as_str() != "swap" {
+            saw_2q = true;
+            if !matches!(
+                desc.connectivity,
+                crate::target::connectivity::OperationConnectivity::AllToAll
+            ) {
+                return false;
+            }
+        }
+    }
+    saw_2q
+}
+
+fn materialize_zero_swap_circuit(
+    circuit: &Circuit,
+    num_physical: usize,
+    layout: &LayoutMap,
+) -> Result<(Circuit, RouteProvenanceTracker, usize), RoutingError> {
+    let nodes = circuit
+        .graph
+        .ordered_nodes()
+        .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    let mut routed = Circuit::new(format!("{}_sabre", circuit.name));
+    routed
+        .add_quantum_register("p", num_physical)
+        .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    for creg in &circuit.classical_registers {
+        routed
+            .add_classical_register(&creg.name, creg.size)
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+    }
+    routed.set_global_phase(circuit.global_phase().clone());
+    routed.metadata = circuit.metadata.clone();
+
+    let map_q = |q: QubitId| -> Result<QubitId, RoutingError> {
+        let p = layout
+            .get_physical(q)
+            .ok_or_else(|| RoutingError::Layout(format!("qubit {q} not assigned")))?;
+        Ok(QubitId(p.index()))
+    };
+
+    let mut provenance = RouteProvenanceTracker::new();
+    let num_ops = nodes.len();
+    for node in nodes {
+        let orig_id = node.id;
+        let mapped = match node.operation {
+            Operation::Gate {
+                gate_name,
+                qubits,
+                parameters,
+            } => {
+                let mut mqs = Vec::with_capacity(qubits.len());
+                for q in qubits {
+                    mqs.push(map_q(q)?);
+                }
+                Operation::Gate {
+                    gate_name,
+                    qubits: mqs,
+                    parameters,
+                }
+            }
+            Operation::Measure { qubit, destination } => Operation::Measure {
+                qubit: map_q(qubit)?,
+                destination,
+            },
+            Operation::Reset { qubit } => Operation::Reset {
+                qubit: map_q(qubit)?,
+            },
+            Operation::Barrier { qubits } => {
+                let mut mqs = Vec::with_capacity(qubits.len());
+                for q in qubits {
+                    mqs.push(map_q(q)?);
+                }
+                Operation::Barrier { qubits: mqs }
+            }
+            Operation::BoxBoundary { qubits, annotation } => {
+                let mut mqs = Vec::with_capacity(qubits.len());
+                for q in qubits {
+                    mqs.push(map_q(q)?);
+                }
+                Operation::BoxBoundary {
+                    qubits: mqs,
+                    annotation,
+                }
+            }
+            other => other,
+        };
+        let op_label = mapped.name().to_string();
+        let new_id = routed
+            .add_operation_with_provenance(mapped, vec![orig_id])
+            .map_err(|e| RoutingError::Ir(e.to_string()))?;
+        provenance.record_logical_operation(
+            new_id,
+            orig_id,
+            format!("zero-swap direct map of '{op_label}'"),
+        );
+    }
+    Ok((routed, provenance, num_ops))
+}
+
 fn build_internal_trial_specs(
     circuit: &Circuit,
     cache: &FastTargetCache,
@@ -1022,20 +1171,78 @@ impl SabreBidirectionalRouter {
             use_commutation,
         )?;
 
-        // If refinement_rounds <= 1, OR VF2 found an exact 0-SWAP embedding for a unitary circuit,
-        // execute a single forward pass with 0 SWAPs (skipping redundant reverse refinement).
-        let is_unitary_only = !circuit.graph.nodes().any(|n| {
-            matches!(
-                n.operation,
-                Operation::Measure { .. } | Operation::Reset { .. } | Operation::Classical { .. }
-            )
-        });
-        let vf2_zero_swap_fast_path = matches!(
-            self.config.placement_strategy,
-            PlacementStrategy::Vf2 { .. }
-        ) && is_unitary_only
-            && is_zero_swap_layout(circuit, &cache.distances, &base_initial);
-        if self.config.refinement_rounds <= 1 || vf2_zero_swap_fast_path {
+        // O(N) All-to-All / exact zero-SWAP fast-skip:
+        // When the target has All-to-All connectivity for every entangling 2Q gate, OR the
+        // initial layout already places every 2Q gate on an adjacent physical edge (including
+        // non-VF2 placements and circuits with terminal measurements/resets), bypass
+        // PassScratch allocation, reverse_circuit, and the SABRE scheduling loop entirely.
+        let is_all_to_all = target_is_all_to_all(target, circuit.num_qubits());
+        let zero_swap_fast_skip = fidelity_matrix.is_none()
+            && if is_all_to_all {
+                is_direct_zero_swap_legal(circuit, target, &base_initial, false)
+            } else {
+                is_direct_zero_swap_legal(
+                    circuit,
+                    target,
+                    &base_initial,
+                    self.config.refinement_rounds > 1,
+                )
+            };
+        if zero_swap_fast_skip {
+            let (routed, provenance, num_ops) =
+                materialize_zero_swap_circuit(circuit, num_physical, &base_initial)?;
+            let circuit_layout = CircuitLayout::with_layouts(
+                base_initial.clone(),
+                base_initial.clone(),
+                base_initial.clone(),
+            )?;
+            let metrics = RoutingMetrics::evaluate_with_weights(
+                &routed,
+                target,
+                &circuit_layout,
+                &provenance,
+                &self.config.cost_weights,
+                self.config.random_seed,
+                None,
+            );
+            let forward_depth = metrics.circuit_depth;
+            let forward_cost = metrics.weighted_cost;
+            let summary = RefinementSummary::new(
+                vec![RefinementRoundRecord {
+                    round: 1,
+                    initial_layout: base_initial.clone(),
+                    forward_swaps: 0,
+                    forward_depth,
+                    forward_cost,
+                    reverse_swaps: 0,
+                    reverse_cost: 0.0,
+                    next_initial_layout: base_initial.clone(),
+                    accepted: true,
+                }],
+                base_initial.clone(),
+                base_initial,
+                1,
+                0,
+                forward_depth,
+                forward_cost,
+            );
+            let report = SabreRouterReport {
+                original_operations: num_ops,
+                routed_operations: routed.num_operations(),
+                swaps_inserted: 0,
+                total_iterations: num_ops,
+                total_swaps_executed: 0,
+                layout: circuit_layout,
+                provenance,
+                metrics,
+                refinement: summary,
+            };
+            self.validate_report(circuit, &routed, &report, target)?;
+            return Ok((routed, report));
+        }
+
+        // If refinement_rounds <= 1, execute a single forward pass without reverse refinement.
+        if self.config.refinement_rounds <= 1 {
             let mut scratch = PassScratch::new(fwd_indexed.num_ops, num_physical, cache.num_edges);
             let fwd_out = fast_route_single_pass_with_scratch(
                 circuit,

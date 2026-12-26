@@ -1946,21 +1946,41 @@ struct LoweredCandidate {
     post_kak_total_gates: usize,
 }
 
-const Z_DIAG_ROUTING_GATES: [&str; 3] = ["cp", "crz", "rzz"];
+const Z_DIAG_ROUTING_GATES: [&str; 4] = ["cp", "crz", "rzz", "rxx"];
 
 fn target_has_entangling_2q(target: &Target) -> bool {
     target.is_operation_supported("cx")
         || target.is_operation_supported("cz")
         || target.is_operation_supported("rzz")
+        || target.is_operation_supported("rxx")
+        || target.is_operation_supported("iswap")
+        || target.is_operation_supported("ecr")
+}
+
+/// Selects atomic 2Q gates preserved through Stage 2 -> Stage 3 routing without injecting
+/// synthetic `rzz`/`rxx` onto targets whose native entangler is `rxx`/`iswap`/`ecr` (which would
+/// otherwise shadow `CxToRxxRule`, `CxToIswapRule`, or `CxToEcrRule` in Stage 2).
+fn synthetic_routing_gates(target: &Target) -> impl Iterator<Item = &'static str> {
+    let has_cx_or_cz = target.is_operation_supported("cx") || target.is_operation_supported("cz");
+    let has_any = target_has_entangling_2q(target);
+    [
+        has_any.then_some("cp"),
+        has_any.then_some("crz"),
+        (has_cx_or_cz || target.is_operation_supported("rzz")).then_some("rzz"),
+        (has_cx_or_cz || target.is_operation_supported("rxx")).then_some("rxx"),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 fn has_non_native_z_diag_in_circuit(circuit: &Circuit, target: &Target) -> bool {
     for node in circuit.graph.nodes() {
         match &node.operation {
             Operation::Gate { gate_name, .. } => {
-                if Z_DIAG_ROUTING_GATES
+                if (Z_DIAG_ROUTING_GATES
                     .iter()
                     .any(|&g| gate_name.eq_ignore_ascii_case(g))
+                    || gate_name.eq_ignore_ascii_case("swap"))
                     && !target.is_operation_supported(gate_name)
                 {
                     return true;
@@ -2084,7 +2104,7 @@ fn make_routing_basis_target(target: &Target, preserve_z_diag: bool) -> Target {
         relaxed_ops.insert(op_id.clone(), relaxed);
     }
     if preserve_z_diag && target_has_entangling_2q(target) {
-        for g in Z_DIAG_ROUTING_GATES {
+        for g in synthetic_routing_gates(target) {
             let key = TargetOpId(g.to_string());
             relaxed_ops.entry(key).or_insert_with(|| {
                 TargetOperationBuilder::new(g, 2)
@@ -2122,7 +2142,10 @@ fn make_routing_connectivity_target(
         let mut desc = desc.clone();
         if desc.is_two_qubit() {
             let tuples = desc.connectivity.allowed_tuples(target.num_qubits(), 2);
-            if matches!(op_id.as_str(), "cx" | "cz" | "rzz") {
+            if matches!(
+                op_id.as_str(),
+                "cx" | "cz" | "rzz" | "rxx" | "iswap" | "ecr"
+            ) {
                 for t in &tuples {
                     if t.len() == 2 {
                         z_diag_edges.push((t[0], t[1]));
@@ -2152,7 +2175,7 @@ fn make_routing_connectivity_target(
         } else {
             OperationConnectivity::directed_two_qubit(z_diag_edges)
         };
-        for g in Z_DIAG_ROUTING_GATES {
+        for g in synthetic_routing_gates(target) {
             let key = TargetOpId(g.to_string());
             updated_ops.entry(key).or_insert_with(|| {
                 TargetOperationBuilder::new(g, 2)
@@ -2160,6 +2183,32 @@ fn make_routing_connectivity_target(
                     .connectivity(conn.clone())
                     .build()
             });
+        }
+        // On targets with native `iswap`, admit `iswap_dg` on the same physical edges so
+        // bidirectional SABRE's reverse dry-run pass (which inverts `iswap` -> `iswap_dg`)
+        // resolves connectivity cleanly without touching the real target.
+        if let Some(iswap_desc) = updated_ops.get(&TargetOpId("iswap".to_string())).cloned() {
+            updated_ops
+                .entry(TargetOpId("iswap_dg".to_string()))
+                .or_insert_with(|| {
+                    TargetOperationBuilder::new("iswap_dg", 2)
+                        .connectivity(iswap_desc.connectivity)
+                        .build()
+                });
+        }
+        // On targets lacking native `cx`/`cz`/`swap` (e.g., `iswap`, `ecr`, `rxx` targets),
+        // admit atomic `swap` during routing so Stage 4 lowers and Stage 4.5 KAK consolidates it.
+        if !target.is_operation_supported("swap")
+            && !target.is_operation_supported("cx")
+            && !target.is_operation_supported("cz")
+        {
+            updated_ops
+                .entry(TargetOpId("swap".to_string()))
+                .or_insert_with(|| {
+                    TargetOperationBuilder::new("swap", 2)
+                        .connectivity(conn)
+                        .build()
+                });
         }
     }
     routing_target.operations = updated_ops;

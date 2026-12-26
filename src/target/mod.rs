@@ -66,11 +66,13 @@ pub use timing::{
     ResetTiming, ResetTimingEntry, TimingModel, TupleDurationEntry,
 };
 pub use topologies::{
-    analyze_topology_invariants, grid_coupling, grid_target, heavy_hex_127, heavy_hex_127_coupling,
-    heavy_hex_133, heavy_hex_133_coupling, heavy_hex_133_fractional, heavy_hex_156,
-    heavy_hex_156_coupling, heavy_hex_156_fractional, heavy_hex_27, heavy_hex_27_coupling,
-    heavy_hex_65, heavy_hex_65_coupling, heron_line_5_fractional, modular_multi_core_target,
-    zoned_neutral_atom_target, TopologyGraphSummary,
+    analyze_topology_invariants, google_grid_cz, google_grid_iswap, grid_coupling, grid_target,
+    heavy_hex_127, heavy_hex_127_coupling, heavy_hex_127_ecr, heavy_hex_133,
+    heavy_hex_133_coupling, heavy_hex_133_fractional, heavy_hex_156, heavy_hex_156_coupling,
+    heavy_hex_156_fractional, heavy_hex_27, heavy_hex_27_coupling, heavy_hex_27_ecr, heavy_hex_65,
+    heavy_hex_65_coupling, heron_line_5_fractional, modular_multi_core_target,
+    neutral_atom_kings_grid, trapped_ion_rxx, trapped_ion_rzz, zoned_neutral_atom_target,
+    TopologyGraphSummary,
 };
 pub use zoned::{
     AodConstraints, SiteCoordinate, ZoneDescriptor, ZoneId, ZoneKind, ZoneRect, ZonedArchitecture,

@@ -738,6 +738,84 @@ pub fn matrix_crz_c1_t0(theta: f64) -> Matrix4x4 {
     ])
 }
 
+/// Symmetric `iSWAP` gate matrix matching Qiskit `iSwapGate`:
+/// $$\begin{pmatrix} 1 & 0 & 0 & 0 \\ 0 & 0 & i & 0 \\ 0 & i & 0 & 0 \\ 0 & 0 & 0 & 1 \end{pmatrix}$$
+///
+/// Note: `iSWAP` is NOT self-inverse (`iSWAP^2 = Z ⊗ Z`, `iSWAP^† = (Z ⊗ Z) · iSWAP`).
+pub fn matrix_iswap() -> Matrix4x4 {
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let i = Complex64::new(0.0, 1.0);
+    Matrix4x4([
+        [one, zero, zero, zero],
+        [zero, zero, i, zero],
+        [zero, i, zero, zero],
+        [zero, zero, zero, one],
+    ])
+}
+
+/// Inverse `iSWAP^† = (Z ⊗ Z) · iSWAP` gate matrix.
+pub fn matrix_iswap_dg() -> Matrix4x4 {
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let neg_i = Complex64::new(0.0, -1.0);
+    Matrix4x4([
+        [one, zero, zero, zero],
+        [zero, zero, neg_i, zero],
+        [zero, neg_i, zero, zero],
+        [zero, zero, zero, one],
+    ])
+}
+
+/// Symmetric two-qubit $R_{XX}(\theta) = \exp(-i \frac{\theta}{2} X \otimes X)$ gate matrix
+/// matching Qiskit `RXXGate(theta)`.
+pub fn matrix_rxx(theta: f64) -> Matrix4x4 {
+    let half = 0.5 * theta;
+    let (sin_h, cos_h) = half.sin_cos();
+    let c = Complex64::new(cos_h, 0.0);
+    let neg_is = Complex64::new(0.0, -sin_h);
+    let zero = Complex64::new(0.0, 0.0);
+    Matrix4x4([
+        [c, zero, zero, neg_is],
+        [zero, c, neg_is, zero],
+        [zero, neg_is, c, zero],
+        [neg_is, zero, zero, c],
+    ])
+}
+
+/// IBM echoed cross-resonance `ECR(q0, q1)` gate matrix matching Qiskit `ECRGate`
+/// in little-endian indexing (`q0` = control = LSB, `q1` = target = MSB).
+///
+/// Self-inverse: `ECR^2 = I`.
+/// Exact relation to `CX`: `ECR(0, 1) = X(0) · CX(0, 1) · S(0) · RX(π/2, 1)`.
+pub fn matrix_ecr_c0_t1() -> Matrix4x4 {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let z = Complex64::new(0.0, 0.0);
+    let p = Complex64::new(s, 0.0);
+    let pi = Complex64::new(0.0, s);
+    let ni = Complex64::new(0.0, -s);
+    Matrix4x4([[z, p, z, pi], [p, z, ni, z], [z, pi, z, p], [ni, z, p, z]])
+}
+
+/// Reversed-orientation `ECR(q1, q0)` gate matrix (`q1` = control = MSB, `q0` = target = LSB).
+pub fn matrix_ecr_c1_t0() -> Matrix4x4 {
+    let m = matrix_ecr_c0_t1().0;
+    let perm = [0usize, 2, 1, 3];
+    let mut out = [[Complex64::new(0.0, 0.0); 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = m[perm[r]][perm[c]];
+        }
+    }
+    Matrix4x4(out)
+}
+
+/// Default canonical `ECR` matrix where operand 0 (`q0`) is control and operand 1 (`q1`) is target.
+#[inline]
+pub fn matrix_ecr() -> Matrix4x4 {
+    matrix_ecr_c0_t1()
+}
+
 /// SWAP gate matrix: exchanges states of two qubits:
 /// - $|00\rangle \to |00\rangle$
 /// - $|01\rangle \to |10\rangle$

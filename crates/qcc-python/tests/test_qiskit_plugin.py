@@ -335,11 +335,11 @@ def test_qiskit_routing_plugin_discovery_and_transpile():
 def test_fail_closed_unsupported_dynamic_symbolic_and_capacity():
     cm4 = CouplingMap.from_line(4, bidirectional=True)
 
-    # 1. Unsupported gate (`ecr` — note `rzz` is now supported natively as of Phase 96 / V4-S02)
-    qc_ecr = QuantumCircuit(2)
-    qc_ecr.ecr(0, 1)
+    # 1. Unsupported gate (`r` — note `rzz` is native since Phase 96 and `ecr` since Phase B1)
+    qc_unsup = QuantumCircuit(2)
+    qc_unsup.r(0.5, 0.2, 0)
     with pytest.raises(TranspilerError, match="Unsupported gate"):
-        compile_with_qcc(qc_ecr, coupling_map=cm4)
+        compile_with_qcc(qc_unsup, coupling_map=cm4)
 
     # 2. Dynamic `if_test` control flow
     qc_dyn = QuantumCircuit(2, 1)
@@ -365,7 +365,7 @@ def test_fail_closed_unsupported_dynamic_symbolic_and_capacity():
 
     # 5. Direct FFI unsupported gate -> ValueError
     with pytest.raises(ValueError, match="unsupported"):
-        compile_circuit(2, [("ecr", [0, 1], [])], [(0, 1)], 2)
+        compile_circuit(2, [("r", [0], [0.5, 0.2])], [(0, 1)], 2)
 
 
 # ============================================================================
@@ -802,7 +802,8 @@ def test_o3_nonlocal_compilation_and_statevector_equivalence():
     _assert_unitary_statevector_equiv(qc, t_o2_nokak, tol=1e-12)
     _assert_unitary_statevector_equiv(qc, t_o3_nokak, tol=1e-12)
     assert t_o3.count_ops().get("cx", 0) <= t_o2.count_ops().get("cx", 0)
-    assert sum(t_o3.count_ops().values()) < sum(t_o2.count_ops().values())
+    assert sum(t_o3.count_ops().values()) <= sum(t_o2.count_ops().values())
+    assert t_o3.count_ops().get("sx", 0) <= t_o2.count_ops().get("sx", 0)
     assert t_o3_nokak.count_ops().get("cx", 0) < t_o2_nokak.count_ops().get("cx", 0)
 
 

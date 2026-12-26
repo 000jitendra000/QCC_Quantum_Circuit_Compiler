@@ -697,7 +697,7 @@ impl LogInfidelityDistanceMatrix {
 
 fn collect_candidate_2q_ops(target: &Target) -> Vec<TargetOpId> {
     let mut ops = Vec::new();
-    for preferred in ["cx", "cz", "rzz"] {
+    for preferred in ["cx", "cz", "rzz", "rxx", "iswap", "ecr"] {
         let id = TargetOpId::new(preferred);
         if target.operations.contains_key(&id) {
             ops.push(id);

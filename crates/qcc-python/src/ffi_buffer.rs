@@ -44,6 +44,7 @@ pub const OP_DCX: u16 = 32;
 pub const OP_ISWAP: u16 = 33;
 pub const OP_RXX: u16 = 34;
 pub const OP_RYY: u16 = 35;
+pub const OP_ECR: u16 = 36;
 /// Escape opcode indexing into `custom_names` side-table.
 pub const OP_CUSTOM: u16 = 0xFFFF;
 
@@ -80,6 +81,7 @@ pub fn name_to_opcode(name: &str) -> u16 {
         "iswap" => OP_ISWAP,
         "rxx" => OP_RXX,
         "ryy" => OP_RYY,
+        "ecr" => OP_ECR,
         "swap" => OP_SWAP,
         "rzz" => OP_RZZ,
         "cp" => OP_CP,
@@ -123,6 +125,7 @@ pub fn opcode_to_name(op: u16) -> Option<&'static str> {
         OP_ISWAP => Some("iswap"),
         OP_RXX => Some("rxx"),
         OP_RYY => Some("ryy"),
+        OP_ECR => Some("ecr"),
         OP_SWAP => Some("swap"),
         OP_RZZ => Some("rzz"),
         OP_CP => Some("cp"),

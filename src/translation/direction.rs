@@ -248,6 +248,9 @@ impl DirectionCorrectionRegistry {
         let mut reg = Self::empty();
         reg.register(Arc::new(CxDirectionCorrectionRule));
         reg.register(Arc::new(CzDirectionCommutationRule));
+        reg.register(Arc::new(
+            crate::translation::rules::EcrDirectionCorrectionRule,
+        ));
         reg
     }
 

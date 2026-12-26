@@ -35,3 +35,6 @@ mod sprint3_v1_1_perf;
 
 #[path = "compiler/sprint4_v1_1_calibration.rs"]
 mod sprint4_v1_1_calibration;
+
+#[path = "compiler/multi_vendor_targets.rs"]
+mod multi_vendor_targets;

@@ -316,7 +316,11 @@ impl TranslationRule for CzToCxRule {
             PhysicalQubitId(op.qubits()[1].0 as u32),
         ];
         check_operation_legality_with_exprs(target, "cz", &phys, op.parameters()).is_err()
-            && target.is_operation_supported("cx")
+            && (target.is_operation_supported("cx")
+                || target.is_operation_supported("iswap")
+                || target.is_operation_supported("rxx")
+                || target.is_operation_supported("rzz")
+                || target.is_operation_supported("ecr"))
     }
 
     fn decompose(
@@ -739,7 +743,10 @@ impl TranslationRule for CpToCxRule {
             && !target.is_operation_supported("cp")
             && (target.is_operation_supported("rzz")
                 || target.is_operation_supported("cx")
-                || target.is_operation_supported("cz"))
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("iswap")
+                || target.is_operation_supported("rxx")
+                || target.is_operation_supported("ecr"))
     }
 
     fn decompose(
@@ -811,7 +818,10 @@ impl TranslationRule for CrzToCxRule {
             && !target.is_operation_supported("crz")
             && (target.is_operation_supported("rzz")
                 || target.is_operation_supported("cx")
-                || target.is_operation_supported("cz"))
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("iswap")
+                || target.is_operation_supported("rxx")
+                || target.is_operation_supported("ecr"))
     }
 
     fn decompose(
@@ -876,7 +886,11 @@ impl TranslationRule for RzzToCxRule {
             && op.qubits().len() == 2
             && op.parameters().len() == 1
             && !target.is_operation_supported("rzz")
-            && (target.is_operation_supported("cx") || target.is_operation_supported("cz"))
+            && !target.is_operation_supported("rxx")
+            && (target.is_operation_supported("cx")
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("iswap")
+                || target.is_operation_supported("ecr"))
     }
 
     fn decompose(
@@ -967,6 +981,515 @@ impl TranslationRule for RzzFoldRule {
     }
 }
 
+/// Decomposes `iSWAP(0, 1)` into `CX` gates matching Qiskit's exact `iSwapGate` definition
+/// (`global_phase_delta = 0.0`):
+/// `S(0); S(1); H(0); CX(0, 1); CX(1, 0); H(1)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IswapToCxRule;
+
+impl TranslationRule for IswapToCxRule {
+    fn name(&self) -> &'static str {
+        "iswap_to_cx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "iswap"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("iswap")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("iswap")
+            && (target.is_operation_supported("cx")
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("ecr")
+                || target.is_operation_supported("rxx")
+                || target.is_operation_supported("rzz"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let a = op.qubits()[0];
+        let b = op.qubits()[1];
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("s", vec![a], vec![]),
+                Operation::custom_gate("s", vec![b], vec![]),
+                Operation::custom_gate("h", vec![a], vec![]),
+                Operation::custom_gate("cx", vec![a, b], vec![]),
+                Operation::custom_gate("cx", vec![b, a], vec![]),
+                Operation::custom_gate("h", vec![b], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Decomposes `iSWAP^†(a, b)` into `Z(a); Z(b); iSWAP(a, b)` (`global_phase_delta = 0.0`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IswapDgToIswapRule;
+
+impl TranslationRule for IswapDgToIswapRule {
+    fn name(&self) -> &'static str {
+        "iswap_dg_to_iswap"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "iswap_dg"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("iswap_dg")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("iswap_dg")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let a = op.qubits()[0];
+        let b = op.qubits()[1];
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("z", vec![a], vec![]),
+                Operation::custom_gate("z", vec![b], vec![]),
+                Operation::custom_gate("iswap", vec![a, b], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Decomposes `CX(c, t)` into 2 `iSWAP` gates with exact `global_phase_delta = +π/4`:
+/// `RZ(-π/2)_c; RX(π/2)_t; RZ(π/2)_t; iSWAP(c, t); RX(π/2)_c; iSWAP(c, t); RZ(π/2)_t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CxToIswapRule;
+
+impl TranslationRule for CxToIswapRule {
+    fn name(&self) -> &'static str {
+        "cx_to_iswap"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "cx"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("cx")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("cx")
+            && !target.is_operation_supported("cz")
+            && !target.is_operation_supported("rzz")
+            && !target.is_operation_supported("rxx")
+            && !target.is_operation_supported("ecr")
+            && target.is_operation_supported("iswap")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        let hpi = std::f64::consts::FRAC_PI_2;
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("rz", vec![c], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("rx", vec![t], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("rz", vec![t], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("iswap", vec![c, t], vec![]),
+                Operation::custom_gate("rx", vec![c], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("iswap", vec![c, t], vec![]),
+                Operation::custom_gate("rz", vec![t], vec![ParameterExpr::Constant(hpi)]),
+            ],
+            global_phase_delta: std::f64::consts::FRAC_PI_4,
+        })
+    }
+}
+
+/// Decomposes `RXX(θ)(a, b)` into `H(a); H(b); CX(a, b); RZ(θ)(b); CX(a, b); H(a); H(b)`
+/// (`global_phase_delta = 0.0`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RxxToCxRule;
+
+impl TranslationRule for RxxToCxRule {
+    fn name(&self) -> &'static str {
+        "rxx_to_cx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "rxx"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("rxx")
+            && op.qubits().len() == 2
+            && op.parameters().len() == 1
+            && !target.is_operation_supported("rxx")
+            && (target.is_operation_supported("cx")
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("rzz")
+                || target.is_operation_supported("iswap")
+                || target.is_operation_supported("ecr"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let a = op.qubits()[0];
+        let b = op.qubits()[1];
+        let theta = op.parameters()[0].clone();
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("h", vec![a], vec![]),
+                Operation::custom_gate("h", vec![b], vec![]),
+                Operation::custom_gate("cx", vec![a, b], vec![]),
+                Operation::custom_gate("rz", vec![b], vec![theta]),
+                Operation::custom_gate("cx", vec![a, b], vec![]),
+                Operation::custom_gate("h", vec![a], vec![]),
+                Operation::custom_gate("h", vec![b], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Decomposes `RZZ(θ)(a, b)` into `H(a); H(b); RXX(θ)(a, b); H(a); H(b)`
+/// (`global_phase_delta = 0.0`) on targets with native `rxx` and no `rzz`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RzzToRxxRule;
+
+impl TranslationRule for RzzToRxxRule {
+    fn name(&self) -> &'static str {
+        "rzz_to_rxx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "rzz"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("rzz")
+            && op.qubits().len() == 2
+            && op.parameters().len() == 1
+            && !target.is_operation_supported("rzz")
+            && target.is_operation_supported("rxx")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let a = op.qubits()[0];
+        let b = op.qubits()[1];
+        let theta = op.parameters()[0].clone();
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("h", vec![a], vec![]),
+                Operation::custom_gate("h", vec![b], vec![]),
+                Operation::custom_gate("rxx", vec![a, b], vec![theta]),
+                Operation::custom_gate("h", vec![a], vec![]),
+                Operation::custom_gate("h", vec![b], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Decomposes `CX(c, t)` into a single `RZZ(π/2)` gate on standalone `RZZ`-only targets
+/// (e.g., trapped-ion `ion_rzz`) with exact `global_phase_delta = -π/4`:
+/// `H(t); RZ(-π/2)_c; RZ(-π/2)_t; RZZ(π/2)_{c, t}; H(t)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CxToRzzRule;
+
+impl TranslationRule for CxToRzzRule {
+    fn name(&self) -> &'static str {
+        "cx_to_rzz"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "cx"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("cx")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("cx")
+            && !target.is_operation_supported("cz")
+            && target.is_operation_supported("rzz")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        let hpi = std::f64::consts::FRAC_PI_2;
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("h", vec![t], vec![]),
+                Operation::custom_gate("rz", vec![c], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("rz", vec![t], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("rzz", vec![c, t], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("h", vec![t], vec![]),
+            ],
+            global_phase_delta: -std::f64::consts::FRAC_PI_4,
+        })
+    }
+}
+
+/// Decomposes `CX(c, t)` into a single `RXX(π/2)` Mølmer–Sørensen entangler
+/// (`global_phase_delta = -π/4`):
+/// `RY(π/2)_c; RXX(π/2)_{c, t}; RX(-π/2)_c; RY(-π/2)_c; RX(-π/2)_t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CxToRxxRule;
+
+impl TranslationRule for CxToRxxRule {
+    fn name(&self) -> &'static str {
+        "cx_to_rxx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "cx"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("cx")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("cx")
+            && !target.is_operation_supported("cz")
+            && !target.is_operation_supported("rzz")
+            && !target.is_operation_supported("ecr")
+            && target.is_operation_supported("rxx")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        let hpi = std::f64::consts::FRAC_PI_2;
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("ry", vec![c], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("rxx", vec![c, t], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("rx", vec![c], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("ry", vec![c], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("rx", vec![t], vec![ParameterExpr::Constant(-hpi)]),
+            ],
+            global_phase_delta: -std::f64::consts::FRAC_PI_4,
+        })
+    }
+}
+
+/// Decomposes IBM `ECR(c, t)` into `S(c); RX(π/2)_t; CX(c, t); X(c)` (`global_phase_delta = 0.0`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcrToCxRule;
+
+impl TranslationRule for EcrToCxRule {
+    fn name(&self) -> &'static str {
+        "ecr_to_cx"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "ecr"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("ecr")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("ecr")
+            && (target.is_operation_supported("cx")
+                || target.is_operation_supported("cz")
+                || target.is_operation_supported("rzz")
+                || target.is_operation_supported("rxx")
+                || target.is_operation_supported("iswap"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("s", vec![c], vec![]),
+                Operation::custom_gate(
+                    "rx",
+                    vec![t],
+                    vec![ParameterExpr::Constant(std::f64::consts::FRAC_PI_2)],
+                ),
+                Operation::custom_gate("cx", vec![c, t], vec![]),
+                Operation::custom_gate("x", vec![c], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Decomposes `CX(c, t)` into a single IBM `ECR(c, t)` gate (`global_phase_delta = 0.0`):
+/// `RX(-π/2)_t; Sdg(c); ECR(c, t); X(c)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CxToEcrRule;
+
+impl TranslationRule for CxToEcrRule {
+    fn name(&self) -> &'static str {
+        "cx_to_ecr"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "cx"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("cx")
+            && op.qubits().len() == 2
+            && !target.is_operation_supported("cx")
+            && !target.is_operation_supported("cz")
+            && !target.is_operation_supported("rzz")
+            && target.is_operation_supported("ecr")
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate(
+                    "rx",
+                    vec![t],
+                    vec![ParameterExpr::Constant(-std::f64::consts::FRAC_PI_2)],
+                ),
+                Operation::custom_gate("sdg", vec![c], vec![]),
+                Operation::custom_gate("ecr", vec![c, t], vec![]),
+                Operation::custom_gate("x", vec![c], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
+/// Reverses a directed `ECR(u, v)` gate onto the legal physical edge `ECR(v, u)`
+/// (`global_phase_delta = 0.0`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EcrDirectionCorrectionRule;
+
+impl TranslationRule for EcrDirectionCorrectionRule {
+    fn name(&self) -> &'static str {
+        "ecr_direction_reversal"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "ecr"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        if !op.name().eq_ignore_ascii_case("ecr") || op.qubits().len() != 2 {
+            return false;
+        }
+        let u = PhysicalQubitId(op.qubits()[0].0 as u32);
+        let v = PhysicalQubitId(op.qubits()[1].0 as u32);
+        target.is_operation_supported("ecr")
+            && !target.is_valid_operand_tuple("ecr", &[u, v])
+            && target.is_valid_operand_tuple("ecr", &[v, u])
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        _target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let u = op.qubits()[0];
+        let v = op.qubits()[1];
+        let hpi = std::f64::consts::FRAC_PI_2;
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations: vec![
+                Operation::custom_gate("s", vec![u], vec![]),
+                Operation::custom_gate("rx", vec![v], vec![ParameterExpr::Constant(hpi)]),
+                Operation::custom_gate("h", vec![u], vec![]),
+                Operation::custom_gate("h", vec![v], vec![]),
+                Operation::custom_gate("sdg", vec![v], vec![]),
+                Operation::custom_gate("rx", vec![u], vec![ParameterExpr::Constant(-hpi)]),
+                Operation::custom_gate("ecr", vec![v, u], vec![]),
+                Operation::custom_gate("x", vec![v], vec![]),
+                Operation::custom_gate("h", vec![u], vec![]),
+                Operation::custom_gate("h", vec![v], vec![]),
+                Operation::custom_gate("x", vec![u], vec![]),
+            ],
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
 /// Registry of verified basis translation and decomposition rules.
 pub struct TranslationRuleRegistry {
     rules: Vec<Box<dyn TranslationRule>>,
@@ -992,7 +1515,17 @@ impl TranslationRuleRegistry {
         reg.register(Box::new(CxToCzRule));
         reg.register(Box::new(CzToCxRule));
         reg.register(Box::new(RzzFoldRule));
+        reg.register(Box::new(RzzToRxxRule));
         reg.register(Box::new(RzzToCxRule));
+        reg.register(Box::new(CxToRzzRule));
+        reg.register(Box::new(RxxToCxRule));
+        reg.register(Box::new(CxToRxxRule));
+        reg.register(Box::new(IswapDgToIswapRule));
+        reg.register(Box::new(IswapToCxRule));
+        reg.register(Box::new(CxToIswapRule));
+        reg.register(Box::new(EcrToCxRule));
+        reg.register(Box::new(CxToEcrRule));
+        reg.register(Box::new(EcrDirectionCorrectionRule));
         reg.register(Box::new(CpToCxRule));
         reg.register(Box::new(CrzToCxRule));
         reg.register(Box::new(ToffoliToCxRule));

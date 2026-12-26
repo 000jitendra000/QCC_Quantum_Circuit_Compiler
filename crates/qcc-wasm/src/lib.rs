@@ -27,9 +27,11 @@ use qcc::gate_signature::ParameterDomain;
 use qcc::ir::wire::QubitId;
 use qcc::optimizer::{CircuitMetrics, OptimizationLevel};
 use qcc::target::{
-    grid_target, heavy_hex_127, heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156,
-    heavy_hex_156_fractional, heavy_hex_27, heavy_hex_65, heron_line_5_fractional,
-    OperationConnectivity, PhysicalQubitId, Target, TargetBuilder, TargetOperationBuilder,
+    google_grid_cz, google_grid_iswap, grid_target, heavy_hex_127, heavy_hex_127_ecr,
+    heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156, heavy_hex_156_fractional, heavy_hex_27,
+    heavy_hex_27_ecr, heavy_hex_65, heron_line_5_fractional, neutral_atom_kings_grid,
+    trapped_ion_rxx, trapped_ion_rzz, OperationConnectivity, PhysicalQubitId, Target,
+    TargetBuilder, TargetOperationBuilder,
 };
 use serde::Serialize;
 
@@ -181,6 +183,45 @@ fn resolve_target(spec: &str) -> Result<Target, String> {
         "heavy_hex_156" | "heavy-hex-156" => Ok(heavy_hex_156()),
         "heavy_hex_156_fractional" | "heavy-hex-156-fractional" => Ok(heavy_hex_156_fractional()),
         "heron_line_5_fractional" | "heron-line-5-fractional" => Ok(heron_line_5_fractional()),
+        "heavy_hex_27_ecr" | "heavy-hex-27-ecr" => Ok(heavy_hex_27_ecr()),
+        "heavy_hex_127_ecr" | "heavy-hex-127-ecr" => Ok(heavy_hex_127_ecr()),
+        s if s.starts_with("google_grid_cz:")
+            || s.starts_with("google_grid_iswap:")
+            || s.starts_with("neutral_atom_kings:") =>
+        {
+            let (prefix, dims) = s.split_once(':').expect("prefix matched");
+            let mut parts = dims.split('x');
+            let rows: usize = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("invalid rows in '{spec}'"))?;
+            let cols: usize = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("invalid cols in '{spec}'"))?;
+            if parts.next().is_some() {
+                return Err(format!(
+                    "invalid preset '{spec}'; expected {prefix}:<R>x<C>"
+                ));
+            }
+            match prefix {
+                "google_grid_cz" => google_grid_cz(rows, cols),
+                "google_grid_iswap" => google_grid_iswap(rows, cols),
+                _ => neutral_atom_kings_grid(rows, cols),
+            }
+            .map_err(|e| format!("invalid target '{spec}': {e}"))
+        }
+        s if s.starts_with("ion_rxx:") || s.starts_with("ion_rzz:") => {
+            let (prefix, n_str) = s.split_once(':').expect("prefix matched");
+            let n: usize = n_str
+                .parse()
+                .map_err(|_| format!("invalid qubit count in '{spec}'"))?;
+            match prefix {
+                "ion_rxx" => trapped_ion_rxx(n),
+                _ => trapped_ion_rzz(n),
+            }
+            .map_err(|e| format!("invalid target '{spec}': {e}"))
+        }
         s if s.starts_with("linear:") => {
             let n: usize = s["linear:".len()..]
                 .parse()
