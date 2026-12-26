@@ -43,6 +43,21 @@ cx q[3], q[2];
 h q[3];
 "#;
 
+const TELEPORT_QASM: &str = r#"OPENQASM 3.0;
+include "stdgates.inc";
+qubit[3] q;
+bit[2] c;
+h q[0];
+h q[1];
+cx q[1], q[2];
+cx q[0], q[1];
+h q[0];
+c[0] = measure q[0];
+c[1] = measure q[1];
+if (c[1] == true) { x q[2]; }
+if (c[0] == true) { z q[2]; }
+"#;
+
 #[test]
 fn version_and_presets_contract() {
     assert_eq!(qcc_wasm_version(), env!("CARGO_PKG_VERSION"));
@@ -54,14 +69,77 @@ fn version_and_presets_contract() {
         "linear:5",
         "ring:5",
         "grid:2x2",
+        "grid:3x3",
         "heavy_hex_27",
+        "heavy_hex_65",
+        "heavy_hex_127",
+        "heavy_hex_133",
+        "heavy_hex_133_fractional",
+        "heavy_hex_156",
+        "heavy_hex_156_fractional",
         "heron_line_5_fractional",
+        "heavy_hex_27_ecr",
+        "heavy_hex_127_ecr",
+        "google_grid_cz:3x3",
+        "google_grid_iswap:3x3",
+        "ion_rxx:5",
+        "ion_rzz:5",
+        "neutral_atom_kings:3x3",
     ] {
         assert!(
             presets.iter().any(|p| p.as_str() == Some(required)),
             "missing preset {required}"
         );
     }
+}
+
+#[test]
+fn compile_multivendor_two_q_counts_exact() {
+    for (target, expected_field) in [
+        ("google_grid_iswap:3x3", "iswap_count"),
+        ("ion_rxx:5", "rxx_count"),
+        ("heavy_hex_27_ecr", "ecr_count"),
+        ("google_grid_cz:3x3", "cz_count"),
+        ("ion_rzz:5", "rzz_count"),
+        ("neutral_atom_kings:3x3", "cz_count"),
+        ("linear:5", "cx_count"),
+    ] {
+        let j = compile_qasm_json(QFT4_QASM, target, 2);
+        let v: Value = serde_json::from_str(&j).expect("valid JSON");
+        assert_eq!(v["ok"], true, "failed on {target}: {j}");
+        assert_eq!(v["legal"], true, "illegal on {target}: {j}");
+
+        let cx = v["cx_count"].as_u64().expect("cx_count");
+        let cz = v["cz_count"].as_u64().expect("cz_count");
+        let rzz = v["rzz_count"].as_u64().expect("rzz_count");
+        let iswap = v["iswap_count"].as_u64().expect("iswap_count");
+        let rxx = v["rxx_count"].as_u64().expect("rxx_count");
+        let ecr = v["ecr_count"].as_u64().expect("ecr_count");
+        let two_q = v["two_q_count"].as_u64().expect("two_q_count");
+
+        assert_eq!(
+            two_q,
+            cx + cz + rzz + iswap + rxx + ecr,
+            "two_q_count mismatch on {target}: {j}"
+        );
+        assert!(
+            v[expected_field].as_u64().unwrap() >= 1,
+            "expected {expected_field} >= 1 on {target}: {j}"
+        );
+    }
+}
+
+#[test]
+fn compile_dynamic_teleportation_succeeds() {
+    let j = compile_qasm_json(TELEPORT_QASM, "linear:5", 2);
+    let v: Value = serde_json::from_str(&j).expect("valid JSON");
+    assert_eq!(v["ok"], true, "teleport compilation failed: {j}");
+    assert_eq!(v["legal"], true, "teleport output illegal: {j}");
+    let qasm = v["qasm"].as_str().expect("qasm string");
+    assert!(qasm.contains("OPENQASM 3.0"), "missing header: {qasm}");
+    assert!(qasm.contains("if "), "missing dynamic branch: {qasm}");
+    assert!(v["initial_layout"].as_array().unwrap().len() >= 3);
+    assert!(v["final_layout"].as_array().unwrap().len() >= 3);
 }
 
 #[test]

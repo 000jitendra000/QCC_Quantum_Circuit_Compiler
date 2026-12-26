@@ -48,6 +48,14 @@ pub struct EmitterOptions {
     pub allow_custom_gates: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GatePreambles {
+    rzz: bool,
+    iswap: bool,
+    rxx: bool,
+    ecr: bool,
+}
+
 /// Deterministic OpenQASM 3 exporter.
 #[derive(Clone, Debug, Default)]
 pub struct OpenQasmEmitter {
@@ -121,10 +129,10 @@ impl OpenQasmEmitter {
         // 4. Deterministic topological traversal order
         let order = circuit.graph.deterministic_topological_order()?;
 
-        // 5. Scan for standard gate usage and optional `rzz` preamble definition (recursively)
+        // 5. Scan for standard gate usage and optional native 2Q preamble definitions (recursively)
         let mut has_gates = false;
-        let mut has_rzz = false;
-        Self::scan_gate_usage(circuit, &order, &mut has_gates, &mut has_rzz);
+        let mut preambles = GatePreambles::default();
+        Self::scan_gate_usage(circuit, &order, &mut has_gates, &mut preambles);
 
         let emit_stdgates = match self.options.include_stdgates {
             Some(explicit) => explicit,
@@ -138,13 +146,46 @@ impl OpenQasmEmitter {
         if emit_stdgates {
             out.push_str("include \"stdgates.inc\";\n");
         }
-        if has_rzz {
+        if preambles.rzz {
             // Pinned Qiskit stdgates.inc defines `rx` but omits `rzz`; emit the exact
             // OpenQASM 3 gate definition matching exp(-i * theta/2 * Z ⊗ Z) (ADR-0009).
             out.push_str("\ngate rzz(theta) a, b {\n");
             out.push_str("  cx a, b;\n");
             out.push_str("  rz(theta) b;\n");
             out.push_str("  cx a, b;\n");
+            out.push_str("}\n");
+        }
+        if preambles.iswap {
+            // Exact self-contained OpenQASM 3 definition matching Qiskit `iSwapGate`.
+            out.push_str("\ngate iswap a, b {\n");
+            out.push_str("  s a;\n");
+            out.push_str("  s b;\n");
+            out.push_str("  h a;\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("  cx b, a;\n");
+            out.push_str("  h b;\n");
+            out.push_str("}\n");
+        }
+        if preambles.rxx {
+            // Exact self-contained OpenQASM 3 definition matching exp(-i * theta/2 * X ⊗ X).
+            out.push_str("\ngate rxx(theta) a, b {\n");
+            out.push_str("  h a;\n");
+            out.push_str("  h b;\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("  rz(theta) b;\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("  h a;\n");
+            out.push_str("  h b;\n");
+            out.push_str("}\n");
+        }
+        if preambles.ecr {
+            // Exact self-contained OpenQASM 3 definition matching Qiskit `ECRGate` (strict phase).
+            out.push_str("\ngate ecr a, b {\n");
+            out.push_str("  gphase(-pi/4);\n");
+            out.push_str("  s a;\n");
+            out.push_str("  sx b;\n");
+            out.push_str("  cx a, b;\n");
+            out.push_str("  x a;\n");
             out.push_str("}\n");
         }
         out.push('\n');
@@ -205,7 +246,7 @@ impl OpenQasmEmitter {
         circuit: &Circuit,
         order: &[OperationId],
         has_gates: &mut bool,
-        has_rzz: &mut bool,
+        preambles: &mut GatePreambles,
     ) {
         for &op_id in order {
             if let Some(node) = circuit.graph.get_node(op_id) {
@@ -213,13 +254,19 @@ impl OpenQasmEmitter {
                     Operation::Gate { gate_name, .. } => {
                         *has_gates = true;
                         if gate_name.eq_ignore_ascii_case("rzz") {
-                            *has_rzz = true;
+                            preambles.rzz = true;
+                        } else if gate_name.eq_ignore_ascii_case("iswap") {
+                            preambles.iswap = true;
+                        } else if gate_name.eq_ignore_ascii_case("rxx") {
+                            preambles.rxx = true;
+                        } else if gate_name.eq_ignore_ascii_case("ecr") {
+                            preambles.ecr = true;
                         }
                     }
                     Operation::ControlFlow { op, .. } => {
                         for body in op.immediate_bodies() {
                             if let Ok(sub_order) = body.graph.deterministic_topological_order() {
-                                Self::scan_gate_usage(body, &sub_order, has_gates, has_rzz);
+                                Self::scan_gate_usage(body, &sub_order, has_gates, preambles);
                             }
                         }
                     }
@@ -496,8 +543,8 @@ impl OpenQasmEmitter {
             "rx" | "ry" | "rz" | "p" | "u1" => (1, 1),
             "u2" => (1, 2),
             "u" | "u3" => (1, 3),
-            "cx" | "cz" | "swap" | "cy" | "ch" => (2, 0),
-            "cp" | "crx" | "cry" | "crz" | "rzz" => (2, 1),
+            "cx" | "cz" | "swap" | "cy" | "ch" | "iswap" | "ecr" => (2, 0),
+            "cp" | "crx" | "cry" | "crz" | "rzz" | "rxx" => (2, 1),
             "ccx" | "cswap" => (3, 0),
             _ => {
                 if allow_custom {

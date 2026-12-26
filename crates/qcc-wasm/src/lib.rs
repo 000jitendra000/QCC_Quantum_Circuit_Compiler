@@ -30,8 +30,8 @@ use qcc::target::{
     google_grid_cz, google_grid_iswap, grid_target, heavy_hex_127, heavy_hex_127_ecr,
     heavy_hex_133, heavy_hex_133_fractional, heavy_hex_156, heavy_hex_156_fractional, heavy_hex_27,
     heavy_hex_27_ecr, heavy_hex_65, heron_line_5_fractional, neutral_atom_kings_grid,
-    trapped_ion_rxx, trapped_ion_rzz, OperationConnectivity, PhysicalQubitId, Target,
-    TargetBuilder, TargetOperationBuilder,
+    trapped_ion_rxx, trapped_ion_rzz, DynamicCapabilities, OperationConnectivity, PhysicalQubitId,
+    Target, TargetBuilder, TargetOperationBuilder,
 };
 use serde::Serialize;
 
@@ -48,6 +48,13 @@ const PRESET_NAMES: &[&str] = &[
     "heavy_hex_156",
     "heavy_hex_156_fractional",
     "heron_line_5_fractional",
+    "heavy_hex_27_ecr",
+    "heavy_hex_127_ecr",
+    "google_grid_cz:3x3",
+    "google_grid_iswap:3x3",
+    "ion_rxx:5",
+    "ion_rzz:5",
+    "neutral_atom_kings:3x3",
 ];
 
 #[derive(Serialize)]
@@ -77,6 +84,9 @@ struct CompileResponse {
     cx_count: usize,
     cz_count: usize,
     rzz_count: usize,
+    iswap_count: usize,
+    rxx_count: usize,
+    ecr_count: usize,
     depth: usize,
     swaps: usize,
     legal: bool,
@@ -304,6 +314,11 @@ pub fn compile_qasm_json(qasm: &str, target_preset: &str, opt_level: u8) -> Stri
         Ok(c) => c,
         Err(e) => return err_json(e),
     };
+    let target = if circuit.contains_control_flow() && target.dynamic_capabilities().is_none() {
+        target.with_dynamic_capabilities(DynamicCapabilities::all_enabled())
+    } else {
+        target
+    };
 
     let mut cfg = CompilerConfig::for_level(level);
     cfg.verification.enabled = false;
@@ -336,6 +351,10 @@ pub fn compile_qasm_json(qasm: &str, target_preset: &str, opt_level: u8) -> Stri
     let cx_count = *metrics.gate_histogram.get("cx").unwrap_or(&0);
     let cz_count = *metrics.gate_histogram.get("cz").unwrap_or(&0);
     let rzz_count = *metrics.gate_histogram.get("rzz").unwrap_or(&0);
+    let iswap_count = *metrics.gate_histogram.get("iswap").unwrap_or(&0);
+    let rxx_count = *metrics.gate_histogram.get("rxx").unwrap_or(&0);
+    let ecr_count = *metrics.gate_histogram.get("ecr").unwrap_or(&0);
+    let two_q_count = cx_count + cz_count + rzz_count + iswap_count + rxx_count + ecr_count;
 
     let resp = CompileResponse {
         ok: true,
@@ -346,10 +365,13 @@ pub fn compile_qasm_json(qasm: &str, target_preset: &str, opt_level: u8) -> Stri
         initial_layout,
         final_layout,
         gate_count: metrics.gate_count,
-        two_q_count: cx_count + cz_count + rzz_count,
+        two_q_count,
         cx_count,
         cz_count,
         rzz_count,
+        iswap_count,
+        rxx_count,
+        ecr_count,
         depth: metrics.circuit_depth,
         swaps: result.report.metrics.router_swaps_inserted,
         legal: result.report.legality.is_legal,
