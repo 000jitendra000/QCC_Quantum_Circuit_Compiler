@@ -588,6 +588,17 @@ pub(crate) struct PassScratch {
     front_pairs: Vec<(usize, usize)>,
     /// Reusable per-physical-qubit front-layer degree scratch for zero-alloc hub detection.
     front_deg: Vec<u16>,
+    // Reusable incident-list scratch for O(deg(u) + deg(v)) incremental front/lookahead scoring.
+    front_head: Vec<u32>,
+    front_next: Vec<u32>,
+    front_other: Vec<usize>,
+    front_edge_dist: Vec<usize>,
+    front_touched: Vec<usize>,
+    la_head: Vec<u32>,
+    la_next: Vec<u32>,
+    la_other: Vec<usize>,
+    la_edge_dist: Vec<usize>,
+    la_touched: Vec<usize>,
     // Epoch-stamped candidate deduplication
     cand_epoch: Vec<u32>,
     cand_list: Vec<(usize, usize)>,
@@ -615,6 +626,16 @@ impl PassScratch {
             lookahead_pairs: Vec::with_capacity(32),
             front_pairs: Vec::with_capacity(64),
             front_deg: vec![0; num_physical],
+            front_head: vec![u32::MAX; num_physical],
+            front_next: Vec::with_capacity(256),
+            front_other: Vec::with_capacity(256),
+            front_edge_dist: Vec::with_capacity(256),
+            front_touched: Vec::with_capacity(num_physical),
+            la_head: vec![u32::MAX; num_physical],
+            la_next: Vec::with_capacity(128),
+            la_other: Vec::with_capacity(128),
+            la_edge_dist: Vec::with_capacity(128),
+            la_touched: Vec::with_capacity(num_physical),
             cand_epoch: vec![0; num_edges],
             cand_list: Vec::with_capacity(32),
         }
@@ -970,16 +991,22 @@ pub(crate) fn fast_route_single_pass_with_scratch(
             });
         }
 
-        // Guaranteed-progress release escape when fidelity-weighted SABRE stagnates across a hot cut.
-        let escape_cand = if let Some(fmat) = fidelity_distances {
-            if stagnant_swaps >= num_physical.min(12) && !scratch.front_pairs.is_empty() {
-                let target_pair = scratch
-                    .front_pairs
-                    .iter()
-                    .copied()
-                    .min_by_key(|&(p1, p2)| (cache.distance_or_penalty(p1, p2), p1, p2))
-                    .expect("front_pairs non-empty");
-                let cur_d = cache.distance_or_penalty(target_pair.0, target_pair.1);
+        // Guaranteed-progress release escape when SABRE stagnates across a hot cut
+        // (prevents livelock on wide commuting layers at O0/O1 and in max-fidelity mode).
+        let escape_threshold = if fidelity_distances.is_some() {
+            num_physical.min(12)
+        } else {
+            num_physical.min(20)
+        };
+        let escape_cand = if stagnant_swaps >= escape_threshold && !scratch.front_pairs.is_empty() {
+            let target_pair = scratch
+                .front_pairs
+                .iter()
+                .copied()
+                .min_by_key(|&(p1, p2)| (cache.distance_or_penalty(p1, p2), p1, p2))
+                .expect("front_pairs non-empty");
+            let cur_d = cache.distance_or_penalty(target_pair.0, target_pair.1);
+            if let Some(fmat) = fidelity_distances {
                 let mut best_esc: Option<(usize, f64, usize, usize)> = None;
                 for &(u, v) in &scratch.cand_list {
                     let mp1 = apply_virtual_swap(target_pair.0, u, v);
@@ -1009,7 +1036,27 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                     )
                 })
             } else {
-                None
+                let mut best_esc: Option<(usize, usize, usize)> = None;
+                for &(u, v) in &scratch.cand_list {
+                    let mp1 = apply_virtual_swap(target_pair.0, u, v);
+                    let mp2 = apply_virtual_swap(target_pair.1, u, v);
+                    let nd = cache.distance_or_penalty(mp1, mp2);
+                    if nd < cur_d {
+                        let better = match best_esc {
+                            None => true,
+                            Some((bd, bu, bv)) => (nd, u, v) < (bd, bu, bv),
+                        };
+                        if better {
+                            best_esc = Some((nd, u, v));
+                        }
+                    }
+                }
+                best_esc.map(|(_, u, v)| {
+                    CandidateSwap::new(
+                        PhysicalQubitId::new(u as u32),
+                        PhysicalQubitId::new(v as u32),
+                    )
+                })
             }
         } else {
             None
@@ -1066,6 +1113,34 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                 false
             };
 
+            // Precompute exact incident adjacency lists for O(deg(u) + deg(v)) incremental
+            // front-layer and lookahead-layer scoring on non-fidelity SABRE.
+            let need_min_f = depth_aware && scratch.front_pairs.len() >= 12;
+            let (front_base_sum, front_min_d, front_min_cnt, la_base_sum) =
+                if fidelity_distances.is_none() {
+                    let (fb, fm, fc) = build_incident_pairs(
+                        &scratch.front_pairs,
+                        cache,
+                        &mut scratch.front_head,
+                        &mut scratch.front_next,
+                        &mut scratch.front_other,
+                        &mut scratch.front_edge_dist,
+                        &mut scratch.front_touched,
+                    );
+                    let (lb, _, _) = build_incident_pairs(
+                        &scratch.lookahead_pairs,
+                        cache,
+                        &mut scratch.la_head,
+                        &mut scratch.la_next,
+                        &mut scratch.la_other,
+                        &mut scratch.la_edge_dist,
+                        &mut scratch.la_touched,
+                    );
+                    (fb, fm, fc, lb)
+                } else {
+                    (0, usize::MAX, 0, 0)
+                };
+
             let mut best_score: Option<ScoreComponents> = None;
             let mut best_proj_depth = u32::MAX;
             let mut best_hub_align = 0usize;
@@ -1115,17 +1190,20 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                         };
                         (fc, lc, sw_eff)
                     } else {
-                        let mut f_sum = 0usize;
-                        let mut min_f = usize::MAX;
-                        for &(p1, p2) in &scratch.front_pairs {
-                            let mp1 = apply_virtual_swap(p1, u, v);
-                            let mp2 = apply_virtual_swap(p2, u, v);
-                            let d = cache.distance_or_penalty(mp1, mp2);
-                            f_sum += d;
-                            if d < min_f {
-                                min_f = d;
-                            }
-                        }
+                        let (f_sum, min_f) = incremental_pair_sum_and_min(
+                            u,
+                            v,
+                            front_base_sum,
+                            front_min_d,
+                            front_min_cnt,
+                            need_min_f,
+                            &scratch.front_pairs,
+                            cache,
+                            &scratch.front_head,
+                            &scratch.front_next,
+                            &scratch.front_other,
+                            &scratch.front_edge_dist,
+                        );
                         let avg_fc = if scratch.front_pairs.is_empty() {
                             0.0
                         } else {
@@ -1134,21 +1212,29 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                         // On wide commuting/star front layers (>= 12 ready 2Q gates), add a gentle
                         // nearest-gate pull so a hub qubit takes a short local tour instead of
                         // dithering in the chip center while marching every distant leaf inward.
-                        let fc = if depth_aware && scratch.front_pairs.len() >= 12 {
+                        let fc = if need_min_f {
                             avg_fc + 0.12 * (min_f as f64)
                         } else {
                             avg_fc
                         };
 
-                        let mut e_sum = 0usize;
-                        for &(p1, p2) in &scratch.lookahead_pairs {
-                            let mp1 = apply_virtual_swap(p1, u, v);
-                            let mp2 = apply_virtual_swap(p2, u, v);
-                            e_sum += cache.distance_or_penalty(mp1, mp2);
-                        }
                         let lc = if scratch.lookahead_pairs.is_empty() {
                             0.0
                         } else {
+                            let (e_sum, _) = incremental_pair_sum_and_min(
+                                u,
+                                v,
+                                la_base_sum,
+                                usize::MAX,
+                                0,
+                                false,
+                                &scratch.lookahead_pairs,
+                                cache,
+                                &scratch.la_head,
+                                &scratch.la_next,
+                                &scratch.la_other,
+                                &scratch.la_edge_dist,
+                            );
                             e_sum as f64 / lookahead_len
                         };
                         (fc, lc, 0.0)
@@ -1299,6 +1385,160 @@ fn apply_dense_swap(scratch: &mut PassScratch, u: usize, v: usize, decay_delta: 
     }
     scratch.decay[u] += decay_delta;
     scratch.decay[v] += decay_delta;
+}
+
+/// Populates a zero-allocation linked adjacency list over `pairs` indexed by physical qubit,
+/// returning `(base_sum, min_dist, min_count)`.
+fn build_incident_pairs(
+    pairs: &[(usize, usize)],
+    cache: &FastTargetCache,
+    head: &mut [u32],
+    next: &mut Vec<u32>,
+    other: &mut Vec<usize>,
+    edge_dist: &mut Vec<usize>,
+    touched: &mut Vec<usize>,
+) -> (usize, usize, usize) {
+    for &q in touched.iter() {
+        head[q] = u32::MAX;
+    }
+    touched.clear();
+    next.clear();
+    other.clear();
+    edge_dist.clear();
+
+    let mut base_sum = 0usize;
+    let mut min_dist = usize::MAX;
+    let mut min_count = 0usize;
+
+    for &(p1, p2) in pairs {
+        let d = cache.distance_or_penalty(p1, p2);
+        base_sum += d;
+        if d < min_dist {
+            min_dist = d;
+            min_count = 1;
+        } else if d == min_dist {
+            min_count += 1;
+        }
+
+        if head[p1] == u32::MAX {
+            touched.push(p1);
+        }
+        let idx1 = next.len() as u32;
+        next.push(head[p1]);
+        other.push(p2);
+        edge_dist.push(d);
+        head[p1] = idx1;
+
+        if p2 != p1 {
+            if head[p2] == u32::MAX {
+                touched.push(p2);
+            }
+            let idx2 = next.len() as u32;
+            next.push(head[p2]);
+            other.push(p1);
+            edge_dist.push(d);
+            head[p2] = idx2;
+        }
+    }
+
+    (base_sum, min_dist, min_count)
+}
+
+/// Computes the exact post-SWAP distance sum (and optionally exact minimum distance) in
+/// `O(deg(u) + deg(v))` time using the precomputed symmetric undirected distance cache.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn incremental_pair_sum_and_min(
+    u: usize,
+    v: usize,
+    base_sum: usize,
+    global_min: usize,
+    global_min_count: usize,
+    need_min: bool,
+    pairs: &[(usize, usize)],
+    cache: &FastTargetCache,
+    head: &[u32],
+    next: &[u32],
+    other: &[usize],
+    edge_dist: &[usize],
+) -> (usize, usize) {
+    let mut sum = base_sum as isize;
+    let mut inc_min = usize::MAX;
+    let mut inc_at_global_min = 0usize;
+
+    let mut idx = head[u];
+    while idx != u32::MAX {
+        let i = idx as usize;
+        let w = other[i];
+        let old_d = edge_dist[i];
+        if w == u {
+            // Self-loop (u, u) maps to (v, v): distance unchanged.
+        } else if w == v {
+            // Pair (u, v) maps to (v, u): symmetric undirected distance unchanged.
+            if need_min {
+                if old_d == global_min {
+                    inc_at_global_min += 1;
+                }
+                if old_d < inc_min {
+                    inc_min = old_d;
+                }
+            }
+        } else {
+            let new_d = cache.distance_or_penalty(v, w);
+            sum += new_d as isize - old_d as isize;
+            if need_min {
+                if old_d == global_min {
+                    inc_at_global_min += 1;
+                }
+                if new_d < inc_min {
+                    inc_min = new_d;
+                }
+            }
+        }
+        idx = next[i];
+    }
+
+    let mut idx = head[v];
+    while idx != u32::MAX {
+        let i = idx as usize;
+        let w = other[i];
+        if w != v && w != u {
+            let old_d = edge_dist[i];
+            let new_d = cache.distance_or_penalty(u, w);
+            sum += new_d as isize - old_d as isize;
+            if need_min {
+                if old_d == global_min {
+                    inc_at_global_min += 1;
+                }
+                if new_d < inc_min {
+                    inc_min = new_d;
+                }
+            }
+        }
+        idx = next[i];
+    }
+
+    let exact_min = if !need_min {
+        usize::MAX
+    } else if inc_min <= global_min {
+        inc_min
+    } else if inc_at_global_min < global_min_count {
+        global_min
+    } else {
+        // Rare case: all pairs at `global_min` were incident to {u, v} and moved farther.
+        let mut m = usize::MAX;
+        for &(p1, p2) in pairs {
+            let mp1 = apply_virtual_swap(p1, u, v);
+            let mp2 = apply_virtual_swap(p2, u, v);
+            let d = cache.distance_or_penalty(mp1, mp2);
+            if d < m {
+                m = d;
+            }
+        }
+        m
+    };
+
+    (sum as usize, exact_min)
 }
 
 /// Zero-clone lookahead simulation using reusable epoch-stamped `in_deg` scratch buffers.

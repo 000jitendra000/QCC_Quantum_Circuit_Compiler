@@ -1910,11 +1910,7 @@ fn append_batched_op(
                 return Err(PyValueError::new_err("duplicate operand qubit in 'cp'"));
             }
             builder
-                .custom_gate(
-                    "cp",
-                    &[q0, q1],
-                    vec![ParameterExpr::constant(op.params[0])],
-                )
+                .custom_gate("cp", &[q0, q1], vec![ParameterExpr::constant(op.params[0])])
                 .map_err(map_err)?;
         }
         OP_CRZ => {
