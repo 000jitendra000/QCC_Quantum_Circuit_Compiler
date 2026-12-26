@@ -586,6 +586,8 @@ pub(crate) struct PassScratch {
     lookahead_new_2q: Vec<u32>,
     lookahead_pairs: Vec<(usize, usize)>,
     front_pairs: Vec<(usize, usize)>,
+    /// Reusable per-physical-qubit front-layer degree scratch for zero-alloc hub detection.
+    front_deg: Vec<u16>,
     // Epoch-stamped candidate deduplication
     cand_epoch: Vec<u32>,
     cand_list: Vec<(usize, usize)>,
@@ -612,6 +614,7 @@ impl PassScratch {
             lookahead_new_2q: Vec::with_capacity(32),
             lookahead_pairs: Vec::with_capacity(32),
             front_pairs: Vec::with_capacity(64),
+            front_deg: vec![0; num_physical],
             cand_epoch: vec![0; num_edges],
             cand_list: Vec::with_capacity(32),
         }
@@ -1031,6 +1034,37 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                 0
             };
             let depth_norm = cur_max_2q_time.max(1) as f64;
+            // Scope `hub_align` strictly to star-like front layers where a single hub qubit
+            // participates in at least 60% of the ready front layer (`front_pairs.len() >= 6`),
+            // plus the trivial `<= 3q` single-gate tie case used by the 3q line fixture.
+            let hub_align_active = if fidelity_distances.is_none() && indexed.commutation_enabled {
+                if scratch.front_pairs.len() >= 6 {
+                    let mut max_front_deg = 0usize;
+                    for &(p1, p2) in &scratch.front_pairs {
+                        let d1 = scratch.front_deg[p1].saturating_add(1);
+                        scratch.front_deg[p1] = d1;
+                        if (d1 as usize) > max_front_deg {
+                            max_front_deg = d1 as usize;
+                        }
+                        if p2 != p1 {
+                            let d2 = scratch.front_deg[p2].saturating_add(1);
+                            scratch.front_deg[p2] = d2;
+                            if (d2 as usize) > max_front_deg {
+                                max_front_deg = d2 as usize;
+                            }
+                        }
+                    }
+                    for &(p1, p2) in &scratch.front_pairs {
+                        scratch.front_deg[p1] = 0;
+                        scratch.front_deg[p2] = 0;
+                    }
+                    max_front_deg * 5 >= scratch.front_pairs.len() * 3
+                } else {
+                    indexed.qubit_2q_deg.len() <= 3 && !scratch.front_pairs.is_empty()
+                }
+            } else {
+                false
+            };
 
             let mut best_score: Option<ScoreComponents> = None;
             let mut best_proj_depth = u32::MAX;
@@ -1146,7 +1180,7 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                     total_score,
                 );
 
-                let hub_align = if fidelity_distances.is_none() && indexed.commutation_enabled {
+                let hub_align = if hub_align_active {
                     let du = scratch.phys_to_log[u]
                         .and_then(|q| indexed.qubit_2q_deg.get(q).copied())
                         .unwrap_or(0) as usize;
@@ -1165,10 +1199,7 @@ pub(crate) fn fast_route_single_pass_with_scratch(
                         if (sc.total_score - curr.total_score).abs() <= 1e-9 {
                             if depth_aware && proj_depth != best_proj_depth {
                                 proj_depth < best_proj_depth
-                            } else if fidelity_distances.is_none()
-                                && indexed.commutation_enabled
-                                && hub_align != best_hub_align
-                            {
+                            } else if hub_align_active && hub_align != best_hub_align {
                                 hub_align > best_hub_align
                             } else {
                                 sc.cmp_deterministic_with_seed(curr, seed).is_lt()

@@ -8,8 +8,8 @@ use crate::ir::control_flow::{ControlFlowOp, SwitchCaseArm};
 use crate::ir::operation::Operation;
 use crate::ir::parameter::ParameterExpr;
 use crate::quantum::gate_matrix::{
-    kron_2x2, matrix_cx_c0_t1, matrix_cx_c1_t0, matrix_cz, matrix_rzz, matrix_swap, Matrix2x2,
-    Matrix4x4,
+    kron_2x2, matrix_cp, matrix_crz_c0_t1, matrix_crz_c1_t0, matrix_cx_c0_t1, matrix_cx_c1_t0,
+    matrix_cz, matrix_rzz, matrix_swap, Matrix2x2, Matrix4x4,
 };
 use crate::synthesis::templates::matrix::Matrix8x8;
 use crate::target::cost::{CircuitCost, CostModel};
@@ -592,6 +592,16 @@ impl BasisTranslationEngine {
                 return Ok(());
             };
             matrix_rzz(theta)
+        } else if name == "cp" {
+            let Some(theta) = original.parameters().first().and_then(|p| p.as_constant()) else {
+                return Ok(());
+            };
+            matrix_cp(theta)
+        } else if name == "crz" {
+            let Some(theta) = original.parameters().first().and_then(|p| p.as_constant()) else {
+                return Ok(());
+            };
+            matrix_crz_c0_t1(theta)
         } else {
             return Ok(());
         };
@@ -630,6 +640,18 @@ impl BasisTranslationEngine {
                             return Ok(());
                         };
                         matrix_rzz(theta)
+                    } else if sub_name == "cp" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_cp(theta)
+                    } else if sub_name == "crz" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_crz_c0_t1(theta)
                     } else if sub_name == "swap" {
                         matrix_swap()
                     } else {
@@ -646,6 +668,18 @@ impl BasisTranslationEngine {
                             return Ok(());
                         };
                         matrix_rzz(theta)
+                    } else if sub_name == "cp" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_cp(theta)
+                    } else if sub_name == "crz" {
+                        let Some(theta) = sub_op.parameters().first().and_then(|p| p.as_constant())
+                        else {
+                            return Ok(());
+                        };
+                        matrix_crz_c1_t0(theta)
                     } else if sub_name == "swap" {
                         matrix_swap()
                     } else {

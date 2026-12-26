@@ -685,11 +685,24 @@ fn build_internal_trial_specs(
 ) -> Result<Vec<(usize, LayoutMap, SabreRouterConfig)>, RoutingError> {
     let num_logical = circuit.num_qubits();
     let num_physical = cache.num_physical;
-    // Taper high O3 trial counts gently on > 65q targets so 100q–156q stay fast.
-    let eff_trials = if num_logical > 65 {
-        num_trials.min(12)
+    let num_2q = circuit
+        .graph
+        .nodes()
+        .filter(|n| matches!(&n.operation, Operation::Gate { qubits, .. } if qubits.len() == 2))
+        .count();
+    // Taper high O3 trial counts smoothly by 2Q gate count and qubit width while keeping
+    // trials 0..8 identical to O2 for monotonicity.
+    let trial_cap_by_2q = if num_2q > 1200 {
+        8
+    } else if num_2q > 350 {
+        12
     } else {
         num_trials
+    };
+    let eff_trials = if num_logical > 65 {
+        num_trials.min(12).min(trial_cap_by_2q)
+    } else {
+        num_trials.min(trial_cap_by_2q)
     };
     let mut specs = Vec::with_capacity(eff_trials);
     // Trial 0: strict anchor (exact baseline layout & hyperparameters, guarantees monotonicity).

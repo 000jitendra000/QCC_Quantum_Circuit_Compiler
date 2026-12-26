@@ -464,3 +464,260 @@ fn test_b4_skak_config_parity_on_non_vf2_circuit() {
         count_2q(&res_b1.physical_circuit)
     );
 }
+
+fn make_eagle_target(name: &str, n: usize, edges: Vec<(usize, usize)>, directed: bool) -> Target {
+    let mut builder = TargetBuilder::new(name, n);
+    let conn_1q = OperationConnectivity::all_single_qubits(n);
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("rz", 1)
+            .add_parameter_domain(qcc::gate_signature::ParameterDomain::Angle4Pi)
+            .connectivity(conn_1q.clone())
+            .build(),
+    );
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("sx", 1)
+            .connectivity(conn_1q.clone())
+            .build(),
+    );
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("x", 1)
+            .connectivity(conn_1q)
+            .build(),
+    );
+    let phys_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = edges
+        .into_iter()
+        .map(|(u, v)| {
+            (
+                PhysicalQubitId::new(u as u32),
+                PhysicalQubitId::new(v as u32),
+            )
+        })
+        .collect();
+    let conn_2q = if directed {
+        OperationConnectivity::directed_two_qubit(phys_edges)
+    } else {
+        OperationConnectivity::undirected_two_qubit(phys_edges)
+    };
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("cx", 2)
+            .connectivity(conn_2q)
+            .build(),
+    );
+    builder.build().expect("valid eagle target")
+}
+
+fn make_heron_target(name: &str, n: usize, edges: Vec<(usize, usize)>) -> Target {
+    let mut builder = TargetBuilder::new(name, n);
+    let conn_1q = OperationConnectivity::all_single_qubits(n);
+    for g in ["rz", "rx"] {
+        builder = builder.add_operation(
+            TargetOperationBuilder::new(g, 1)
+                .add_parameter_domain(qcc::gate_signature::ParameterDomain::Angle4Pi)
+                .connectivity(conn_1q.clone())
+                .build(),
+        );
+    }
+    for g in ["sx", "x"] {
+        builder = builder.add_operation(
+            TargetOperationBuilder::new(g, 1)
+                .connectivity(conn_1q.clone())
+                .build(),
+        );
+    }
+    let phys_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = edges
+        .into_iter()
+        .map(|(u, v)| {
+            (
+                PhysicalQubitId::new(u as u32),
+                PhysicalQubitId::new(v as u32),
+            )
+        })
+        .collect();
+    let conn_2q = OperationConnectivity::undirected_two_qubit(phys_edges);
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("cz", 2)
+            .connectivity(conn_2q.clone())
+            .build(),
+    );
+    builder = builder.add_operation(
+        TargetOperationBuilder::new("rzz", 2)
+            .add_parameter_domain(qcc::gate_signature::ParameterDomain::heron_rzz())
+            .connectivity(conn_2q)
+            .build(),
+    );
+    builder.build().expect("valid heron target")
+}
+
+fn assert_compiled_equiv_levels(label: &str, circuit: &Circuit, target: &Target) {
+    let checker = LayoutEquivalenceChecker::default().with_tolerances(VerificationTolerances {
+        state_tolerance: 1e-9,
+        matrix_tolerance: 1e-9,
+        phase_tolerance: 1e-9,
+        ..VerificationTolerances::default()
+    });
+    for level in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+    ] {
+        let cfg = CompilerConfig::for_level(level);
+        let res = CompilerPipeline::new(cfg)
+            .compile(circuit, target)
+            .unwrap_or_else(|e| panic!("{label} [{level:?}]: compile failed: {e}"));
+        assert!(
+            res.legality_report.is_valid(),
+            "{label} [{level:?}]: target legality violations: {}",
+            res.legality_report.summary()
+        );
+        for node in res.physical_circuit.graph.nodes() {
+            let nm = node.operation.name();
+            assert!(
+                target.is_operation_supported(nm),
+                "{label} [{level:?}]: non-native gate '{nm}' leaked past Stage 4"
+            );
+        }
+        let verdict = checker
+            .check_layout_equivalence(circuit, &res.physical_circuit, &res.layout)
+            .unwrap_or_else(|e| panic!("{label} [{level:?}]: equivalence check error: {e}"));
+        assert!(
+            verdict.is_equivalent,
+            "{label} [{level:?}]: NOT equivalent (max_diff={:.3e})",
+            verdict.max_amplitude_difference
+        );
+    }
+}
+
+#[test]
+fn test_atomic_cp_6q_qft_eagle_linear_and_grid_o0_o2_o3() {
+    let mut c = Circuit::new("qft_6q_cp");
+    c.add_quantum_register("q", 6).unwrap();
+    for i in 0..6 {
+        c.add_operation(Operation::custom_gate("h", vec![QubitId(i)], vec![]))
+            .unwrap();
+        for j in (i + 1)..6 {
+            let ang = PI / (1usize << (j - i)) as f64;
+            c.add_operation(Operation::custom_gate(
+                "cp",
+                vec![QubitId(j), QubitId(i)],
+                vec![ParameterExpr::constant(ang)],
+            ))
+            .unwrap();
+        }
+    }
+    let linear_edges: Vec<(usize, usize)> = (0..5).map(|i| (i, i + 1)).collect();
+    let grid_edges = vec![(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)];
+    assert_compiled_equiv_levels(
+        "qft6_cp_eagle_linear",
+        &c,
+        &make_eagle_target("eagle_lin6", 6, linear_edges.clone(), false),
+    );
+    assert_compiled_equiv_levels(
+        "qft6_cp_eagle_linear_directed",
+        &c,
+        &make_eagle_target("eagle_lin6_dir", 6, linear_edges, true),
+    );
+    assert_compiled_equiv_levels(
+        "qft6_cp_eagle_grid",
+        &c,
+        &make_eagle_target("eagle_grid2x3", 6, grid_edges, false),
+    );
+}
+
+#[test]
+fn test_atomic_rzz_6q_qaoa_eagle_and_heron_o0_o2_o3() {
+    let mut c = Circuit::new("qaoa_6q_rzz");
+    c.add_quantum_register("q", 6).unwrap();
+    for i in 0..6 {
+        c.add_operation(Operation::custom_gate("h", vec![QubitId(i)], vec![]))
+            .unwrap();
+    }
+    let pairs = [
+        (0, 3),
+        (1, 4),
+        (2, 5),
+        (0, 5),
+        (1, 3),
+        (2, 4),
+        (0, 2),
+        (3, 5),
+    ];
+    for (k, &(u, v)) in pairs.iter().enumerate() {
+        // Include both in-domain and out-of-domain angles for Heron (0, pi/2] folding.
+        let ang = 0.4 + 0.35 * (k as f64);
+        c.add_operation(Operation::custom_gate(
+            "rzz",
+            vec![QubitId(u), QubitId(v)],
+            vec![ParameterExpr::constant(ang)],
+        ))
+        .unwrap();
+    }
+    for i in 0..6 {
+        c.add_operation(Operation::custom_gate(
+            "rx",
+            vec![QubitId(i)],
+            vec![ParameterExpr::constant(0.65)],
+        ))
+        .unwrap();
+    }
+    let linear_edges: Vec<(usize, usize)> = (0..5).map(|i| (i, i + 1)).collect();
+    assert_compiled_equiv_levels(
+        "qaoa6_rzz_eagle_linear",
+        &c,
+        &make_eagle_target("eagle_lin6_rzz", 6, linear_edges.clone(), false),
+    );
+    assert_compiled_equiv_levels(
+        "qaoa6_rzz_heron_linear",
+        &c,
+        &make_heron_target("heron_lin6_rzz", 6, linear_edges),
+    );
+}
+
+#[test]
+fn test_atomic_crz_5q_mixed_eagle_linear_o0_o2_o3() {
+    let mut c = Circuit::new("crz_5q_mixed");
+    c.add_quantum_register("q", 5).unwrap();
+    for i in 0..5 {
+        c.add_operation(Operation::custom_gate("h", vec![QubitId(i)], vec![]))
+            .unwrap();
+    }
+    for &(u, v, ang) in &[
+        (0usize, 4usize, 0.73),
+        (4, 1, -1.12),
+        (1, 3, 2.05),
+        (3, 0, -0.49),
+        (2, 4, 1.37),
+    ] {
+        c.add_operation(Operation::custom_gate(
+            "crz",
+            vec![QubitId(u), QubitId(v)],
+            vec![ParameterExpr::constant(ang)],
+        ))
+        .unwrap();
+    }
+    c.add_operation(Operation::custom_gate("h", vec![QubitId(2)], vec![]))
+        .unwrap();
+    c.add_operation(Operation::custom_gate(
+        "cx",
+        vec![QubitId(2), QubitId(0)],
+        vec![],
+    ))
+    .unwrap();
+    c.add_operation(Operation::custom_gate(
+        "crz",
+        vec![QubitId(0), QubitId(3)],
+        vec![ParameterExpr::constant(0.91)],
+    ))
+    .unwrap();
+
+    let linear_edges: Vec<(usize, usize)> = (0..4).map(|i| (i, i + 1)).collect();
+    assert_compiled_equiv_levels(
+        "crz5_eagle_linear",
+        &c,
+        &make_eagle_target("eagle_lin5_crz", 5, linear_edges.clone(), false),
+    );
+    assert_compiled_equiv_levels(
+        "crz5_eagle_linear_directed",
+        &c,
+        &make_eagle_target("eagle_lin5_crz_dir", 5, linear_edges, true),
+    );
+}

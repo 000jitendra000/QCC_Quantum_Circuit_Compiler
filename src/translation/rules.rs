@@ -709,6 +709,148 @@ impl TranslationRule for SymbolicPhaseRule {
 // Rule Registry
 // ----------------------------------------------------------------------------
 
+/// Decomposes `CP(θ)(c, t)` into native Z-diagonal `RZ`/`RZZ` (or `RZ`/`CX`) gates with exact
+/// global phase delta $+θ/4$.
+///
+/// Matches constant finite angles so the global phase delta is always preserved without silent
+/// phase loss. On targets supporting native `rzz` (e.g., Heron), emits a single `rzz(-θ/2)` gate
+/// (which [`RzzFoldRule`] folds into bounded domains like `(0, π/2]` if needed).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpToCxRule;
+
+impl TranslationRule for CpToCxRule {
+    fn name(&self) -> &'static str {
+        "cp_to_native"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "cp"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("cp")
+            && op.qubits().len() == 2
+            && op.parameters().len() == 1
+            && op.parameters()[0].as_constant().is_some_and(f64::is_finite)
+            && !target.is_operation_supported("cp")
+            && (target.is_operation_supported("rzz")
+                || target.is_operation_supported("cx")
+                || target.is_operation_supported("cz"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        let theta = op.parameters()[0].as_constant().ok_or_else(|| {
+            TranslationError::NoViableTranslation {
+                op_name: op.name().to_string(),
+                operands: vec![PhysicalQubitId(c.0 as u32), PhysicalQubitId(t.0 as u32)],
+                candidates_tried: 1,
+                reason: "cp_to_native requires a constant finite angle".to_string(),
+            }
+        })?;
+        let half = ParameterExpr::Constant(0.5 * theta);
+        let neg_half = ParameterExpr::Constant(-0.5 * theta);
+        let operations = if target.is_operation_supported("rzz") {
+            vec![
+                Operation::custom_gate("rz", vec![c], vec![half.clone()]),
+                Operation::custom_gate("rz", vec![t], vec![half]),
+                Operation::custom_gate("rzz", vec![c, t], vec![neg_half]),
+            ]
+        } else {
+            vec![
+                Operation::custom_gate("rz", vec![c], vec![half.clone()]),
+                Operation::custom_gate("rz", vec![t], vec![half]),
+                Operation::custom_gate("cx", vec![c, t], vec![]),
+                Operation::custom_gate("rz", vec![t], vec![neg_half]),
+                Operation::custom_gate("cx", vec![c, t], vec![]),
+            ]
+        };
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations,
+            global_phase_delta: Angle::from_radians(0.25 * theta).radians(),
+        })
+    }
+}
+
+/// Decomposes `CRZ(θ)(c, t)` into native Z-diagonal `RZ`/`RZZ` (or `RZ`/`CX`) gates with zero
+/// global phase delta.
+///
+/// Exact for both constant and symbolic angles:
+/// - With native `rzz`: `RZ(θ/2)_t ; RZZ(-θ/2)_{c, t}`
+/// - Without native `rzz`: `RZ(θ/2)_t ; CX(c, t) ; RZ(-θ/2)_t ; CX(c, t)`
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CrzToCxRule;
+
+impl TranslationRule for CrzToCxRule {
+    fn name(&self) -> &'static str {
+        "crz_to_native"
+    }
+
+    fn target_gate(&self) -> &'static str {
+        "crz"
+    }
+
+    fn quantum_arity(&self) -> usize {
+        2
+    }
+
+    fn matches(&self, op: &Operation, target: &Target) -> bool {
+        op.name().eq_ignore_ascii_case("crz")
+            && op.qubits().len() == 2
+            && op.parameters().len() == 1
+            && !target.is_operation_supported("crz")
+            && (target.is_operation_supported("rzz")
+                || target.is_operation_supported("cx")
+                || target.is_operation_supported("cz"))
+    }
+
+    fn decompose(
+        &self,
+        op: &Operation,
+        target: &Target,
+    ) -> Result<DecompositionCandidate, TranslationError> {
+        let c = op.qubits()[0];
+        let t = op.qubits()[1];
+        let theta = &op.parameters()[0];
+        let half = match theta.as_constant() {
+            Some(v) => ParameterExpr::Constant(0.5 * v),
+            None => ParameterExpr::Constant(0.5) * theta.clone(),
+        };
+        let neg_half = match theta.as_constant() {
+            Some(v) => ParameterExpr::Constant(-0.5 * v),
+            None => ParameterExpr::Constant(-0.5) * theta.clone(),
+        };
+        let operations = if target.is_operation_supported("rzz") {
+            vec![
+                Operation::custom_gate("rz", vec![t], vec![half]),
+                Operation::custom_gate("rzz", vec![c, t], vec![neg_half]),
+            ]
+        } else {
+            vec![
+                Operation::custom_gate("rz", vec![t], vec![half]),
+                Operation::custom_gate("cx", vec![c, t], vec![]),
+                Operation::custom_gate("rz", vec![t], vec![neg_half]),
+                Operation::custom_gate("cx", vec![c, t], vec![]),
+            ]
+        };
+        Ok(DecompositionCandidate {
+            rule_name: self.name(),
+            operations,
+            global_phase_delta: 0.0,
+        })
+    }
+}
+
 /// Decomposes `RZZ(θ)(a, b)` into `CX(a, b); RZ(θ)(b); CX(a, b)` on targets without native `rzz`.
 ///
 /// Exact match with OpenQASM 3 / Qiskit $R_{ZZ}(\theta) = \exp(-i\frac{\theta}{2} Z \otimes Z)$
@@ -851,6 +993,8 @@ impl TranslationRuleRegistry {
         reg.register(Box::new(CzToCxRule));
         reg.register(Box::new(RzzFoldRule));
         reg.register(Box::new(RzzToCxRule));
+        reg.register(Box::new(CpToCxRule));
+        reg.register(Box::new(CrzToCxRule));
         reg.register(Box::new(ToffoliToCxRule));
         reg.register(Box::new(HadamardToRzSxRule));
         reg.register(Box::new(SingleQubitSynthesisRule));

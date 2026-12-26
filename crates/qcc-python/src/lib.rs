@@ -882,65 +882,28 @@ fn append_structured_op(
                 .map_err(map_err)?;
         }
         "cp" => {
-            // Exact decomposition: P(t/2)_c ; CX(c,t) ; P(-t/2)_t ; CX(c,t) ; P(t/2)_t
+            // Preserve atomic `cp` through SABRE routing (CommuteAxis::Z); Stage 4 lowers to
+            // native target basis with exact global phase.
             expect_arity(&name, qubits, 2, params, 1)?;
             let qs = resolve_q_handles(q_handles, qubits, &name)?;
             if qs[0] == qs[1] {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'cp'"));
             }
-            let half = 0.5 * params[0];
             builder
-                .custom_gate(
-                    "u3",
-                    &[qs[0]],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(half),
-                    ],
-                )
-                .map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
-            builder
-                .custom_gate(
-                    "u3",
-                    &[qs[1]],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(-half),
-                    ],
-                )
-                .map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
-            builder
-                .custom_gate(
-                    "u3",
-                    &[qs[1]],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(half),
-                    ],
-                )
+                .custom_gate("cp", &qs, vec![ParameterExpr::constant(params[0])])
                 .map_err(map_err)?;
         }
         "crz" => {
-            // Exact decomposition: Rz(t/2)_t ; CX(c,t) ; Rz(-t/2)_t ; CX(c,t)
+            // Preserve atomic `crz` through SABRE routing (CommuteAxis::Z); Stage 4 lowers to
+            // native target basis.
             expect_arity(&name, qubits, 2, params, 1)?;
             let qs = resolve_q_handles(q_handles, qubits, &name)?;
             if qs[0] == qs[1] {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'crz'"));
             }
-            let half = 0.5 * params[0];
             builder
-                .rz(qs[1], ParameterExpr::constant(half))
+                .custom_gate("crz", &qs, vec![ParameterExpr::constant(params[0])])
                 .map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
-            builder
-                .rz(qs[1], ParameterExpr::constant(-half))
-                .map_err(map_err)?;
-            builder.cx(qs[0], qs[1]).map_err(map_err)?;
         }
         "ccx" | "toffoli" => {
             expect_arity(&name, qubits, 3, params, 0)?;
@@ -1946,40 +1909,11 @@ fn append_batched_op(
             if q0 == q1 {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'cp'"));
             }
-            let half = 0.5 * op.params[0];
             builder
                 .custom_gate(
-                    "u3",
-                    &[q0],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(half),
-                    ],
-                )
-                .map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
-            builder
-                .custom_gate(
-                    "u3",
-                    &[q1],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(-half),
-                    ],
-                )
-                .map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
-            builder
-                .custom_gate(
-                    "u3",
-                    &[q1],
-                    vec![
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(0.0),
-                        ParameterExpr::constant(half),
-                    ],
+                    "cp",
+                    &[q0, q1],
+                    vec![ParameterExpr::constant(op.params[0])],
                 )
                 .map_err(map_err)?;
         }
@@ -1990,15 +1924,13 @@ fn append_batched_op(
             if q0 == q1 {
                 return Err(PyValueError::new_err("duplicate operand qubit in 'crz'"));
             }
-            let half = 0.5 * op.params[0];
             builder
-                .rz(q1, ParameterExpr::constant(half))
+                .custom_gate(
+                    "crz",
+                    &[q0, q1],
+                    vec![ParameterExpr::constant(op.params[0])],
+                )
                 .map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
-            builder
-                .rz(q1, ParameterExpr::constant(-half))
-                .map_err(map_err)?;
-            builder.cx(q0, q1).map_err(map_err)?;
         }
         OP_CCX => {
             expect_arity("ccx", &qs_usize, 3, op.params, 0)?;

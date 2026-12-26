@@ -688,6 +688,56 @@ pub fn matrix_rzz(theta: f64) -> Matrix4x4 {
     ])
 }
 
+/// Controlled-Phase gate matrix $CP(\theta) = \operatorname{diag}(1, 1, 1, e^{i\theta})$.
+///
+/// Symmetric under operand interchange: $CP(\theta)(q_0, q_1) = CP(\theta)(q_1, q_0)$.
+pub fn matrix_cp(theta: f64) -> Matrix4x4 {
+    let (sin_t, cos_t) = theta.sin_cos();
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let phase = Complex64::new(cos_t, sin_t);
+    Matrix4x4([
+        [one, zero, zero, zero],
+        [zero, one, zero, zero],
+        [zero, zero, one, zero],
+        [zero, zero, zero, phase],
+    ])
+}
+
+/// Controlled-$R_Z(\theta)$ gate matrix where operand 0 ($q_0$, LSB) is control and
+/// operand 1 ($q_1$, MSB) is target: $\operatorname{diag}(1, e^{-i\theta/2}, 1, e^{+i\theta/2})$.
+pub fn matrix_crz_c0_t1(theta: f64) -> Matrix4x4 {
+    let half = 0.5 * theta;
+    let (sin_h, cos_h) = half.sin_cos();
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let e_neg = Complex64::new(cos_h, -sin_h);
+    let e_pos = Complex64::new(cos_h, sin_h);
+    Matrix4x4([
+        [one, zero, zero, zero],
+        [zero, e_neg, zero, zero],
+        [zero, zero, one, zero],
+        [zero, zero, zero, e_pos],
+    ])
+}
+
+/// Controlled-$R_Z(\theta)$ gate matrix where operand 1 ($q_1$, MSB) is control and
+/// operand 0 ($q_0$, LSB) is target: $\operatorname{diag}(1, 1, e^{-i\theta/2}, e^{+i\theta/2})$.
+pub fn matrix_crz_c1_t0(theta: f64) -> Matrix4x4 {
+    let half = 0.5 * theta;
+    let (sin_h, cos_h) = half.sin_cos();
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    let e_neg = Complex64::new(cos_h, -sin_h);
+    let e_pos = Complex64::new(cos_h, sin_h);
+    Matrix4x4([
+        [one, zero, zero, zero],
+        [zero, one, zero, zero],
+        [zero, zero, e_neg, zero],
+        [zero, zero, zero, e_pos],
+    ])
+}
+
 /// SWAP gate matrix: exchanges states of two qubits:
 /// - $|00\rangle \to |00\rangle$
 /// - $|01\rangle \to |10\rangle$

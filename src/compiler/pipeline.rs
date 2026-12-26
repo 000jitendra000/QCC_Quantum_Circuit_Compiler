@@ -54,6 +54,7 @@ use crate::target::connectivity::OperationConnectivity;
 use crate::target::direction::DirectionError;
 use crate::target::legality::{TargetLegalityError, TargetLegalityValidator};
 use crate::target::model::Target;
+use crate::target::operation::{PhysicalQubitId, TargetOpId, TargetOperationBuilder};
 use crate::translation::direction::TwoQubitDirectionCorrector;
 use crate::translation::engine::BasisTranslationEngine;
 use crate::translation::TranslationError;
@@ -369,7 +370,10 @@ impl CompilerPipeline {
         // --------------------------------------------------------------------
         // Translate high-level and unsupported operations into the target's native
         // routing basis (e.g. CX or CZ + native 1Q rotations) with relaxed all-to-all connectivity.
-        let routing_target = make_routing_basis_target(target);
+        // Preserve atomic Z-diagonal 2Q gates (`cp`, `crz`, `rzz`) through routing when Stage 4
+        // final lowering is enabled so SABRE sees 1 atomic `CommuteAxis::Z` gate instead of 2 CXs.
+        let preserve_z_diag = self.config.translation.enable_final_lowering;
+        let routing_target = make_routing_basis_target(target, preserve_z_diag);
         let basis_engine = BasisTranslationEngine::new(routing_target)
             .with_max_depth(self.config.translation.max_depth)
             .with_verify_equivalence(self.config.translation.verify_local_equivalence);
@@ -393,6 +397,7 @@ impl CompilerPipeline {
         let routing_target = make_routing_connectivity_target(
             target,
             self.config.translation.enable_direction_correction,
+            preserve_z_diag,
         );
 
         let effective_placement_strategy = if self.config.use_vf2_layout {
@@ -886,21 +891,8 @@ impl CompilerPipeline {
             )
         } else {
             let mut phys = routed_circuit;
-            let (dir_exam, dir_corr) = if self.config.translation.enable_direction_correction {
-                let corrector = TwoQubitDirectionCorrector::new(target.clone());
-                corrector.correct_circuit_in_place_if_needed(&mut phys)?
-            } else {
-                (0, 0)
-            };
-
-            let post_rep = if self.config.translation.enable_final_lowering {
-                let phys_engine = BasisTranslationEngine::new(target.clone())
-                    .with_max_depth(self.config.translation.max_depth)
-                    .with_verify_equivalence(self.config.translation.verify_local_equivalence);
-                phys_engine.translate_circuit_in_place_if_needed(&mut phys)?
-            } else {
-                None
-            };
+            let (dir_exam, dir_corr, post_rep) =
+                lower_and_correct_stage4(&mut phys, target, &self.config.translation)?;
             cleanup_consecutive_rotations(&mut phys)?;
 
             if self.config.verify_each_stage {
@@ -1664,7 +1656,8 @@ impl CompilerPipeline {
         let optimized_gate_count = opt_circuit.num_operations();
 
         // Stage 2: Recursive pre-routing basis translation (relaxed connectivity).
-        let pre_routing_target = make_routing_basis_target(target);
+        let preserve_z_diag = self.config.translation.enable_final_lowering;
+        let pre_routing_target = make_routing_basis_target(target, preserve_z_diag);
         let basis_engine = BasisTranslationEngine::new(pre_routing_target)
             .with_max_depth(self.config.translation.max_depth)
             .with_verify_equivalence(self.config.translation.verify_local_equivalence);
@@ -1675,6 +1668,7 @@ impl CompilerPipeline {
         let routing_target = make_routing_connectivity_target(
             target,
             self.config.translation.enable_direction_correction,
+            preserve_z_diag,
         );
         let effective_placement = if self.config.use_vf2_layout {
             PlacementStrategy::Vf2 {
@@ -1701,21 +1695,8 @@ impl CompilerPipeline {
         let routed_gate_count = final_phys_circuit.num_operations();
 
         // Stage 4: Recursive direction correction & final native basis lowering.
-        let (directions_examined, directions_corrected) =
-            if self.config.translation.enable_direction_correction {
-                let corrector = TwoQubitDirectionCorrector::new(target.clone());
-                corrector.correct_circuit_in_place_if_needed(&mut final_phys_circuit)?
-            } else {
-                (0, 0)
-            };
-        let post_trans_report = if self.config.translation.enable_final_lowering {
-            let phys_engine = BasisTranslationEngine::new(target.clone())
-                .with_max_depth(self.config.translation.max_depth)
-                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
-            phys_engine.translate_circuit_in_place_if_needed(&mut final_phys_circuit)?
-        } else {
-            None
-        };
+        let (directions_examined, directions_corrected, post_trans_report) =
+            lower_and_correct_stage4(&mut final_phys_circuit, target, &self.config.translation)?;
 
         // Stage 4.5: Recursive local KAK resynthesis & native 1Q cleanup inside nested branches.
         self.apply_stage45_recursive(
@@ -1874,22 +1855,8 @@ impl CompilerPipeline {
         capture_diagnostics: bool,
         opt_diagnostics: &[PassDiagnosticReport],
     ) -> Result<LoweredCandidate, CompilerError> {
-        let (directions_examined, directions_corrected) =
-            if self.config.translation.enable_direction_correction {
-                let corrector = TwoQubitDirectionCorrector::new(target.clone());
-                corrector.correct_circuit_in_place_if_needed(&mut phys)?
-            } else {
-                (0, 0)
-            };
-
-        let post_trans_report = if self.config.translation.enable_final_lowering {
-            let phys_engine = BasisTranslationEngine::new(target.clone())
-                .with_max_depth(self.config.translation.max_depth)
-                .with_verify_equivalence(self.config.translation.verify_local_equivalence);
-            phys_engine.translate_circuit_in_place_if_needed(&mut phys)?
-        } else {
-            None
-        };
+        let (directions_examined, directions_corrected, post_trans_report) =
+            lower_and_correct_stage4(&mut phys, target, &self.config.translation)?;
         cleanup_consecutive_rotations(&mut phys)?;
 
         let kak_start = if capture_diagnostics {
@@ -1979,8 +1946,130 @@ struct LoweredCandidate {
     post_kak_total_gates: usize,
 }
 
+const Z_DIAG_ROUTING_GATES: [&str; 3] = ["cp", "crz", "rzz"];
+
+fn target_has_entangling_2q(target: &Target) -> bool {
+    target.is_operation_supported("cx")
+        || target.is_operation_supported("cz")
+        || target.is_operation_supported("rzz")
+}
+
+fn has_non_native_z_diag_in_circuit(circuit: &Circuit, target: &Target) -> bool {
+    for node in circuit.graph.nodes() {
+        match &node.operation {
+            Operation::Gate { gate_name, .. } => {
+                if Z_DIAG_ROUTING_GATES
+                    .iter()
+                    .any(|&g| gate_name.eq_ignore_ascii_case(g))
+                    && !target.is_operation_supported(gate_name)
+                {
+                    return true;
+                }
+            }
+            Operation::ControlFlow { op, .. } => match &**op {
+                ControlFlowOp::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if has_non_native_z_diag_in_circuit(then_body, target)
+                        || else_body
+                            .as_deref()
+                            .is_some_and(|b| has_non_native_z_diag_in_circuit(b, target))
+                    {
+                        return true;
+                    }
+                }
+                ControlFlowOp::WhileLoop { body, .. } => {
+                    if has_non_native_z_diag_in_circuit(body, target) {
+                        return true;
+                    }
+                }
+                ControlFlowOp::SwitchCase {
+                    cases,
+                    default_body,
+                    ..
+                } => {
+                    if cases
+                        .iter()
+                        .any(|arm| has_non_native_z_diag_in_circuit(&arm.body, target))
+                        || default_body
+                            .as_deref()
+                            .is_some_and(|b| has_non_native_z_diag_in_circuit(b, target))
+                    {
+                        return true;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Stage 4 lowering and direction correction helper.
+///
+/// When non-native atomic Z-diagonal 2Q gates (`cp`, `crz`, `rzz`) survived routing,
+/// lowers them to the target's native 2Q basis on physical coupling edges *before*
+/// running `TwoQubitDirectionCorrector` so directed targets and cost-model direction
+/// stats remain 100% exact.
+fn lower_and_correct_stage4(
+    phys: &mut Circuit,
+    target: &Target,
+    translation: &crate::compiler::config::TranslationConfig,
+) -> Result<(usize, usize, Option<crate::translation::TranslationReport>), CompilerError> {
+    let pre_rep =
+        if translation.enable_final_lowering && has_non_native_z_diag_in_circuit(phys, target) {
+            let relaxed_target = make_routing_connectivity_target(
+                target,
+                translation.enable_direction_correction,
+                false,
+            );
+            let pre_engine = BasisTranslationEngine::new(relaxed_target)
+                .with_max_depth(translation.max_depth)
+                .with_verify_equivalence(translation.verify_local_equivalence);
+            pre_engine.translate_circuit_in_place_if_needed(phys)?
+        } else {
+            None
+        };
+
+    let (dir_exam, dir_corr) = if translation.enable_direction_correction {
+        let corrector = TwoQubitDirectionCorrector::new(target.clone());
+        corrector.correct_circuit_in_place_if_needed(phys)?
+    } else {
+        (0, 0)
+    };
+
+    let post_rep = if translation.enable_final_lowering {
+        let phys_engine = BasisTranslationEngine::new(target.clone())
+            .with_max_depth(translation.max_depth)
+            .with_verify_equivalence(translation.verify_local_equivalence);
+        phys_engine.translate_circuit_in_place_if_needed(phys)?
+    } else {
+        None
+    };
+
+    let merged_rep = match (pre_rep, post_rep) {
+        (Some(mut a), Some(b)) => {
+            a.operations_decomposed += b.operations_decomposed;
+            a.total_emitted_operations = b.total_emitted_operations;
+            a.global_phase_delta += b.global_phase_delta;
+            a.final_cost = b.final_cost;
+            Some(a)
+        }
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    };
+    Ok((dir_exam, dir_corr, merged_rep))
+}
+
 /// Helper deriving a pre-routing basis target with relaxed AllToAll connectivity.
-fn make_routing_basis_target(target: &Target) -> Target {
+///
+/// When `preserve_z_diag` is enabled (whenever Stage 4 final lowering is active),
+/// atomic Z-diagonal 2Q gates (`cp`, `crz`, `rzz`) are admitted with `AllToAll`
+/// connectivity so SABRE routes them as single `CommuteAxis::Z` gates before Stage 4
+/// lowers them into the target's native basis.
+fn make_routing_basis_target(target: &Target, preserve_z_diag: bool) -> Target {
     let mut routing_target = target.clone();
     routing_target.name = format!("{}_routing_basis", target.name());
 
@@ -1994,6 +2083,17 @@ fn make_routing_basis_target(target: &Target) -> Target {
         }
         relaxed_ops.insert(op_id.clone(), relaxed);
     }
+    if preserve_z_diag && target_has_entangling_2q(target) {
+        for g in Z_DIAG_ROUTING_GATES {
+            let key = TargetOpId(g.to_string());
+            relaxed_ops.entry(key).or_insert_with(|| {
+                TargetOperationBuilder::new(g, 2)
+                    .add_parameter_domain(crate::gate_signature::ParameterDomain::UnconstrainedReal)
+                    .connectivity(OperationConnectivity::AllToAll)
+                    .build()
+            });
+        }
+    }
     routing_target.operations = relaxed_ops;
 
     routing_target
@@ -2001,29 +2101,66 @@ fn make_routing_basis_target(target: &Target) -> Target {
 
 /// Helper deriving a routing target where 2-qubit operations that can be direction-corrected
 /// have undirected connectivity along their physical coupling edges.
-fn make_routing_connectivity_target(target: &Target, enable_direction_correction: bool) -> Target {
-    if !enable_direction_correction {
+///
+/// When `preserve_z_diag` is enabled, synthetic atomic `cp`, `crz`, and `rzz` entries are
+/// attached on the target's physical 2Q coupling graph (undirected if direction correction is
+/// enabled, directed otherwise).
+fn make_routing_connectivity_target(
+    target: &Target,
+    enable_direction_correction: bool,
+    preserve_z_diag: bool,
+) -> Target {
+    if !enable_direction_correction && !preserve_z_diag {
         return target.clone();
     }
     let mut routing_target = target.clone();
     routing_target.name = format!("{}_undirected_routing", target.name());
 
     let mut updated_ops = BTreeMap::new();
+    let mut z_diag_edges: Vec<(PhysicalQubitId, PhysicalQubitId)> = Vec::new();
     for (op_id, desc) in target.operations() {
         let mut desc = desc.clone();
         if desc.is_two_qubit() {
             let tuples = desc.connectivity.allowed_tuples(target.num_qubits(), 2);
-            let mut undirected_edges = Vec::new();
-            for t in tuples {
-                if t.len() == 2 {
-                    undirected_edges.push((t[0], t[1]));
+            if matches!(op_id.as_str(), "cx" | "cz" | "rzz") {
+                for t in &tuples {
+                    if t.len() == 2 {
+                        z_diag_edges.push((t[0], t[1]));
+                    }
                 }
             }
-            if !undirected_edges.is_empty() {
-                desc.connectivity = OperationConnectivity::undirected_two_qubit(undirected_edges);
+            if enable_direction_correction {
+                let mut undirected_edges = Vec::new();
+                for t in tuples {
+                    if t.len() == 2 {
+                        undirected_edges.push((t[0], t[1]));
+                    }
+                }
+                if !undirected_edges.is_empty() {
+                    desc.connectivity =
+                        OperationConnectivity::undirected_two_qubit(undirected_edges);
+                }
             }
         }
         updated_ops.insert(op_id.clone(), desc);
+    }
+    if preserve_z_diag && !z_diag_edges.is_empty() {
+        z_diag_edges.sort();
+        z_diag_edges.dedup();
+        let conn = if enable_direction_correction {
+            OperationConnectivity::undirected_two_qubit(z_diag_edges)
+        } else {
+            OperationConnectivity::directed_two_qubit(z_diag_edges)
+        };
+        for g in Z_DIAG_ROUTING_GATES {
+            let key = TargetOpId(g.to_string());
+            updated_ops.entry(key).or_insert_with(|| {
+                TargetOperationBuilder::new(g, 2)
+                    .add_parameter_domain(crate::gate_signature::ParameterDomain::UnconstrainedReal)
+                    .connectivity(conn.clone())
+                    .build()
+            });
+        }
     }
     routing_target.operations = updated_ops;
 
