@@ -198,6 +198,7 @@ impl KakResynthesisPass {
             removed: usize,
             added: usize,
             dirty_qubits: HashSet<QubitId>,
+            deferred_conflict: bool,
         }
 
         let mut collect_sweep = |current_graph: &CircuitGraph,
@@ -222,6 +223,7 @@ impl KakResynthesisPass {
             let mut pending_batches: Vec<(Vec<OperationId>, OperationId, Vec<Operation>)> =
                 Vec::new();
             let mut dirty_qubits: HashSet<QubitId> = HashSet::new();
+            let mut deferred_conflict = false;
             let mut pending_phase_delta = 0.0f64;
             let mut pending_phase_adjustments = 0usize;
             let mut pending_removed = 0usize;
@@ -256,6 +258,7 @@ impl KakResynthesisPass {
                     &self.config.symbol_env,
                     &mut scratch.block_set,
                     &mut scratch.block_ids,
+                    &mut scratch.block_2q_ids,
                 ) {
                     record_skipped(
                         skipped_seed_2q_ids,
@@ -267,11 +270,19 @@ impl KakResynthesisPass {
                     continue;
                 }
 
+                // Zero-alloc single-gate fast-path: `collect_maximal_convex_2q_block_into`
+                // leaves `block_2q_ids.len() < 2` without touching `block_set` when there is
+                // no forward 2Q partner on `{local_0, local_1}`.
+                if scratch.block_2q_ids.len() < 2 {
+                    continue;
+                }
+
                 if scratch
                     .block_ids
                     .iter()
                     .any(|id| consumed_in_sweep.contains(id))
                 {
+                    deferred_conflict = true;
                     continue;
                 }
 
@@ -279,15 +290,6 @@ impl KakResynthesisPass {
                     .block_ids
                     .sort_by_key(|id| topo_pos.get(id).copied().unwrap_or(usize::MAX));
 
-                // Count 2Q unitary gates in the collected block and check >= 2.
-                scratch.block_2q_ids.clear();
-                for &id in &scratch.block_ids {
-                    if let Some(n) = current_graph.get_node(id) {
-                        if n.operation.qubits().len() == 2 {
-                            scratch.block_2q_ids.push(id);
-                        }
-                    }
-                }
                 let block_2q_count = scratch.block_2q_ids.len();
                 if block_2q_count < 2 {
                     record_skipped(
@@ -557,6 +559,7 @@ impl KakResynthesisPass {
                 removed: pending_removed,
                 added: pending_added,
                 dirty_qubits,
+                deferred_conflict,
             })
         };
 
@@ -589,7 +592,12 @@ impl KakResynthesisPass {
             stats.operations_removed += plan.removed;
             stats.operations_added += plan.added;
 
-            // Only evict cached skipped blocks touching qubits freed by a 0-2Q collapse.
+            // Only evict cached skipped blocks and rescan when a 0-2Q collapse freed qubits or
+            // a multi-2Q block was deferred because it shared boundary 1Q gates with an earlier
+            // replaced block in this sweep.
+            if plan.dirty_qubits.is_empty() && !plan.deferred_conflict {
+                break;
+            }
             for dq in &plan.dirty_qubits {
                 if let Some(ids) = skipped_by_qubit.remove(dq) {
                     for id in ids {
@@ -704,8 +712,48 @@ fn extract_two_qubit_pair(op: &Operation) -> Option<(QubitId, QubitId)> {
     }
 }
 
+/// Zero-trig fast check for supported 1-qubit unitary gates in KAK block collection.
+#[inline]
+fn is_supported_1q_gate_name(name: &str, param_count: usize) -> bool {
+    if param_count == 0 {
+        return name.eq_ignore_ascii_case("sx")
+            || name.eq_ignore_ascii_case("sxdg")
+            || name.eq_ignore_ascii_case("x")
+            || name.eq_ignore_ascii_case("y")
+            || name.eq_ignore_ascii_case("z")
+            || name.eq_ignore_ascii_case("h")
+            || name.eq_ignore_ascii_case("s")
+            || name.eq_ignore_ascii_case("sdg")
+            || name.eq_ignore_ascii_case("t")
+            || name.eq_ignore_ascii_case("tdg")
+            || name.eq_ignore_ascii_case("id");
+    }
+    if param_count == 1 {
+        return name.eq_ignore_ascii_case("rz")
+            || name.eq_ignore_ascii_case("rx")
+            || name.eq_ignore_ascii_case("ry")
+            || name.eq_ignore_ascii_case("p")
+            || name.eq_ignore_ascii_case("u1");
+    }
+    if param_count == 3 {
+        return name.eq_ignore_ascii_case("u3") || name.eq_ignore_ascii_case("u");
+    }
+    GateCatalog::lookup(name)
+        .is_some_and(|sig| sig.is_single_qubit() && sig.parameter_count == param_count)
+}
+
+/// Zero-trig fast check for supported 2-qubit unitary gates in KAK block collection.
+#[inline]
+fn is_supported_2q_gate_name(name: &str, param_count: usize) -> bool {
+    (param_count == 0
+        && (name.eq_ignore_ascii_case("cx")
+            || name.eq_ignore_ascii_case("cz")
+            || name.eq_ignore_ascii_case("swap")))
+        || (param_count == 1 && name.eq_ignore_ascii_case("rzz"))
+}
+
 /// Checks if a node is an eligible unitary gate acting solely within `{local_0, local_1}` with no
-/// classical dependencies/hazards and finite parameters.
+/// classical dependencies/hazards and finite parameters (zero trig/matrix construction).
 fn is_eligible_block_node(
     graph: &CircuitGraph,
     id: OperationId,
@@ -728,50 +776,38 @@ fn is_eligible_block_node(
             qubits,
             parameters,
         } => {
-            // Finite parameter check (stack-allocated for <= 4 params)
-            let mut param_buf = [0.0f64; 4];
-            let mut heap_params = Vec::new();
-            let eval_params: &[f64] = if parameters.len() <= 4 {
-                for (i, p) in parameters.iter().enumerate() {
-                    let Ok(val) = p.eval(symbol_env) else {
-                        return false;
-                    };
-                    if !val.is_finite() {
-                        return false;
-                    }
-                    param_buf[i] = val;
-                }
-                &param_buf[..parameters.len()]
-            } else {
-                heap_params.reserve(parameters.len());
-                for p in parameters {
-                    let Ok(val) = p.eval(symbol_env) else {
-                        return false;
-                    };
-                    if !val.is_finite() {
-                        return false;
-                    }
-                    heap_params.push(val);
-                }
-                &heap_params
-            };
-
             match qubits.len() {
                 1 => {
                     let q = qubits[0];
-                    (q == local_0 || q == local_1)
-                        && eval_1q_matrix(gate_name, eval_params).is_some()
+                    if (q != local_0 && q != local_1)
+                        || !is_supported_1q_gate_name(gate_name, parameters.len())
+                    {
+                        return false;
+                    }
                 }
                 2 => {
                     let q0 = qubits[0];
                     let q1 = qubits[1];
-                    q0 != q1
-                        && ((q0 == local_0 && q1 == local_1) || (q0 == local_1 && q1 == local_0))
-                        && eval_2q_matrix(gate_name, eval_params, q0, q1, local_0, local_1)
-                            .is_some()
+                    if q0 == q1
+                        || !((q0 == local_0 && q1 == local_1) || (q0 == local_1 && q1 == local_0))
+                        || !is_supported_2q_gate_name(gate_name, parameters.len())
+                    {
+                        return false;
+                    }
                 }
-                _ => false,
+                _ => return false,
             }
+
+            // Finite parameter check (zero heap allocation).
+            for p in parameters {
+                let Ok(val) = p.eval(symbol_env) else {
+                    return false;
+                };
+                if !val.is_finite() {
+                    return false;
+                }
+            }
+            true
         }
         Operation::Barrier { .. }
         | Operation::BoxBoundary { .. }
@@ -783,7 +819,11 @@ fn is_eligible_block_node(
 }
 
 /// Collects a maximal convex contiguous 2-qubit block on `{local_0, local_1}` seeded at `seed_id`,
-/// reusing caller-owned `block_set` and `out_ids` buffers.
+/// reusing caller-owned `block_set`, `out_ids`, and `out_2q_ids` buffers.
+///
+/// Tracks 2-qubit members directly in `out_2q_ids` during growth so single-2Q blocks bypass
+/// `block_set` hashing and sorting completely.
+#[allow(clippy::too_many_arguments)]
 fn collect_maximal_convex_2q_block_into(
     graph: &CircuitGraph,
     seed_id: OperationId,
@@ -792,23 +832,23 @@ fn collect_maximal_convex_2q_block_into(
     symbol_env: &HashMap<String, f64>,
     block_set: &mut HashSet<OperationId>,
     out_ids: &mut Vec<OperationId>,
+    out_2q_ids: &mut Vec<OperationId>,
 ) -> bool {
     if !is_eligible_block_node(graph, seed_id, local_0, local_1, symbol_env) {
         return false;
     }
 
-    block_set.clear();
     out_ids.clear();
-    block_set.insert(seed_id);
+    out_2q_ids.clear();
     out_ids.push(seed_id);
+    out_2q_ids.push(seed_id);
 
     // 1. Absorb contiguous 1Q gates immediately preceding `seed_id` on `local_0` and `local_1`.
+    // Wires `local_0` and `local_1` are disjoint before `seed_id`, so no duplicates can occur
+    // without touching `block_set`.
     for wire_q in [local_0, local_1] {
         let mut curr = seed_id;
         while let Some(pred_id) = direct_quantum_predecessor(graph, curr, wire_q) {
-            if block_set.contains(&pred_id) {
-                break;
-            }
             let Some(pred_node) = graph.get_node(pred_id) else {
                 break;
             };
@@ -817,7 +857,6 @@ fn collect_maximal_convex_2q_block_into(
             {
                 break;
             }
-            block_set.insert(pred_id);
             out_ids.push(pred_id);
             curr = pred_id;
         }
@@ -825,14 +864,16 @@ fn collect_maximal_convex_2q_block_into(
 
     // 2. Grow forward along `local_0` and `local_1`, absorbing 1Q gates and matching 2Q gates
     // on `{local_0, local_1}` whenever both frontiers meet at the exact same 2Q node.
+    // Lazily populate `block_set` only once a second 2Q gate is confirmed on this pair.
     let mut tail_0 = seed_id;
     let mut tail_1 = seed_id;
+    let mut set_seeded = false;
 
     loop {
         let mut progressed = false;
 
         while let Some(succ_0) = direct_quantum_successor(graph, tail_0, local_0) {
-            if block_set.contains(&succ_0) {
+            if set_seeded && block_set.contains(&succ_0) {
                 break;
             }
             let Some(succ_node) = graph.get_node(succ_0) else {
@@ -841,7 +882,9 @@ fn collect_maximal_convex_2q_block_into(
             if succ_node.operation.qubits().len() == 1
                 && is_eligible_block_node(graph, succ_0, local_0, local_1, symbol_env)
             {
-                block_set.insert(succ_0);
+                if set_seeded {
+                    block_set.insert(succ_0);
+                }
                 out_ids.push(succ_0);
                 tail_0 = succ_0;
                 progressed = true;
@@ -851,7 +894,7 @@ fn collect_maximal_convex_2q_block_into(
         }
 
         while let Some(succ_1) = direct_quantum_successor(graph, tail_1, local_1) {
-            if block_set.contains(&succ_1) {
+            if set_seeded && block_set.contains(&succ_1) {
                 break;
             }
             let Some(succ_node) = graph.get_node(succ_1) else {
@@ -860,7 +903,9 @@ fn collect_maximal_convex_2q_block_into(
             if succ_node.operation.qubits().len() == 1
                 && is_eligible_block_node(graph, succ_1, local_0, local_1, symbol_env)
             {
-                block_set.insert(succ_1);
+                if set_seeded {
+                    block_set.insert(succ_1);
+                }
                 out_ids.push(succ_1);
                 tail_1 = succ_1;
                 progressed = true;
@@ -873,11 +918,17 @@ fn collect_maximal_convex_2q_block_into(
         let next_1 = direct_quantum_successor(graph, tail_1, local_1);
         if let (Some(n0), Some(n1)) = (next_0, next_1) {
             if n0 == n1
-                && !block_set.contains(&n0)
+                && (!set_seeded || !block_set.contains(&n0))
                 && is_eligible_block_node(graph, n0, local_0, local_1, symbol_env)
             {
+                if !set_seeded {
+                    block_set.clear();
+                    block_set.extend(out_ids.iter().copied());
+                    set_seeded = true;
+                }
                 block_set.insert(n0);
                 out_ids.push(n0);
+                out_2q_ids.push(n0);
                 tail_0 = n0;
                 tail_1 = n0;
                 progressed = true;

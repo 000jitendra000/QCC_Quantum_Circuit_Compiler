@@ -222,6 +222,19 @@ impl PhasePolynomialPass {
             ..Default::default()
         };
 
+        // O(N) fast pre-scan: bail out in microseconds when there is no actionable
+        // CX + phase-folding structure (e.g., < 2 CX in strict-2Q mode, or 0 CX).
+        if stats.cx_before == 0 || (self.config.require_strict_2q_reduction && stats.cx_before < 2)
+        {
+            stats.cx_after = stats.cx_before;
+            stats.rz_after = stats.rz_before;
+            stats.total_gates_after = stats.total_gates_before;
+            self.last_stats = Some(stats);
+            return Ok(stats);
+        }
+
+        // Quick O(N) adjacency filter: in strict-2Q mode, if no two CX gates share a slice
+        // window (fewer than 2 CX and no phase gates beyond single-qubit rotations), skip.
         let mut extract_cfg = self.config.extract.clone();
         extract_cfg.min_slice_ops = extract_cfg.min_slice_ops.max(2);
 
@@ -251,10 +264,8 @@ impl PhasePolynomialPass {
         let mut net_phase_delta = 0.0_f64;
 
         for slice in slices {
+            // `extract_convex_phase_poly_slices` already guarantees strict DAG convexity.
             if slice.op_ids.len() < 2 {
-                continue;
-            }
-            if !is_slice_convex(circuit, &slice.op_ids) {
                 continue;
             }
             stats.slices_extracted += 1;

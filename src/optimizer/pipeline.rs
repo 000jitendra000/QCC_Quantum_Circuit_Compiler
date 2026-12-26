@@ -431,8 +431,9 @@ impl OptimizerPipeline {
                 break;
             }
 
-            // Prevent O3 thrashing when `commutation_reorder` swaps pairs with zero subsequent
-            // gate/2Q reduction (no-op reordering would otherwise spin all max_iterations).
+            // Prevent O3 thrashing when `commutation_reorder` swaps pairs with zero 2Q reduction
+            // and negligible (< 4 gates or < 1%) 1Q shrinkage, while still converging whenever
+            // 2Q count drops.
             if reorder_modified {
                 let iter_end_gates = circuit.num_operations();
                 let iter_end_2q = circuit
@@ -440,9 +441,11 @@ impl OptimizerPipeline {
                     .nodes()
                     .filter(|n| n.operation.qubits().len() == 2)
                     .count();
-                let made_reduction =
-                    iter_end_gates < iter_start_gates || iter_end_2q < iter_start_2q;
-                if !any_non_reorder_modified || (iteration >= 2 && !made_reduction) {
+                let two_q_reduced = iter_end_2q < iter_start_2q;
+                let gate_drop = iter_start_gates.saturating_sub(iter_end_gates);
+                let meaningful_gate_drop = gate_drop >= 4 && gate_drop * 100 >= iter_start_gates;
+                let made_progress = two_q_reduced || meaningful_gate_drop;
+                if !any_non_reorder_modified || (iteration >= 2 && !made_progress) {
                     termination = PipelineTermination::Converged;
                     break;
                 }
@@ -455,7 +458,10 @@ impl OptimizerPipeline {
             let mut any_nonlocal_modified = false;
             for pass in nonlocal_passes.iter_mut() {
                 total_passes_executed += 1;
-                let report = self.execute_single_pass(
+                let pre_2q = current_metrics.two_qubit_gates;
+                let pre_d2q = compute_two_qubit_depth(circuit);
+                let pre_snapshot = circuit.clone();
+                let mut report = self.execute_single_pass(
                     pass.as_mut(),
                     circuit,
                     context,
@@ -465,10 +471,24 @@ impl OptimizerPipeline {
                     &mut total_duration_ns,
                     &mut diagnostic_reports,
                 )?;
-                current_metrics = report.final_metrics.clone();
                 if report.modified {
-                    any_nonlocal_modified = true;
-                    total_passes_modified += 1;
+                    let post_2q = report.final_metrics.two_qubit_gates;
+                    let post_d2q = compute_two_qubit_depth(circuit);
+                    if post_2q > pre_2q || (post_2q == pre_2q && post_d2q > pre_d2q) {
+                        *circuit = pre_snapshot;
+                        report.modified = false;
+                        report.final_metrics = report.initial_metrics.clone();
+                        current_metrics = report.initial_metrics.clone();
+                        if let Some(diag) = diagnostic_reports.last_mut() {
+                            diag.status = crate::compiler::pass_diagnostic::PassStatus::Skipped;
+                        }
+                    } else {
+                        current_metrics = report.final_metrics.clone();
+                        any_nonlocal_modified = true;
+                        total_passes_modified += 1;
+                    }
+                } else {
+                    current_metrics = report.final_metrics.clone();
                 }
                 reports.push(report);
                 step_index += 1;
@@ -1037,4 +1057,38 @@ impl OptimizerPipeline {
         }
         passes
     }
+}
+
+/// Computes the critical-path two-qubit gate depth of `circuit` in topological order.
+fn compute_two_qubit_depth(circuit: &Circuit) -> usize {
+    let Ok(order) = circuit.graph.deterministic_topological_order() else {
+        return 0;
+    };
+    let n_qubits = circuit.num_qubits();
+    let mut qubit_depth = vec![0usize; n_qubits];
+    let mut max_depth = 0usize;
+    for id in order {
+        let Some(op) = circuit.graph.get_operation(id) else {
+            continue;
+        };
+        let qubits = op.qubits();
+        if qubits.len() >= 2 && matches!(op, Operation::Gate { .. }) {
+            let mut d = 0usize;
+            for &q in qubits {
+                if q.0 < qubit_depth.len() {
+                    d = d.max(qubit_depth[q.0]);
+                }
+            }
+            let next = d + 1;
+            for &q in qubits {
+                if q.0 < qubit_depth.len() {
+                    qubit_depth[q.0] = next;
+                }
+            }
+            if next > max_depth {
+                max_depth = next;
+            }
+        }
+    }
+    max_depth
 }

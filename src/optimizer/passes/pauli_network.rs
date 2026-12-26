@@ -213,6 +213,13 @@ impl PauliNetworkPass {
             ..Default::default()
         };
 
+        if self.config.require_strict_2q_reduction && stats.two_q_before < 2 {
+            stats.two_q_after = stats.two_q_before;
+            stats.total_gates_after = stats.total_gates_before;
+            self.last_stats = Some(stats);
+            return Ok(stats);
+        }
+
         let mut extract_cfg = self.config.extract.clone();
         extract_cfg.min_slice_ops = extract_cfg.min_slice_ops.max(2);
 

@@ -251,16 +251,25 @@ impl PhasePolynomial {
         qubits: &[QubitId],
         config: &PhasePolyExtractConfig,
     ) -> Result<Self, NonLocalError> {
+        if !op_ids.is_empty() && !is_slice_convex(circuit, op_ids) {
+            return Err(NonLocalError::NonConvexSlice {
+                reason: "provided operation list violates strict DAG convexity".to_string(),
+            });
+        }
+        Self::from_convex_slice_inner(circuit, op_ids, qubits, config)
+    }
+
+    fn from_convex_slice_inner(
+        circuit: &Circuit,
+        op_ids: &[OperationId],
+        qubits: &[QubitId],
+        config: &PhasePolyExtractConfig,
+    ) -> Result<Self, NonLocalError> {
         let k = qubits.len();
         if k > MAX_PHASE_POLY_QUBITS {
             return Err(NonLocalError::SliceTooWide {
                 count: k,
                 max: MAX_PHASE_POLY_QUBITS,
-            });
-        }
-        if !op_ids.is_empty() && !is_slice_convex(circuit, op_ids) {
-            return Err(NonLocalError::NonConvexSlice {
-                reason: "provided operation list violates strict DAG convexity".to_string(),
             });
         }
 
@@ -539,8 +548,13 @@ pub struct PhasePolySlice {
     pub polynomial: PhasePolynomial,
 }
 
-/// Checks if an operation is eligible for extraction under `config` and returns its qubits.
-fn eligible_op_qubits(op: &Operation, config: &PhasePolyExtractConfig) -> Option<Vec<QubitId>> {
+/// Checks if an operation is eligible for extraction under `config` and returns its qubits
+/// without allocating.
+#[inline]
+fn eligible_op_qubits<'a>(
+    op: &'a Operation,
+    config: &PhasePolyExtractConfig,
+) -> Option<&'a [QubitId]> {
     let Operation::Gate {
         gate_name,
         qubits,
@@ -550,37 +564,36 @@ fn eligible_op_qubits(op: &Operation, config: &PhasePolyExtractConfig) -> Option
         return None;
     };
 
-    let name = gate_name.to_ascii_lowercase();
-    match name.as_str() {
-        "cx" => {
-            if qubits.len() != 2 || !parameters.is_empty() || qubits[0] == qubits[1] {
-                return None;
-            }
-            Some(qubits.clone())
+    if gate_name.eq_ignore_ascii_case("cx") {
+        if qubits.len() != 2 || !parameters.is_empty() || qubits[0] == qubits[1] {
+            return None;
         }
-        "x" => {
-            if !config.include_x || qubits.len() != 1 || !parameters.is_empty() {
-                return None;
-            }
-            Some(qubits.clone())
+        Some(qubits.as_slice())
+    } else if gate_name.eq_ignore_ascii_case("x") {
+        if !config.include_x || qubits.len() != 1 || !parameters.is_empty() {
+            return None;
         }
-        "rz" => {
-            if qubits.len() != 1 || parameters.len() != 1 {
-                return None;
-            }
-            let val = parameters[0].eval(&config.symbol_env).ok()?;
-            if !val.is_finite() {
-                return None;
-            }
-            Some(qubits.clone())
+        Some(qubits.as_slice())
+    } else if gate_name.eq_ignore_ascii_case("rz") {
+        if qubits.len() != 1 || parameters.len() != 1 {
+            return None;
         }
-        "z" | "s" | "sdg" | "t" | "tdg" => {
-            if qubits.len() != 1 || !parameters.is_empty() {
-                return None;
-            }
-            Some(qubits.clone())
+        let val = parameters[0].eval(&config.symbol_env).ok()?;
+        if !val.is_finite() {
+            return None;
         }
-        _ => None,
+        Some(qubits.as_slice())
+    } else if (gate_name.eq_ignore_ascii_case("z")
+        || gate_name.eq_ignore_ascii_case("s")
+        || gate_name.eq_ignore_ascii_case("sdg")
+        || gate_name.eq_ignore_ascii_case("t")
+        || gate_name.eq_ignore_ascii_case("tdg"))
+        && qubits.len() == 1
+        && parameters.is_empty()
+    {
+        Some(qubits.as_slice())
+    } else {
+        None
     }
 }
 
@@ -613,30 +626,39 @@ pub fn extract_convex_phase_poly_slices(
 
     let mut open_slices: Vec<OpenSlice> = Vec::new();
     let mut finished_raw: Vec<(Vec<OperationId>, Vec<QubitId>)> = Vec::new();
+    let mut pred_indices: Vec<usize> = Vec::new();
+    let mut slice_flags: Vec<(bool, bool)> = Vec::new();
 
     for (vi, &op_id) in topo.iter().enumerate() {
         let Some(op) = circuit.graph.get_operation(op_id) else {
             continue;
         };
-        let pred_indices: Vec<usize> = circuit
-            .graph
-            .predecessors(op_id)
-            .into_iter()
-            .filter_map(|(pid, _)| topo_idx.get(&pid).copied())
-            .collect();
-
-        let touched_qubits: Vec<QubitId> = op.qubits().to_vec();
+        let touched_qubits = op.qubits();
         let elig_qs = eligible_op_qubits(op, config);
+
+        // Fast skip when no open slice is active and this gate is ineligible.
+        if open_slices.is_empty() && elig_qs.is_none() {
+            continue;
+        }
+
+        pred_indices.clear();
+        circuit.graph.for_each_predecessor_id(op_id, |pid| {
+            if let Some(&pi) = topo_idx.get(&pid) {
+                pred_indices.push(pi);
+            }
+        });
 
         if let Some(op_qs) = elig_qs {
             if op_qs.len() <= max_q {
                 // Choose deterministically: prefer a slice that directly precedes this node
                 // (lowest index on ties) and does not violate convexity or max_q.
                 let mut best_choice: Option<(usize, bool)> = None;
-                let mut slice_flags: Vec<(bool, bool)> = Vec::with_capacity(open_slices.len());
+                slice_flags.clear();
+                slice_flags.reserve(open_slices.len());
 
                 for (si, s) in open_slices.iter().enumerate() {
-                    let has_tainted_pred = pred_indices.iter().any(|p| s.tainted.contains(p));
+                    let has_tainted_pred =
+                        !s.tainted.is_empty() && pred_indices.iter().any(|p| s.tainted.contains(p));
                     let has_slice_pred = pred_indices.iter().any(|p| s.op_set.contains(p));
                     slice_flags.push((has_tainted_pred, has_slice_pred));
 
@@ -665,7 +687,7 @@ pub fn extract_convex_phase_poly_slices(
                     let s = &mut open_slices[target_si];
                     s.op_ids.push(op_id);
                     s.op_set.insert(vi);
-                    for &q in &op_qs {
+                    for &q in op_qs {
                         s.qubits.insert(q);
                         s.live_qubits.insert(q);
                     }
@@ -692,7 +714,7 @@ pub fn extract_convex_phase_poly_slices(
                     if has_tainted_pred || has_slice_pred {
                         s.tainted.insert(vi);
                     }
-                    for &q in &op_qs {
+                    for &q in op_qs {
                         s.live_qubits.remove(&q);
                     }
                 }
@@ -705,7 +727,7 @@ pub fn extract_convex_phase_poly_slices(
                     if tainted {
                         s.tainted.insert(vi);
                     }
-                    for &q in &touched_qubits {
+                    for &q in touched_qubits {
                         s.live_qubits.remove(&q);
                     }
                 }
@@ -719,7 +741,7 @@ pub fn extract_convex_phase_poly_slices(
                 if tainted {
                     s.tainted.insert(vi);
                 }
-                for &q in &touched_qubits {
+                for &q in touched_qubits {
                     s.live_qubits.remove(&q);
                 }
             }
@@ -756,7 +778,9 @@ pub fn extract_convex_phase_poly_slices(
         if !is_slice_convex(circuit, &op_ids) {
             continue;
         }
-        if let Ok(polynomial) = PhasePolynomial::from_slice(circuit, &op_ids, &qubits, config) {
+        if let Ok(polynomial) =
+            PhasePolynomial::from_convex_slice_inner(circuit, &op_ids, &qubits, config)
+        {
             slices.push(PhasePolySlice {
                 op_ids,
                 qubits,

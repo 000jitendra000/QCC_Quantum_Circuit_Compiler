@@ -241,6 +241,13 @@ impl ZxSimplifyPass {
             ..Default::default()
         };
 
+        if self.config.require_strict_2q_reduction && stats.two_q_before < 2 {
+            stats.two_q_after = stats.two_q_before;
+            stats.total_gates_after = stats.total_gates_before;
+            self.last_stats = Some(stats);
+            return Ok(stats);
+        }
+
         let extract_cfg = ZxExtractConfig {
             max_slice_qubits: self.config.max_slice_qubits,
             max_vertices: self.config.max_vertices,

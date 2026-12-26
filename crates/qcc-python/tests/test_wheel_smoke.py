@@ -105,6 +105,7 @@ class TestAbi3WheelCleanRoom(unittest.TestCase):
 
             probe = (
                 "import qcc_py\n"
+                "assert isinstance(qcc_py.__version__, str) and len(qcc_py.__version__) > 0\n"
                 "assert not hasattr(qcc_py, '__rust_test_leak__')\n"
                 "qasm = 'OPENQASM 3.0;\\ninclude \"stdgates.inc\";\\nqubit[2] q;\\nh q[0];\\ncx q[0], q[1];\\n'\n"
                 "out, res = qcc_py.compile_qasm(qasm, target='linear', opt_level=2, verification_enabled=True)\n"

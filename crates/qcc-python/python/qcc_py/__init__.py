@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from importlib import metadata as _metadata
 from typing import TYPE_CHECKING, Any
+
+try:
+    __version__: str = _metadata.version("qcc-py")
+except _metadata.PackageNotFoundError:
+    __version__ = "1.1.1"
 
 from ._qcc_py import (
     BatchedCompileResult,
