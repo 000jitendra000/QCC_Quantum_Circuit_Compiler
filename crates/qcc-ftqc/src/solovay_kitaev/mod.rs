@@ -544,6 +544,50 @@ impl SolovayKitaevDecomposition {
                             record_res(&r_t1);
                             record_res(&r_t2);
                         }
+                        ("cs", 2, 0) => {
+                            let c = qubits[0];
+                            let t = qubits[1];
+                            for (g, qs) in [
+                                ("t", vec![c]),
+                                ("t", vec![t]),
+                                ("cx", vec![c, t]),
+                                ("tdg", vec![t]),
+                                ("cx", vec![c, t]),
+                            ] {
+                                out.add_operation(Operation::custom_gate(g, qs, vec![]))
+                                    .map_err(|e| FtqcError::InvalidCircuitGraph(e.to_string()))?;
+                            }
+                        }
+                        ("csdg", 2, 0) => {
+                            let c = qubits[0];
+                            let t = qubits[1];
+                            for (g, qs) in [
+                                ("cx", vec![c, t]),
+                                ("t", vec![t]),
+                                ("cx", vec![c, t]),
+                                ("tdg", vec![t]),
+                                ("tdg", vec![c]),
+                            ] {
+                                out.add_operation(Operation::custom_gate(g, qs, vec![]))
+                                    .map_err(|e| FtqcError::InvalidCircuitGraph(e.to_string()))?;
+                            }
+                        }
+                        ("csx", 2, 0) => {
+                            let c = qubits[0];
+                            let t = qubits[1];
+                            for (g, qs) in [
+                                ("h", vec![t]),
+                                ("t", vec![c]),
+                                ("t", vec![t]),
+                                ("cx", vec![c, t]),
+                                ("tdg", vec![t]),
+                                ("cx", vec![c, t]),
+                                ("h", vec![t]),
+                            ] {
+                                out.add_operation(Operation::custom_gate(g, qs, vec![]))
+                                    .map_err(|e| FtqcError::InvalidCircuitGraph(e.to_string()))?;
+                            }
+                        }
                         (
                             "id" | "x" | "y" | "z" | "h" | "s" | "sdg" | "t" | "tdg" | "sx"
                             | "sxdg",

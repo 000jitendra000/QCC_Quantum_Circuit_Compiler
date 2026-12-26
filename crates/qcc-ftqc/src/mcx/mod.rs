@@ -6,8 +6,16 @@
 //! Zero `unsafe` and zero external crates beyond `qcc`.
 
 pub mod kg24;
+pub mod logical_and;
 pub mod no_ancilla;
 pub mod vchain;
+
+pub use logical_and::{
+    emit_logical_and_compute, emit_logical_and_uncompute_measurement,
+    emit_logical_and_uncompute_unitary, synthesize_ccz_4t_measurement,
+    synthesize_toffoli_4t_measurement, ToffoliDecompositionMode, TOFFOLI_4T_COUNT,
+    TOFFOLI_4T_DEPTH,
+};
 
 use std::collections::BTreeSet;
 

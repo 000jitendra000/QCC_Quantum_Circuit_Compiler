@@ -14,6 +14,7 @@ use qcc::ir::operation::Operation;
 use qcc::ir::parameter::ParameterExpr;
 
 use crate::error::FtqcError;
+use crate::mcx::logical_and::{ToffoliDecompositionMode, TOFFOLI_4T_COUNT, TOFFOLI_4T_DEPTH};
 
 /// Exact tolerance for classifying angles as integer multiples of `pi/4`.
 pub const CLIFFORD_T_ANGLE_TOL: f64 = 1e-12;
@@ -174,6 +175,7 @@ fn accumulate_circuit(
     num_clbits: usize,
     qubit_t_depth: &mut [usize],
     acc: &mut Accumulator,
+    toffoli_mode: ToffoliDecompositionMode,
 ) -> Result<(), FtqcError> {
     let order = circuit
         .graph
@@ -222,14 +224,30 @@ fn accumulate_circuit(
                         qubit_t_depth[qubits[0].0] += 1;
                     }
                     ("ccx" | "toffoli" | "ccz", 3, 0) => {
-                        acc.t_count += TOFFOLI_T_COUNT;
+                        let (tc, td) = match toffoli_mode {
+                            ToffoliDecompositionMode::Standard7T => {
+                                (TOFFOLI_T_COUNT, TOFFOLI_T_DEPTH)
+                            }
+                            ToffoliDecompositionMode::MeasurementAssisted4T => {
+                                (TOFFOLI_4T_COUNT, TOFFOLI_4T_DEPTH)
+                            }
+                        };
+                        acc.t_count += tc;
                         let sync = qubit_t_depth[qubits[0].0]
                             .max(qubit_t_depth[qubits[1].0])
                             .max(qubit_t_depth[qubits[2].0])
-                            + TOFFOLI_T_DEPTH;
+                            + td;
                         for q in qubits {
                             qubit_t_depth[q.0] = sync;
                         }
+                    }
+                    ("cs" | "csdg" | "csx", 2, 0) => {
+                        // CS(a, b) = T(a) T(b) CX(a, b) Tdg(b) CX(a, b) -> 3 T, T-depth 2.
+                        acc.t_count += 3;
+                        acc.cnot_count += 2;
+                        let sync = qubit_t_depth[qubits[0].0].max(qubit_t_depth[qubits[1].0]) + 2;
+                        qubit_t_depth[qubits[0].0] = sync;
+                        qubit_t_depth[qubits[1].0] = sync;
                     }
                     ("sx" | "sxdg", 1, 0) => {
                         // SX = exp(-i pi/4) H S H (Clifford, 0 T)
@@ -340,7 +358,14 @@ fn accumulate_circuit(
             }
             Operation::Classical { .. } => {}
             Operation::ControlFlow { op: cf, .. } => {
-                accumulate_control_flow(cf, num_qubits, num_clbits, qubit_t_depth, acc)?;
+                accumulate_control_flow(
+                    cf,
+                    num_qubits,
+                    num_clbits,
+                    qubit_t_depth,
+                    acc,
+                    toffoli_mode,
+                )?;
             }
         }
     }
@@ -353,6 +378,7 @@ fn accumulate_control_flow(
     num_clbits: usize,
     qubit_t_depth: &mut [usize],
     acc: &mut Accumulator,
+    toffoli_mode: ToffoliDecompositionMode,
 ) -> Result<(), FtqcError> {
     match cf {
         ControlFlowOp::IfElse {
@@ -368,12 +394,20 @@ fn accumulate_control_flow(
                 num_clbits,
                 &mut then_depths,
                 &mut then_acc,
+                toffoli_mode,
             )?;
 
             let mut else_depths = qubit_t_depth.to_vec();
             let mut else_acc = Accumulator::default();
             if let Some(eb) = else_body {
-                accumulate_circuit(eb, num_qubits, num_clbits, &mut else_depths, &mut else_acc)?;
+                accumulate_circuit(
+                    eb,
+                    num_qubits,
+                    num_clbits,
+                    &mut else_depths,
+                    &mut else_acc,
+                    toffoli_mode,
+                )?;
             }
 
             then_acc.max_with(&else_acc);
@@ -401,6 +435,7 @@ fn accumulate_control_flow(
                     num_clbits,
                     &mut arm_depths,
                     &mut arm_acc,
+                    toffoli_mode,
                 )?;
                 worst_acc.max_with(&arm_acc);
                 for (wd, ad) in worst_depths.iter_mut().zip(arm_depths.iter()) {
@@ -410,7 +445,14 @@ fn accumulate_control_flow(
             if let Some(db) = default_body {
                 let mut def_depths = qubit_t_depth.to_vec();
                 let mut def_acc = Accumulator::default();
-                accumulate_circuit(db, num_qubits, num_clbits, &mut def_depths, &mut def_acc)?;
+                accumulate_circuit(
+                    db,
+                    num_qubits,
+                    num_clbits,
+                    &mut def_depths,
+                    &mut def_acc,
+                    toffoli_mode,
+                )?;
                 worst_acc.max_with(&def_acc);
                 for (wd, dd) in worst_depths.iter_mut().zip(def_depths.iter()) {
                     *wd = (*wd).max(*dd);
@@ -432,6 +474,7 @@ fn accumulate_control_flow(
                 num_clbits,
                 &mut body_depths,
                 &mut body_acc,
+                toffoli_mode,
             )?;
             match max_iterations {
                 Some(0) => {
@@ -459,13 +502,30 @@ fn accumulate_control_flow(
     Ok(())
 }
 
-/// Computes exact `Clifford+T` resource counts and causal DAG `T`-depth for `circuit`.
+/// Computes exact `Clifford+T` resource counts and causal DAG `T`-depth for `circuit`
+/// using the default [`ToffoliDecompositionMode::Standard7T`] model.
 pub fn estimate_ftqc_resources(circuit: &Circuit) -> Result<CircuitFtqcResources, FtqcError> {
+    estimate_ftqc_resources_with_mode(circuit, ToffoliDecompositionMode::Standard7T)
+}
+
+/// Computes exact `Clifford+T` resource counts and causal DAG `T`-depth for `circuit`
+/// under the selected [`ToffoliDecompositionMode`].
+pub fn estimate_ftqc_resources_with_mode(
+    circuit: &Circuit,
+    toffoli_mode: ToffoliDecompositionMode,
+) -> Result<CircuitFtqcResources, FtqcError> {
     let n_q = circuit.num_qubits();
     let n_c = circuit.num_classical_bits();
     let mut qubit_t_depth = vec![0usize; n_q];
     let mut acc = Accumulator::default();
-    accumulate_circuit(circuit, n_q, n_c, &mut qubit_t_depth, &mut acc)?;
+    accumulate_circuit(
+        circuit,
+        n_q,
+        n_c,
+        &mut qubit_t_depth,
+        &mut acc,
+        toffoli_mode,
+    )?;
     let t_depth = qubit_t_depth.into_iter().max().unwrap_or(0);
     let is_exact_clifford_t = acc.non_clifford_t_angles.is_empty();
 

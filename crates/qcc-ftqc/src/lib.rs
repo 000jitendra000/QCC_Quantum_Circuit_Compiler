@@ -56,6 +56,7 @@ pub mod error;
 pub mod error_budget;
 #[cfg(feature = "experimental-qldpc")]
 pub mod experimental_qldpc;
+pub mod gridsynth;
 pub mod lattice_surgery;
 pub mod magic_state;
 pub mod mcx;
@@ -73,6 +74,10 @@ pub use experimental_qldpc::{
     hypergraph_product, planar_surface_9_1_3, repetition_parity_check, steane_7_1_3, BinaryMatrix,
     CssCode, CssCodeSummary, QldpcSurgeryConfig, QldpcSurgeryReport,
 };
+pub use gridsynth::{
+    decompose_circuit_gridsynth, synthesize_rz_gridsynth, GridsynthCircuitResult, GridsynthConfig,
+    GridsynthResult,
+};
 pub use lattice_surgery::{
     compile_lattice_surgery, extract_pbc, pbc_to_verification_circuit, route_pbc_vdp,
     schedule_error_budget, validate_lattice_surgery_schedule, CodeFamily, DataPatchSpec, EdgeDir,
@@ -81,11 +86,15 @@ pub use lattice_surgery::{
 };
 pub use magic_state::{estimate_magic_state_demand, DistillationFactorySpec, MagicStateDemand};
 pub use mcx::{
-    synthesize_mcx, validate_mcx_spec, McxAncillaMode, McxConfig, McxSpec, McxSynthesisResult,
+    emit_logical_and_compute, emit_logical_and_uncompute_measurement,
+    emit_logical_and_uncompute_unitary, synthesize_ccz_4t_measurement, synthesize_mcx,
+    synthesize_toffoli_4t_measurement, validate_mcx_spec, McxAncillaMode, McxConfig, McxSpec,
+    McxSynthesisResult, ToffoliDecompositionMode, TOFFOLI_4T_COUNT, TOFFOLI_4T_DEPTH,
 };
 pub use resources::{
-    classify_rotation_angle, estimate_ftqc_resources, AngleClass, CircuitFtqcResources,
-    NonCliffordTAngle, CLIFFORD_T_ANGLE_TOL, TOFFOLI_T_COUNT, TOFFOLI_T_DEPTH,
+    classify_rotation_angle, estimate_ftqc_resources, estimate_ftqc_resources_with_mode,
+    AngleClass, CircuitFtqcResources, NonCliffordTAngle, CLIFFORD_T_ANGLE_TOL, TOFFOLI_T_COUNT,
+    TOFFOLI_T_DEPTH,
 };
 pub use solovay_kitaev::{
     evaluate_sequence_matrix, group_commutator_decompose, peephole_simplify,

@@ -86,4 +86,8 @@ pub enum FtqcError {
     /// Lattice surgery floorplan, PBC extraction, routing, or validation error.
     #[error("lattice surgery error: {0}")]
     LatticeSurgeryError(String),
+
+    /// Ross–Selinger / Gridsynth synthesis configuration or solver error.
+    #[error("gridsynth error: {0}")]
+    GridsynthError(String),
 }
