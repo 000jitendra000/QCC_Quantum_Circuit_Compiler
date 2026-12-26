@@ -29,6 +29,18 @@ struct QirEmitter {
     base_measured_qubits: BTreeSet<usize>,
     /// Tracks whether any measurement has appeared in Base Profile.
     base_seen_measure: bool,
+    /// Adaptive Profile: maps logical classical bit index -> current active static result slot.
+    active_result_slot: BTreeMap<usize, usize>,
+    /// Adaptive Profile: monotonically increasing allocator for fresh static result slots.
+    next_result_slot: usize,
+    /// Current nesting depth inside `if`/`else`/`switch` branches.
+    in_branch_depth: usize,
+    /// Current nesting depth inside `while` loop bodies.
+    in_loop_depth: usize,
+    /// Adaptive capability tracking: whether any `reset` intrinsic was emitted.
+    used_reset: bool,
+    /// Adaptive capability tracking: whether any `while` backwards branch was emitted.
+    used_while: bool,
     /// Result indices recorded at function exit (sorted, deduplicated).
     recorded_results: BTreeSet<usize>,
     next_ssa: usize,
@@ -47,6 +59,12 @@ impl QirEmitter {
             base_next_result: 0,
             base_measured_qubits: BTreeSet::new(),
             base_seen_measure: false,
+            active_result_slot: BTreeMap::new(),
+            next_result_slot: num_clbits,
+            in_branch_depth: 0,
+            in_loop_depth: 0,
+            used_reset: false,
+            used_while: false,
             recorded_results: BTreeSet::new(),
             next_ssa: 0,
             next_block: 0,
@@ -106,7 +124,12 @@ impl QirEmitter {
         }
         self.declare(INTRINSIC_READ_RESULT);
         let ssa = self.fresh_ssa("r");
-        let rptr = opaque_static_ptr(clbit);
+        let slot = self
+            .active_result_slot
+            .get(&clbit)
+            .copied()
+            .unwrap_or(clbit);
+        let rptr = opaque_static_ptr(slot);
         writeln!(
             self.body,
             "  {ssa} = call i1 @{}(ptr {rptr})",
@@ -324,11 +347,28 @@ impl QirEmitter {
                     self.base_measured_qubits.insert(qubit.0);
                     let idx = self.base_next_result;
                     self.base_next_result += 1;
+                    self.recorded_results.insert(idx);
                     idx
                 } else {
-                    destination.0
+                    let slot = if self.in_branch_depth == 0 && self.in_loop_depth == 0 {
+                        if !self.active_result_slot.contains_key(&destination.0) {
+                            destination.0
+                        } else {
+                            let fresh = self.next_result_slot;
+                            self.next_result_slot += 1;
+                            fresh
+                        }
+                    } else {
+                        // Inside branches or while loops, share a fixed static slot per clbit so
+                        // post-join reads and bounded dynamic iterations never alias or grow.
+                        *self
+                            .active_result_slot
+                            .entry(destination.0)
+                            .or_insert(destination.0)
+                    };
+                    self.active_result_slot.insert(destination.0, slot);
+                    slot
                 };
-                self.recorded_results.insert(res_idx);
                 self.emit_call(
                     INTRINSIC_MZ,
                     &[
@@ -344,6 +384,7 @@ impl QirEmitter {
                         "active reset is forbidden in QIR Base Profile".to_string(),
                     ));
                 }
+                self.used_reset = true;
                 self.emit_call(
                     INTRINSIC_RESET,
                     &[format!("ptr {}", opaque_static_ptr(qubit.0))],
@@ -402,12 +443,16 @@ impl QirEmitter {
                     .expect("writing to String cannot fail");
 
                     writeln!(self.body, "\n{then_lbl}:").expect("writing to String cannot fail");
+                    self.in_branch_depth += 1;
                     self.emit_circuit_body(then_body)?;
+                    self.in_branch_depth -= 1;
                     writeln!(self.body, "  br label %{merge_lbl}")
                         .expect("writing to String cannot fail");
 
                     writeln!(self.body, "\n{else_lbl}:").expect("writing to String cannot fail");
+                    self.in_branch_depth += 1;
                     self.emit_circuit_body(eb)?;
+                    self.in_branch_depth -= 1;
                     writeln!(self.body, "  br label %{merge_lbl}")
                         .expect("writing to String cannot fail");
                 } else {
@@ -418,7 +463,9 @@ impl QirEmitter {
                     .expect("writing to String cannot fail");
 
                     writeln!(self.body, "\n{then_lbl}:").expect("writing to String cannot fail");
+                    self.in_branch_depth += 1;
                     self.emit_circuit_body(then_body)?;
+                    self.in_branch_depth -= 1;
                     writeln!(self.body, "  br label %{merge_lbl}")
                         .expect("writing to String cannot fail");
                 }
@@ -429,6 +476,7 @@ impl QirEmitter {
                 body,
                 max_iterations,
             } => {
+                self.used_while = true;
                 let cond_lbl = self.fresh_block("while_cond");
                 let body_lbl = self.fresh_block("while_body");
                 let exit_lbl = self.fresh_block("while_exit");
@@ -448,7 +496,9 @@ impl QirEmitter {
                 .expect("writing to String cannot fail");
 
                 writeln!(self.body, "\n{body_lbl}:").expect("writing to String cannot fail");
+                self.in_loop_depth += 1;
                 self.emit_circuit_body(body)?;
+                self.in_loop_depth -= 1;
                 writeln!(self.body, "  br label %{cond_lbl}")
                     .expect("writing to String cannot fail");
 
@@ -481,14 +531,18 @@ impl QirEmitter {
 
                 for (_, blk, arm_body) in arm_entries {
                     writeln!(self.body, "\n{blk}:").expect("writing to String cannot fail");
+                    self.in_branch_depth += 1;
                     self.emit_circuit_body(arm_body)?;
+                    self.in_branch_depth -= 1;
                     writeln!(self.body, "  br label %{merge_lbl}")
                         .expect("writing to String cannot fail");
                 }
 
                 writeln!(self.body, "\n{def_lbl}:").expect("writing to String cannot fail");
                 if let Some(db) = default_body {
+                    self.in_branch_depth += 1;
                     self.emit_circuit_body(db)?;
+                    self.in_branch_depth -= 1;
                 }
                 writeln!(self.body, "  br label %{merge_lbl}")
                     .expect("writing to String cannot fail");
@@ -520,7 +574,13 @@ pub fn emit_qir(circuit: &Circuit, options: &QirEmitOptions) -> Result<String, Q
     emitter.emit_circuit_body(circuit)?;
 
     // Record output results deterministically before `ret void`.
-    let recorded: Vec<usize> = emitter.recorded_results.iter().copied().collect();
+    let recorded: Vec<usize> = if profile == QirProfile::Base {
+        emitter.recorded_results.iter().copied().collect()
+    } else {
+        // Record each classical bit's final active static result handle (sorted by slot).
+        let unique: BTreeSet<usize> = emitter.active_result_slot.values().copied().collect();
+        unique.into_iter().collect()
+    };
     if recorded.len() > 1 {
         emitter.emit_call(
             INTRINSIC_RECORD_TUPLE,
@@ -541,11 +601,13 @@ pub fn emit_qir(circuit: &Circuit, options: &QirEmitOptions) -> Result<String, Q
     let req_results = if profile == QirProfile::Base {
         emitter.base_next_result
     } else {
-        recorded
-            .last()
-            .map(|&idx| idx + 1)
-            .unwrap_or(0)
-            .max(circuit.num_classical_bits())
+        emitter.next_result_slot.max(
+            recorded
+                .last()
+                .map(|&idx| idx + 1)
+                .unwrap_or(0)
+                .max(circuit.num_classical_bits()),
+        )
     };
     let req_qubits = circuit.num_qubits();
     let gphase_str = format_llvm_double(emitter.accumulated_global_phase, "global_phase")?;
@@ -561,8 +623,20 @@ pub fn emit_qir(circuit: &Circuit, options: &QirEmitOptions) -> Result<String, Q
     writeln!(out, "}}").expect("writing to String cannot fail");
     writeln!(out).expect("writing to String cannot fail");
 
+    let mut has_irreversible_attr = false;
     for sig in emitter.decls.values() {
-        writeln!(out, "{}", sig.format_declare()).expect("writing to String cannot fail");
+        let is_irrev = profile == QirProfile::Adaptive
+            && matches!(
+                sig.kind,
+                crate::backend::qir::intrinsics::QirIntrinsicKind::Measurement
+                    | crate::backend::qir::intrinsics::QirIntrinsicKind::Reset
+            );
+        if is_irrev {
+            has_irreversible_attr = true;
+            writeln!(out, "{} #1", sig.format_declare()).expect("writing to String cannot fail");
+        } else {
+            writeln!(out, "{}", sig.format_declare()).expect("writing to String cannot fail");
+        }
     }
     writeln!(out).expect("writing to String cannot fail");
 
@@ -577,23 +651,63 @@ pub fn emit_qir(circuit: &Circuit, options: &QirEmitOptions) -> Result<String, Q
         profile.as_attr_str()
     )
     .expect("writing to String cannot fail");
+    if has_irreversible_attr {
+        writeln!(out, "attributes #1 = {{ \"irreversible\" }}")
+            .expect("writing to String cannot fail");
+    }
     writeln!(out).expect("writing to String cannot fail");
-    writeln!(out, "!llvm.module.flags = !{{!0, !1, !2, !3}}")
+    if profile == QirProfile::Adaptive {
+        writeln!(out, "!llvm.module.flags = !{{!0, !1, !2, !3, !4, !5, !6}}")
+            .expect("writing to String cannot fail");
+        writeln!(out, "!0 = !{{i32 1, !\"qir_major_version\", i32 2}}")
+            .expect("writing to String cannot fail");
+        writeln!(out, "!1 = !{{i32 7, !\"qir_minor_version\", i32 0}}")
+            .expect("writing to String cannot fail");
+        writeln!(
+            out,
+            "!2 = !{{i32 1, !\"dynamic_qubit_management\", i1 false}}"
+        )
         .expect("writing to String cannot fail");
-    writeln!(out, "!0 = !{{i32 1, !\"qir_major_version\", i32 2}}")
+        writeln!(
+            out,
+            "!3 = !{{i32 1, !\"dynamic_result_management\", i1 false}}"
+        )
         .expect("writing to String cannot fail");
-    writeln!(out, "!1 = !{{i32 7, !\"qir_minor_version\", i32 0}}")
+        writeln!(
+            out,
+            "!4 = !{{i32 1, !\"qubit_resetting\", i1 {}}}",
+            emitter.used_reset
+        )
         .expect("writing to String cannot fail");
-    writeln!(
-        out,
-        "!2 = !{{i32 1, !\"dynamic_qubit_management\", i1 false}}"
-    )
-    .expect("writing to String cannot fail");
-    writeln!(
-        out,
-        "!3 = !{{i32 1, !\"dynamic_result_management\", i1 false}}"
-    )
-    .expect("writing to String cannot fail");
+        writeln!(
+            out,
+            "!5 = !{{i32 1, !\"backwards_branching\", i1 {}}}",
+            emitter.used_while
+        )
+        .expect("writing to String cannot fail");
+        writeln!(
+            out,
+            "!6 = !{{i32 1, !\"irreversible_result_interpretation\", i1 true}}"
+        )
+        .expect("writing to String cannot fail");
+    } else {
+        writeln!(out, "!llvm.module.flags = !{{!0, !1, !2, !3}}")
+            .expect("writing to String cannot fail");
+        writeln!(out, "!0 = !{{i32 1, !\"qir_major_version\", i32 2}}")
+            .expect("writing to String cannot fail");
+        writeln!(out, "!1 = !{{i32 7, !\"qir_minor_version\", i32 0}}")
+            .expect("writing to String cannot fail");
+        writeln!(
+            out,
+            "!2 = !{{i32 1, !\"dynamic_qubit_management\", i1 false}}"
+        )
+        .expect("writing to String cannot fail");
+        writeln!(
+            out,
+            "!3 = !{{i32 1, !\"dynamic_result_management\", i1 false}}"
+        )
+        .expect("writing to String cannot fail");
+    }
 
     Ok(out)
 }

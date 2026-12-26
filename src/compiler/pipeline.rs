@@ -1802,11 +1802,62 @@ impl CompilerPipeline {
                 .unwrap_or(0),
         };
 
-        let verification_report = VerificationStageReport {
-            status: VerificationStatus::SkippedNonUnitary,
-            is_equivalent: false,
-            phase_difference: None,
-            max_amplitude_diff: None,
+        let verification_report = if !self.config.verification.enabled {
+            VerificationStageReport {
+                status: VerificationStatus::Disabled,
+                is_equivalent: false,
+                phase_difference: None,
+                max_amplitude_diff: None,
+            }
+        } else if num_physical <= 6 {
+            let sim_cfg = crate::simulator::DynamicSimulationConfig::default();
+            match (
+                crate::simulator::enumerate_dynamic_branches(circuit, &sim_cfg),
+                crate::simulator::enumerate_dynamic_branches(&final_phys_circuit, &sim_cfg),
+            ) {
+                (Ok(ref_dist), Ok(phys_dist)) => {
+                    let fid = crate::simulator::classical_fidelity_1_minus_tvd(
+                        &ref_dist.probabilities,
+                        &phys_dist.probabilities,
+                    );
+                    let tvd = (1.0 - fid).max(0.0);
+                    if fid >= 1.0 - 1e-9 {
+                        VerificationStageReport {
+                            status: VerificationStatus::VerifiedEquivalent,
+                            is_equivalent: true,
+                            phase_difference: None,
+                            max_amplitude_diff: Some(tvd),
+                        }
+                    } else {
+                        VerificationStageReport {
+                            status: VerificationStatus::VerifiedNotEquivalent {
+                                reason: format!(
+                                    "dynamic branch distribution mismatch: 1 - TVD = {fid:.12} < 1 - 1e-9 (TVD = {tvd:.3e})"
+                                ),
+                            },
+                            is_equivalent: false,
+                            phase_difference: None,
+                            max_amplitude_diff: Some(tvd),
+                        }
+                    }
+                }
+                _ => VerificationStageReport {
+                    status: VerificationStatus::SkippedNonUnitary,
+                    is_equivalent: false,
+                    phase_difference: None,
+                    max_amplitude_diff: None,
+                },
+            }
+        } else {
+            VerificationStageReport {
+                status: VerificationStatus::SkippedExceedsQubitLimit {
+                    qubit_count: num_physical,
+                    max_allowed: 6,
+                },
+                is_equivalent: false,
+                phase_difference: None,
+                max_amplitude_diff: None,
+            }
         };
 
         let config_summary = CompilerConfigSummary {

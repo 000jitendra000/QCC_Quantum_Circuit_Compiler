@@ -137,22 +137,27 @@ fn prob_one(state: &StateVector, qubit: usize) -> f64 {
     p1.clamp(0.0, 1.0)
 }
 
-/// Projects `state` onto `outcome` for `qubit` and renormalizes.
+/// Projects `state` onto `outcome` for `qubit` and renormalizes using the exact post-projection
+/// norm (preventing catastrophic drift when `1.0 - p1` is near machine epsilon).
 fn project_and_normalize(
     state: &mut StateVector,
     qubit: usize,
     outcome: bool,
-    prob: f64,
+    _prob: f64,
 ) -> Result<(), ExecutionError> {
     let bit = 1usize << qubit;
-    let scale = 1.0 / prob.sqrt();
     let amps = state.amplitudes_mut();
+    let mut actual_norm_sq = 0.0f64;
     for (idx, amp) in amps.iter_mut().enumerate() {
         if ((idx & bit) != 0) == outcome {
-            *amp *= scale;
+            actual_norm_sq += amp.norm_sqr();
         } else {
             *amp = Complex64::new(0.0, 0.0);
         }
+    }
+    let scale = 1.0 / actual_norm_sq.sqrt().max(1e-300);
+    for amp in amps.iter_mut() {
+        *amp *= scale;
     }
     Ok(())
 }

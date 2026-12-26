@@ -41,3 +41,6 @@ mod multi_vendor_targets;
 
 #[path = "compiler/dynamic_phase_d1.rs"]
 mod dynamic_phase_d1;
+
+#[path = "compiler/dynamic_phase_d2.rs"]
+mod dynamic_phase_d2;

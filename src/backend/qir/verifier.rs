@@ -89,6 +89,37 @@ pub enum QirVerifyError {
         /// Specific rule violated.
         detail: String,
     },
+
+    /// CFG reachability error (unreachable dead basic block).
+    #[error("unreachable basic block '{block}'")]
+    UnreachableBlock {
+        /// Unreachable block label.
+        block: String,
+    },
+
+    /// SSA dominance violation (`%ssa` used without being dominated by its definition).
+    #[error("line {line}: SSA dominance violation for '{ssa}' in block '{block}'")]
+    DominanceViolation {
+        /// 1-based line number of offending use.
+        line: usize,
+        /// Offending SSA identifier.
+        ssa: String,
+        /// Block containing the offending use.
+        block: String,
+    },
+
+    /// Static qubit or result pointer index exceeds declared `required_num_*` bound.
+    #[error("line {line}: {kind} index {index} exceeds declared required_num_{kind}s={limit}")]
+    StaticResourceOverflow {
+        /// 1-based line number.
+        line: usize,
+        /// `"qubit"` or `"result"`.
+        kind: &'static str,
+        /// Referenced static handle index.
+        index: usize,
+        /// Declared attribute bound.
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -188,12 +219,17 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
     let mut seen_entry_func = false;
     let mut current_block: Option<(String, bool)> = None;
     let mut defined_labels: BTreeSet<String> = BTreeSet::new();
+    let mut block_order: Vec<String> = Vec::new();
+    let mut block_succs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut block_instrs: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    let mut ssa_def_loc: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut referenced_labels: Vec<(usize, String)> = Vec::new();
     let mut ssa_defs: BTreeSet<String> = BTreeSet::new();
     let mut num_calls = 0usize;
     let mut qis_call_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut base_seen_mz = false;
     let mut in_switch = false;
+    let mut switch_block: Option<String> = None;
 
     for (idx, raw) in lines.iter().enumerate() {
         let line_no = idx + 1;
@@ -224,10 +260,14 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
         // Handle multi-line `switch i64 ..., label %def [ ... ]`.
         if in_switch {
             if let Some(lbl) = extract_label_after(line, "label %") {
-                referenced_labels.push((line_no, lbl));
+                referenced_labels.push((line_no, lbl.clone()));
+                if let Some(ref sb) = switch_block {
+                    block_succs.entry(sb.clone()).or_default().push(lbl);
+                }
             }
             if line.contains(']') {
                 in_switch = false;
+                switch_block = None;
             }
             continue;
         }
@@ -248,6 +288,9 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
                     "line {line_no}: duplicate basic block label '{lbl}'"
                 )));
             }
+            block_order.push(lbl.clone());
+            block_succs.entry(lbl.clone()).or_default();
+            block_instrs.entry(lbl.clone()).or_default();
             current_block = Some((lbl, false));
             continue;
         }
@@ -265,14 +308,24 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
             });
         }
 
+        let instr_idx = {
+            let list = block_instrs.entry(cur_lbl.clone()).or_default();
+            let pos = list.len();
+            list.push((line_no, line.to_string()));
+            pos
+        };
+
         // SSA single-assignment check.
         if let Some((lhs, _)) = line.split_once(" = ") {
             let lhs = lhs.trim();
-            if lhs.starts_with('%') && !ssa_defs.insert(lhs.to_string()) {
-                return Err(QirVerifyError::DuplicateSsaDef {
-                    line: line_no,
-                    name: lhs.to_string(),
-                });
+            if lhs.starts_with('%') {
+                if !ssa_defs.insert(lhs.to_string()) {
+                    return Err(QirVerifyError::DuplicateSsaDef {
+                        line: line_no,
+                        name: lhs.to_string(),
+                    });
+                }
+                ssa_def_loc.insert(lhs.to_string(), (cur_lbl.clone(), instr_idx));
             }
         }
 
@@ -288,7 +341,15 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
                     detail: "branch instruction 'br' forbidden in Base Profile".to_string(),
                 });
             }
-            collect_all_labels(line, line_no, &mut referenced_labels);
+            let mut local_labels = Vec::new();
+            collect_all_labels(line, line_no, &mut local_labels);
+            for (ln, lbl) in local_labels {
+                block_succs
+                    .entry(cur_lbl.clone())
+                    .or_default()
+                    .push(lbl.clone());
+                referenced_labels.push((ln, lbl));
+            }
             *terminated = true;
             continue;
         }
@@ -299,9 +360,18 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
                     detail: "switch instruction forbidden in Base Profile".to_string(),
                 });
             }
-            collect_all_labels(line, line_no, &mut referenced_labels);
+            let mut local_labels = Vec::new();
+            collect_all_labels(line, line_no, &mut local_labels);
+            for (ln, lbl) in local_labels {
+                block_succs
+                    .entry(cur_lbl.clone())
+                    .or_default()
+                    .push(lbl.clone());
+                referenced_labels.push((ln, lbl));
+            }
             if !line.contains(']') {
                 in_switch = true;
+                switch_block = Some(cur_lbl.clone());
             }
             *terminated = true;
             continue;
@@ -337,6 +407,14 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
                     if callee.starts_with("__quantum__qis__") {
                         *qis_call_counts.entry(callee.clone()).or_default() += 1;
                     }
+                    // Adaptive/Base static qubit & result pointer bound checks.
+                    check_static_resource_bounds(
+                        line,
+                        line_no,
+                        &callee,
+                        required_num_qubits,
+                        required_num_results,
+                    )?;
                     if profile == QirProfile::Base {
                         if callee == "__quantum__qis__reset__body" {
                             return Err(QirVerifyError::BaseProfileViolation {
@@ -381,6 +459,120 @@ pub fn verify_qir_module(text: &str) -> Result<QirVerificationReport, QirVerifyE
             return Err(QirVerifyError::InvalidLabel(format!(
                 "line {line_no}: dangling branch target '%{target}'"
             )));
+        }
+    }
+
+    // Pass 3: CFG reachability from entry block.
+    if let Some(entry_lbl) = block_order.first() {
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        let mut work = vec![entry_lbl.clone()];
+        reachable.insert(entry_lbl.clone());
+        while let Some(b) = work.pop() {
+            if let Some(succs) = block_succs.get(&b) {
+                for s in succs {
+                    if reachable.insert(s.clone()) {
+                        work.push(s.clone());
+                    }
+                }
+            }
+        }
+        for lbl in &block_order {
+            if !reachable.contains(lbl) {
+                return Err(QirVerifyError::UnreachableBlock { block: lbl.clone() });
+            }
+        }
+
+        // Pass 4: Exact iterative fixed-point dominator sets & strict SSA dominance verification.
+        let mut preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for lbl in &block_order {
+            preds.entry(lbl.clone()).or_default();
+        }
+        for (src, succs) in &block_succs {
+            for dst in succs {
+                preds.entry(dst.clone()).or_default().push(src.clone());
+            }
+        }
+
+        let all_blocks: BTreeSet<String> = block_order.iter().cloned().collect();
+        let mut dom: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for lbl in &block_order {
+            if lbl == entry_lbl {
+                let mut s = BTreeSet::new();
+                s.insert(entry_lbl.clone());
+                dom.insert(lbl.clone(), s);
+            } else {
+                dom.insert(lbl.clone(), all_blocks.clone());
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for lbl in &block_order {
+                if lbl == entry_lbl {
+                    continue;
+                }
+                let p_list = &preds[lbl];
+                let mut new_dom = if let Some(first_p) = p_list.first() {
+                    let mut inter = dom[first_p].clone();
+                    for other_p in p_list.iter().skip(1) {
+                        inter.retain(|x| dom[other_p].contains(x));
+                    }
+                    inter
+                } else {
+                    BTreeSet::new()
+                };
+                new_dom.insert(lbl.clone());
+                if new_dom != dom[lbl] {
+                    dom.insert(lbl.clone(), new_dom);
+                    changed = true;
+                }
+            }
+        }
+
+        for lbl in &block_order {
+            let Some(instrs) = block_instrs.get(lbl) else {
+                continue;
+            };
+            let dom_set = &dom[lbl];
+            for (instr_idx, (line_no, instr)) in instrs.iter().enumerate() {
+                let rhs = match instr.split_once(" = ") {
+                    Some((_, r)) => r,
+                    None => instr.as_str(),
+                };
+                if rhs.trim_start().starts_with("phi ") {
+                    // For `phi ty [ %v, %pred ], ...`, verify `%v` is dominated by `%pred`.
+                    for (val, pred_lbl) in extract_phi_incoming(rhs) {
+                        if let Some((def_blk, _)) = ssa_def_loc.get(&val) {
+                            let pred_dom = dom.get(&pred_lbl);
+                            if !pred_dom.is_some_and(|ds| ds.contains(def_blk)) {
+                                return Err(QirVerifyError::DominanceViolation {
+                                    line: *line_no,
+                                    ssa: val,
+                                    block: lbl.clone(),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for used in extract_ssa_uses(rhs) {
+                    if let Some((def_blk, def_idx)) = ssa_def_loc.get(&used) {
+                        let dominated = if def_blk == lbl {
+                            *def_idx < instr_idx
+                        } else {
+                            dom_set.contains(def_blk)
+                        };
+                        if !dominated {
+                            return Err(QirVerifyError::DominanceViolation {
+                                line: *line_no,
+                                ssa: used,
+                                block: lbl.clone(),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -506,4 +698,144 @@ fn collect_all_labels(line: &str, line_no: usize, out: &mut Vec<(usize, String)>
         }
         rest = after;
     }
+}
+
+/// Checks that static `inttoptr (i64 N to ptr)` qubit/result handles stay within
+/// `required_num_qubits` / `required_num_results`.
+fn check_static_resource_bounds(
+    line: &str,
+    line_no: usize,
+    callee: &str,
+    req_qubits: usize,
+    req_results: usize,
+) -> Result<(), QirVerifyError> {
+    let lparen = match line.find('(') {
+        Some(i) => i,
+        None => return Ok(()),
+    };
+    let rparen = match line.rfind(')') {
+        Some(i) => i,
+        None => return Ok(()),
+    };
+    if rparen <= lparen {
+        return Ok(());
+    }
+    let raw_args = &line[lparen + 1..rparen];
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in raw_args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(raw_args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw_args[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+
+    let parse_ptr_idx = |arg: &str| -> Option<usize> {
+        let s = arg.strip_prefix("ptr ")?.trim();
+        let inner = s.strip_prefix("inttoptr")?.trim();
+        let inner = inner.strip_prefix('(')?.strip_suffix(')')?.trim();
+        let inner = inner.strip_prefix("i64 ")?.trim();
+        let num = inner.strip_suffix("to ptr")?.trim();
+        num.parse::<usize>().ok()
+    };
+
+    let check = |kind: &'static str, idx: usize, limit: usize| -> Result<(), QirVerifyError> {
+        if idx >= limit {
+            Err(QirVerifyError::StaticResourceOverflow {
+                line: line_no,
+                kind,
+                index: idx,
+                limit,
+            })
+        } else {
+            Ok(())
+        }
+    };
+
+    match callee {
+        "__quantum__qis__mz__body" => {
+            if let Some(q) = args.first().and_then(|a| parse_ptr_idx(a)) {
+                check("qubit", q, req_qubits)?;
+            }
+            if let Some(r) = args.get(1).and_then(|a| parse_ptr_idx(a)) {
+                check("result", r, req_results)?;
+            }
+        }
+        "__quantum__rt__read_result" | "__quantum__rt__result_record_output" => {
+            if let Some(r) = args.first().and_then(|a| parse_ptr_idx(a)) {
+                check("result", r, req_results)?;
+            }
+        }
+        c if c.starts_with("__quantum__qis__") => {
+            for a in &args {
+                if let Some(q) = parse_ptr_idx(a) {
+                    check("qubit", q, req_qubits)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Extracts SSA value references (`%foo`) from an instruction RHS, excluding `label %blk`.
+fn extract_ssa_uses(rhs: &str) -> Vec<String> {
+    let mut uses = Vec::new();
+    let bytes = rhs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // Skip basic-block labels preceded by `label `.
+            let prefix = rhs[..i].trim_end();
+            let is_label = prefix.ends_with("label");
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !is_label && i > start + 1 {
+                uses.push(rhs[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    uses
+}
+
+/// Extracts `(%val, pred_label)` pairs from an LLVM `phi` instruction RHS.
+fn extract_phi_incoming(rhs: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut rest = rhs;
+    while let Some(lb) = rest.find('[') {
+        let after = &rest[lb + 1..];
+        let Some(rb) = after.find(']') else {
+            break;
+        };
+        let chunk = &after[..rb];
+        if let Some((v_part, p_part)) = chunk.split_once(',') {
+            let val = v_part.trim();
+            let pred = p_part.trim().trim_start_matches('%');
+            if val.starts_with('%') && !pred.is_empty() {
+                pairs.push((val.to_string(), pred.to_string()));
+            }
+        }
+        rest = &after[rb + 1..];
+    }
+    pairs
 }

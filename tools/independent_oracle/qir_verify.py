@@ -211,7 +211,9 @@ def parse_and_validate_qir(
                     f"line {idx}: forbidden legacy typed pointer {tok!r} (QIR 2.0 requires opaque ptr)"
                 )
         if line.startswith("declare "):
-            m = re.match(r"declare\s+(\S+)\s+@([A-Za-z0-9_.$]+)\((.*)\)$", line)
+            m = re.match(
+                r"declare\s+(\S+)\s+@([A-Za-z0-9_.$]+)\((.*)\)(?:\s+#\d+)?$", line
+            )
             if not m:
                 raise QirValidationError(f"line {idx}: malformed declare: {line!r}")
             ret_ty, name, params_s = m.group(1), m.group(2), m.group(3).strip()
@@ -799,11 +801,52 @@ def verify_qir_text(
     )
 
 
+ADAPTIVE_PROFILE_FIXTURES: dict[str, str] = {
+    "teleportation": (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "qubit[3] q;\nbit[3] c;\n"
+        "x q[0];\nh q[1];\ncx q[1], q[2];\n"
+        "cx q[0], q[1];\nh q[0];\n"
+        "c[0] = measure q[0];\nc[1] = measure q[1];\n"
+        "if (c[1] == true) { x q[2]; }\n"
+        "if (c[0] == true) { z q[2]; }\n"
+        "c[2] = measure q[2];\n"
+    ),
+    "active_reset_remeasure": (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "qubit[1] q;\nbit[1] c;\n"
+        "x q[0];\nc[0] = measure q[0];\n"
+        "reset q[0];\nx q[0];\nc[0] = measure q[0];\n"
+    ),
+    "repeat_until_success_while": (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "qubit[1] q;\nbit[1] c;\n"
+        "x q[0];\nc[0] = measure q[0];\n"
+        "while (c[0] == true) {\n"
+        "  reset q[0];\n"
+        "  h q[0];\n"
+        "  c[0] = measure q[0];\n"
+        "}\n"
+    ),
+    "switch_2bit": (
+        'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+        "qubit[2] q;\nbit[2] c;\n"
+        "x q[0];\nc[0] = measure q[0];\nc[1] = measure q[1];\n"
+        "switch (c) {\n"
+        "  case 0 { x q[0]; }\n"
+        "  case 1 { x q[1]; }\n"
+        "  default { z q[1]; }\n"
+        "}\n"
+        "c[1] = measure q[1];\n"
+    ),
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Independent QIR 2.0 `.ll` validator and execution oracle (Phase 125)."
     )
-    parser.add_argument("ll_file", type=Path, help="Path to QIR 2.0 LLVM IR (.ll) file")
+    parser.add_argument("ll_file", type=Path, nargs="?", help="Path to QIR 2.0 LLVM IR (.ll) file")
     parser.add_argument(
         "--profile",
         choices=["base", "adaptive"],
@@ -813,7 +856,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shots", type=int, default=1024, help="Shot count (default: 1024)")
     parser.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
+    parser.add_argument(
+        "--list-adaptive-fixtures",
+        action="store_true",
+        help="List canonical Adaptive Profile fixtures for CI verification.",
+    )
     args = parser.parse_args(argv)
+    if args.list_adaptive_fixtures:
+        print(json.dumps(sorted(ADAPTIVE_PROFILE_FIXTURES.keys())))
+        return 0
+    if args.ll_file is None:
+        parser.error("ll_file is required unless --list-adaptive-fixtures is passed")
 
     ll_text = args.ll_file.read_text(encoding="utf-8")
     report = verify_qir_text(

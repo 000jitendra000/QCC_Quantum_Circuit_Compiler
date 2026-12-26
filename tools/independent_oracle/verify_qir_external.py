@@ -205,6 +205,44 @@ def build_cases() -> list[QirCase]:
             check_counts=_check_exact("0"),
         ),
         QirCase(
+            name="adaptive_teleportation",
+            profile="adaptive",
+            qasm=(
+                'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+                "qubit[3] q;\nbit[3] c;\n"
+                "x q[0];\nh q[1];\ncx q[1], q[2];\n"
+                "cx q[0], q[1];\nh q[0];\n"
+                "c[0] = measure q[0];\nc[1] = measure q[1];\n"
+                "if (c[1] == true) { x q[2]; }\n"
+                "if (c[0] == true) { z q[2]; }\n"
+                "c[2] = measure q[2];\n"
+            ),
+            extra_args=(),
+            num_results=3,
+            expectation_desc="teleportation of |1> -> q[2]=1 on 100% of shots",
+            check_counts=lambda counts, shots: (
+                sum(counts.values()) == shots and all(k.startswith("1") for k in counts),
+                f"q[2] MSB=1 check across {counts}",
+            ),
+        ),
+        QirCase(
+            name="adaptive_active_reset_remeasure",
+            profile="adaptive",
+            qasm=(
+                'OPENQASM 3.0;\ninclude "stdgates.inc";\n'
+                "qubit[1] q;\nbit[1] c;\n"
+                "x q[0];\nc[0] = measure q[0];\n"
+                "reset q[0];\nx q[0];\nc[0] = measure q[0];\n"
+            ),
+            extra_args=(),
+            num_results=2,
+            expectation_desc="re-measurement after reset allocates 2 distinct result slots",
+            check_counts=lambda counts, shots: (
+                sum(counts.values()) == shots and all(k.endswith("1") for k in counts),
+                f"final slot=1 check across {counts}",
+            ),
+        ),
+        QirCase(
             name="adaptive_rus_while",
             profile="adaptive",
             qasm=(
