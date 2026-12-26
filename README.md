@@ -531,6 +531,47 @@ The `qcc compile` subcommand provides comprehensive per-pass diagnostic and intr
 
 ---
 
+## Dynamic Circuits, QIR 2.0 Adaptive Profile & FTQC Companion (`qcc-ftqc`)
+
+QCC compiles structured dynamic OpenQASM 3 and Qiskit `2.6` circuits (`if`/`else`, `while`, `switch`, bounded `for` unrolling, and mid-circuit `measure`/`reset`) with intra-block `O1`–`O3` optimization, calibration-weighted branch-join reconciliation, and fail-closed static-target capability checks (`ADR-0012`):
+
+- **OpenQASM 3 Bounded `for` Unrolling**: `for int i in [start:end]`, `[start:step:end]` (inclusive `end`, non-zero signed step), and `{v0, v1, ...}` sets up to `MAX_FOR_UNROLL_ITERATIONS = 4096`; untyped `for`, `break`, and `continue` remain fail-closed (`E0005`).
+- **Mid-Circuit `measure`/`reset` Fallback**: Straight-line circuits with mid-circuit `measure`/`reset` (no `ControlFlow`) route cleanly via single-pass forward SABRE under `O0`–`O3`.
+- **QIR 2.0 Adaptive Profile (`--emit-qir adaptive`)**: Emits opaque-`ptr` LLVM 20 IR with `"irreversible"` declarations, accurate `!llvm.module.flags` (`qubit_resetting`, `backwards_branching`, `irreversible_result_interpretation`), monotonic static result-slot tracking across straight-line re-measurements, and an upgraded verifier checking CFG reachability, iterative dominator sets, strict SSA dominance, and static resource bounds.
+- **Small-Circuit Dynamic Verification**: `compile_dynamic()` runs exact `enumerate_dynamic_branches` (`1 - TVD >= 1 - 1e-9`) when `verification.enabled` and `num_physical <= 6` (returning `SkippedExceedsQubitLimit` above 6q).
+
+```python
+from qiskit import QuantumCircuit
+from qiskit.circuit import IfElseOp, Measure, WhileLoopOp
+from qiskit.circuit.library import CXGate, Reset, RZGate, SXGate, XGate
+from qiskit.transpiler import Target
+from qcc_py import compile_dynamic_with_qcc, simulate_dynamic_with_qcc
+
+t = Target(num_qubits=5)
+p1 = {(q,): None for q in range(5)}
+p2 = {(i, i + 1): None for i in range(4)} | {(i + 1, i): None for i in range(4)}
+for gate, props in [(RZGate(0.0), p1), (SXGate(), p1), (XGate(), p1), (CXGate(), p2), (Measure(), p1), (Reset(), p1)]:
+    t.add_instruction(gate, props)
+t.add_instruction(IfElseOp, name="if_else")
+t.add_instruction(WhileLoopOp, name="while_loop")
+
+qc = QuantumCircuit(3, 3)
+qc.x(0); qc.h(1); qc.cx(1, 2); qc.cx(0, 1); qc.h(0)
+qc.measure(0, 0); qc.measure(1, 1)
+with qc.if_test((qc.clbits[1], 1)): qc.x(2)
+with qc.if_test((qc.clbits[0], 1)): qc.z(2)
+qc.measure(2, 2)
+
+compiled, info = compile_dynamic_with_qcc(qc, target=t, opt_level=2)
+counts = simulate_dynamic_with_qcc(compiled, shots=256, seed=42)
+assert info["is_legal"] and all(k.startswith("1") for k in counts)
+print(f"legal={info['is_legal']} shots={sum(counts.values())} outcomes={sorted(counts)}")
+```
+
+For fault-tolerant compilation — pure-Rust Ross–Selinger/`Gridsynth` `Rz(theta)` synthesis, `4-T` measurement-assisted logical-AND Toffoli/`CCZ` gadgets, `T`-par & zero-ancilla Pauli-`T` optimization, the Litinski distillation factory catalog, the joint rotated surface-code spacetime estimator, and `PBC` rotation compression — see [`crates/qcc-ftqc/README.md`](./crates/qcc-ftqc/README.md).
+
+---
+
 ## Compilation Pipeline Overview
 
 The compilation workflow transforms logical quantum circuits into physically executable schedules through strictly verified stages:
