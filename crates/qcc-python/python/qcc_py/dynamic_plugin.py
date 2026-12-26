@@ -10,6 +10,7 @@ from qiskit.circuit import (
     Barrier,
     Clbit,
     ControlFlowOp,
+    ForLoopOp,
     IfElseOp,
     Measure,
     Reset,
@@ -157,10 +158,14 @@ def _body_ops_to_spec(
 Sequence_Like = Any
 
 
+MAX_FOR_UNROLL_ITERATIONS = 4096
+
+
 def _qc_instructions_to_spec(
     qc: QuantumCircuit,
     qubit_index: Mapping[Any, int],
     clbit_index: Mapping[Any, int],
+    _for_iter_budget: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     ops: list[dict[str, Any]] = []
     for inst in qc.data:
@@ -240,6 +245,30 @@ def _qc_instructions_to_spec(
                     "default_ops": default_ops,
                 }
             )
+        elif isinstance(op, ForLoopOp):
+            budget = _for_iter_budget if _for_iter_budget is not None else [0]
+            indexset, loop_param, body = op.params
+            outer_q = list(inst.qubits)
+            outer_c = list(inst.clbits)
+            q_map = {inner_q: outer_q[i] for i, inner_q in enumerate(body.qubits)}
+            c_map = {inner_c: outer_c[i] for i, inner_c in enumerate(body.clbits)}
+            for val in indexset:
+                budget[0] += 1
+                if budget[0] > MAX_FOR_UNROLL_ITERATIONS:
+                    raise ValueError(
+                        f"ForLoopOp unrolling exceeded MAX_FOR_UNROLL_ITERATIONS ({MAX_FOR_UNROLL_ITERATIONS})"
+                    )
+                if loop_param is not None:
+                    bound_body = body.assign_parameters({loop_param: val}, inplace=False)
+                else:
+                    bound_body = body
+                local_q_idx = {iq: qubit_index[q_map[iq]] for iq in bound_body.qubits}
+                local_c_idx = {ic: clbit_index[c_map[ic]] for ic in bound_body.clbits}
+                ops.extend(
+                    _qc_instructions_to_spec(
+                        bound_body, local_q_idx, local_c_idx, _for_iter_budget=budget
+                    )
+                )
         elif isinstance(op, Measure):
             ops.append({"kind": "measure", "qubit": q_idx[0], "clbit": c_idx[0]})
         elif isinstance(op, Reset):

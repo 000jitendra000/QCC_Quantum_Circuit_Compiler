@@ -38,3 +38,6 @@ mod sprint4_v1_1_calibration;
 
 #[path = "compiler/multi_vendor_targets.rs"]
 mod multi_vendor_targets;
+
+#[path = "compiler/dynamic_phase_d1.rs"]
+mod dynamic_phase_d1;

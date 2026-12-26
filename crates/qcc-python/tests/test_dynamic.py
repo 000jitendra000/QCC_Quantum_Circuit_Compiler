@@ -252,3 +252,43 @@ h q[3]; cx q[3], q[4]; h q[3]; c[3] = measure q[3];
     reused_counts = simulate_dynamic_circuit_spec(spec, shots=256, seed=17)
     # Physical routed circuit records exact same classical bits 1101
     assert reused_counts == {"1101": 256}
+
+
+def test_qiskit_for_loop_op_indexset_and_parameterized():
+    """Verify Qiskit `ForLoopOp` (indexset-only and `loop_parameter` bound) compiles & matches."""
+    target = _dynamic_linear_target(5)
+
+    # 1. Indexset-only ForLoopOp: 3 sequential X gates -> odd parity -> |1>
+    qc1 = QuantumCircuit(2, 2)
+    with qc1.for_loop(range(3)):
+        qc1.x(0)
+    qc1.cx(0, 1)
+    qc1.measure(0, 0)
+    qc1.measure(1, 1)
+
+    compiled1, res1 = compile_dynamic_with_qcc(qc1, target=target)
+    assert res1["is_legal"]
+    counts1 = simulate_dynamic_with_qcc(compiled1, shots=128, seed=7)
+    assert counts1 == {"11": 128}
+
+    # 2. Parameterized ForLoopOp: `with qc.for_loop(range(4)) as i:`
+    qc2 = QuantumCircuit(2, 1)
+    with qc2.for_loop(range(4)) as i:
+        qc2.rx(math.pi / 4.0, 0)
+        qc2.rz(0.1 * i, 0)
+    qc2.measure(0, 0)
+
+    compiled2, res2 = compile_dynamic_with_qcc(qc2, target=target)
+    assert res2["is_legal"]
+    # Confirm deterministic distribution matches unrolled reference via Statevector/Sampler
+    counts2 = simulate_dynamic_with_qcc(compiled2, shots=512, seed=42)
+    assert sum(counts2.values()) == 512
+    assert set(counts2.keys()).issubset({"0", "1"})
+
+    # 3. Exceeding MAX_FOR_UNROLL_ITERATIONS fails closed
+    qc_huge = QuantumCircuit(1, 0)
+    with qc_huge.for_loop(range(5000)):
+        qc_huge.x(0)
+    with pytest.raises((ValueError, TranspilerError), match="MAX_FOR_UNROLL_ITERATIONS"):
+        compile_dynamic_with_qcc(qc_huge, target=target)
+

@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod ast;
 pub mod errors;
+pub mod for_unroll;
 pub mod lexer;
 pub mod lowering;
 pub mod parser;
@@ -23,6 +24,7 @@ pub use ast::{
     AstWhileLoop,
 };
 pub use errors::{FrontendError, FrontendResult};
+pub use for_unroll::{unroll_for_loops, MAX_FOR_UNROLL_ITERATIONS};
 pub use lexer::{LexResult, Lexer, LexerLimits};
 pub use lowering::{
     lower_barrier_statement, lower_classical_register_decl, lower_gate_statement,

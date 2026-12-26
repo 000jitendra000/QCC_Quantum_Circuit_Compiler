@@ -66,7 +66,14 @@ impl OpenQasmFrontend {
     /// preserving any [`AstStatement::Unsupported`] statement nodes for diagnostic analysis
     /// and language server inspection.
     pub fn parse_recovering(&self, buffer: &SourceBuffer) -> (AstProgram, Vec<Diagnostic>) {
-        let (tokens, lex_diags) = Lexer::tokenize(buffer);
+        let (tokens, mut lex_diags) = Lexer::tokenize(buffer);
+        let tokens = match crate::frontend::for_unroll::unroll_for_loops(tokens, buffer) {
+            Ok(expanded) => expanded,
+            Err(for_diags) => {
+                lex_diags.extend(for_diags);
+                Vec::new()
+            }
+        };
         let mut parser = Parser::new(buffer, tokens, lex_diags);
         parser.parse_program_recovering()
     }
@@ -136,7 +143,14 @@ impl Frontend for OpenQasmFrontend {
     }
 
     fn parse(&self, buffer: &SourceBuffer) -> FrontendResult<AstProgram> {
-        let (tokens, lex_diags) = Lexer::tokenize(buffer);
+        let (tokens, mut lex_diags) = Lexer::tokenize(buffer);
+        let tokens = match crate::frontend::for_unroll::unroll_for_loops(tokens, buffer) {
+            Ok(expanded) => expanded,
+            Err(for_diags) => {
+                lex_diags.extend(for_diags);
+                return FrontendResult::failure(lex_diags);
+            }
+        };
         let mut parser = Parser::new(buffer, tokens, lex_diags);
         parser.parse_program()
     }

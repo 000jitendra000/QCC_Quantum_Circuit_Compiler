@@ -406,19 +406,19 @@ fn test_unsupported_features_early_rejection() {
         "Expected diagnostic rejecting extern"
     );
 
-    // Since Phase 111 added structured `while` loops for dynamic control flow,
-    // verify that unsupported `for` loops still trigger early loop rejection.
+    // Since Phase 111 added `while` and Track D Phase D1 added bounded typed `for int i in [...]`,
+    // verify that untyped `for` loops still trigger early loop rejection.
     let for_buf = SourceBuffer::new(
         "unsupported_for.qasm",
-        "OPENQASM 3.0;\nqubit[2] q;\nfor int i in [0:1] { h q[0]; }\n",
+        "OPENQASM 3.0;\nqubit[2] q;\nfor i in [0:1] { h q[0]; }\n",
     );
     let for_res = frontend.parse(&for_buf);
-    assert!(!for_res.is_ok(), "Expected for loop to be rejected");
+    assert!(!for_res.is_ok(), "Expected untyped for loop to be rejected");
     assert!(
         for_res.errors().any(|d| d
             .message
             .contains("classical control flow loops ('while'/'for')")),
-        "Expected diagnostic rejecting for loop"
+        "Expected diagnostic rejecting untyped for loop"
     );
 }
 

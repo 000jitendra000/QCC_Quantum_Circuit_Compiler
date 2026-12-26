@@ -413,67 +413,47 @@ impl CompilerPipeline {
         let auto_cal_sabre = auto_cal_active && target.has_usable_2q_calibration_edges();
 
         let mut precomputed_lowered: Option<LoweredCandidate> = None;
-        let (routed_circuit, mut circuit_layout, routing_report) = match &self.config.router {
-            RouterChoice::Sabre(sabre_config) => {
-                let mut cfg = sabre_config.clone();
-                cfg.placement_strategy = effective_placement_strategy;
-                cfg.threads = self.config.threads;
-                if auto_cal_sabre {
-                    cfg.fidelity_aware = true;
+        let (routed_circuit, mut circuit_layout, routing_report) = if has_mid_circuit_non_unitary(
+            &translated_circuit,
+        ) {
+            // Straight-line circuits with mid-circuit Measure/Reset (no ControlFlow) fall back
+            // cleanly to single-pass forward SABRE so O1–O3 succeed without reverse traversal.
+            // Direct `SabreBidirectionalRouter` calls with `refinement_rounds > 1` stay fail-closed.
+            let mut cfg = match &self.config.router {
+                RouterChoice::Sabre(sabre_config) => sabre_config.clone(),
+                RouterChoice::MultiCandidate(search_config) => {
+                    search_config.baseline_sabre_config()
                 }
-                let router = SabreBidirectionalRouter::with_config(cfg);
-                let (routed, rep) = router.route_circuit(
-                    &translated_circuit,
-                    &routing_target,
-                    initial_layout_input,
-                )?;
-
-                let stage_rep = RoutingStageReport {
-                    router_name: "SabreBidirectionalRouter".to_string(),
-                    placement_strategy: format!("{effective_placement_strategy:?}"),
-                    swaps_inserted: rep.swaps_inserted,
-                    original_operations: rep.original_operations,
-                    routed_operations: rep.routed_operations,
-                    metrics: rep.metrics,
-                    post_kak_candidates: Vec::new(),
-                };
-
-                (routed, rep.layout, stage_rep)
+                RouterChoice::Baseline(_) => crate::routing::SabreRouterConfig::default(),
+            };
+            cfg.placement_strategy = effective_placement_strategy;
+            cfg.threads = self.config.threads;
+            cfg.refinement_rounds = 1;
+            cfg.internal_trials = 1;
+            cfg.verify_equivalence = false;
+            if auto_cal_sabre {
+                cfg.fidelity_aware = true;
             }
-            RouterChoice::Baseline(baseline_config) => {
-                let mut cfg = baseline_config.clone();
-                cfg.placement_strategy = self.config.placement_strategy;
-                let router = BaselineRouter::with_config(cfg);
-                let (routed, rep) = router.route_circuit(
-                    &translated_circuit,
-                    &routing_target,
-                    initial_layout_input,
-                )?;
-
-                let stage_rep = RoutingStageReport {
-                    router_name: "BaselineRouter".to_string(),
-                    placement_strategy: format!("{:?}", self.config.placement_strategy),
-                    swaps_inserted: rep.swaps_inserted,
-                    original_operations: rep.original_operations,
-                    routed_operations: rep.routed_operations,
-                    metrics: rep.metrics,
-                    post_kak_candidates: Vec::new(),
-                };
-
-                (routed, rep.layout, stage_rep)
-            }
-            RouterChoice::MultiCandidate(search_config) => {
-                // Phase 74: Validate search configuration against target
-                search_config.validate_with_target(target)?;
-
-                if search_config.is_single_candidate() {
-                    // Single-candidate fast path: 100% backward compatible with baseline SABRE
-                    let mut cfg = search_config.baseline_sabre_config();
+            let router = SabreBidirectionalRouter::with_config(cfg);
+            let (routed, rep) =
+                router.route_circuit(&translated_circuit, &routing_target, initial_layout_input)?;
+            let stage_rep = RoutingStageReport {
+                router_name: "SabreBidirectionalRouter [ForwardOnlyMidCircuit]".to_string(),
+                placement_strategy: format!("{effective_placement_strategy:?}"),
+                swaps_inserted: rep.swaps_inserted,
+                original_operations: rep.original_operations,
+                routed_operations: rep.routed_operations,
+                metrics: rep.metrics,
+                post_kak_candidates: Vec::new(),
+            };
+            (routed, rep.layout, stage_rep)
+        } else {
+            match &self.config.router {
+                RouterChoice::Sabre(sabre_config) => {
+                    let mut cfg = sabre_config.clone();
                     cfg.placement_strategy = effective_placement_strategy;
-                    if self.config.threads.is_some() {
-                        cfg.threads = self.config.threads;
-                    }
-                    if search_config.objective.requires_calibration() || auto_cal_sabre {
+                    cfg.threads = self.config.threads;
+                    if auto_cal_sabre {
                         cfg.fidelity_aware = true;
                     }
                     let router = SabreBidirectionalRouter::with_config(cfg);
@@ -484,8 +464,7 @@ impl CompilerPipeline {
                     )?;
 
                     let stage_rep = RoutingStageReport {
-                        router_name: "SabreBidirectionalRouter [MultiCandidate Baseline]"
-                            .to_string(),
+                        router_name: "SabreBidirectionalRouter".to_string(),
                         placement_strategy: format!("{effective_placement_strategy:?}"),
                         swaps_inserted: rep.swaps_inserted,
                         original_operations: rep.original_operations,
@@ -495,145 +474,204 @@ impl CompilerPipeline {
                     };
 
                     (routed, rep.layout, stage_rep)
-                } else {
-                    // Phase 75: Multi-candidate generation engine
-                    let owned_search_cfg;
-                    let effective_search_cfg = {
-                        let need_threads = self
-                            .config
-                            .threads
-                            .is_some_and(|t| search_config.threads != Some(t));
-                        let need_cal_obj = auto_cal_sabre
-                            && !search_config.objective.requires_calibration()
-                            && search_config.objective
-                                == crate::routing::search::RoutingObjective::minimize_swaps();
-                        if need_threads || need_cal_obj {
-                            let mut c = (**search_config).clone();
-                            if let Some(t) = self.config.threads {
-                                c.threads = Some(t);
-                            }
-                            if need_cal_obj {
-                                c.objective =
-                                    crate::routing::search::RoutingObjective::maximize_fidelity();
-                            }
-                            owned_search_cfg = c;
-                            &owned_search_cfg
-                        } else {
-                            search_config
-                        }
-                    };
-                    let runner = MultiCandidateSearchRunner::new(
+                }
+                RouterChoice::Baseline(baseline_config) => {
+                    let mut cfg = baseline_config.clone();
+                    cfg.placement_strategy = self.config.placement_strategy;
+                    let router = BaselineRouter::with_config(cfg);
+                    let (routed, rep) = router.route_circuit(
                         &translated_circuit,
                         &routing_target,
-                        effective_search_cfg,
-                    );
-                    let execution_report = if self.config.optimization.level
-                        == OptimizationLevel::O2
-                        || self.config.optimization.level == OptimizationLevel::O3
-                        || (initial_layout_input.is_none()
-                            && matches!(
-                                effective_placement_strategy,
-                                PlacementStrategy::Vf2 { .. }
-                            )
-                            && matches!(
-                                effective_search_cfg.layout_strategy,
-                                crate::routing::search::LayoutStrategy::Single(
-                                    PlacementStrategy::Weighted
-                                ) | crate::routing::search::LayoutStrategy::Diversified
-                            )) {
-                        // Always propagate `depth_aware_tiebreak = true` on O2/O3 across ALL
-                        // multi-candidate descriptors (both VF2 and non-VF2), anchor Candidate 0
-                        // with VF2 (when applicable) and B=1's `internal_trials = 8` budget, and
-                        // keep Candidates 1.. at `internal_trials = 1` to avoid naive 4x8=32x cost.
-                        let mut descriptors = effective_search_cfg
-                            .derive_candidate_descriptors(&routing_target)
-                            .map_err(|e| CompilerError::Routing(RoutingError::SearchConfig(e)))?;
-                        let anchor_vf2 = initial_layout_input.is_none()
-                            && matches!(
-                                effective_placement_strategy,
-                                PlacementStrategy::Vf2 { .. }
-                            )
-                            && matches!(
-                                effective_search_cfg.layout_strategy,
-                                crate::routing::search::LayoutStrategy::Single(
-                                    PlacementStrategy::Weighted
-                                ) | crate::routing::search::LayoutStrategy::Diversified
-                            );
-                        if anchor_vf2 {
-                            if let Some(c0) = descriptors.first_mut() {
-                                c0.config.placement_strategy = effective_placement_strategy;
-                                c0.identity.placement_strategy = effective_placement_strategy;
-                            }
-                        }
-                        if self.config.optimization.level == OptimizationLevel::O2
-                            || self.config.optimization.level == OptimizationLevel::O3
-                        {
-                            for (idx, d) in descriptors.iter_mut().enumerate() {
-                                d.config.depth_aware_tiebreak = true;
-                                if idx == 0 && d.config.internal_trials < 8 {
-                                    d.config.internal_trials = 8;
-                                }
-                            }
-                        }
-                        runner.run_with_descriptors(descriptors).map_err(|e| {
-                            CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
-                        })?
-                    } else {
-                        runner.run().map_err(|e| {
-                            CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
-                        })?
+                        initial_layout_input,
+                    )?;
+
+                    let stage_rep = RoutingStageReport {
+                        router_name: "BaselineRouter".to_string(),
+                        placement_strategy: format!("{:?}", self.config.placement_strategy),
+                        swaps_inserted: rep.swaps_inserted,
+                        original_operations: rep.original_operations,
+                        routed_operations: rep.routed_operations,
+                        metrics: rep.metrics,
+                        post_kak_candidates: Vec::new(),
                     };
 
-                    let want_post_kak = (self.config.score_after_kak
-                        || effective_search_cfg.score_after_kak)
-                        && self.config.kak_resynthesis;
+                    (routed, rep.layout, stage_rep)
+                }
+                RouterChoice::MultiCandidate(search_config) => {
+                    // Phase 74: Validate search configuration against target
+                    search_config.validate_with_target(target)?;
 
-                    if want_post_kak {
-                        let top_k = if self.config.score_after_kak {
-                            self.config.post_kak_top_k
-                        } else {
-                            effective_search_cfg.post_kak_top_k
+                    if search_config.is_single_candidate() {
+                        // Single-candidate fast path: 100% backward compatible with baseline SABRE
+                        let mut cfg = search_config.baseline_sabre_config();
+                        cfg.placement_strategy = effective_placement_strategy;
+                        if self.config.threads.is_some() {
+                            cfg.threads = self.config.threads;
+                        }
+                        if search_config.objective.requires_calibration() || auto_cal_sabre {
+                            cfg.fidelity_aware = true;
+                        }
+                        let router = SabreBidirectionalRouter::with_config(cfg);
+                        let (routed, rep) = router.route_circuit(
+                            &translated_circuit,
+                            &routing_target,
+                            initial_layout_input,
+                        )?;
+
+                        let stage_rep = RoutingStageReport {
+                            router_name: "SabreBidirectionalRouter [MultiCandidate Baseline]"
+                                .to_string(),
+                            placement_strategy: format!("{effective_placement_strategy:?}"),
+                            swaps_inserted: rep.swaps_inserted,
+                            original_operations: rep.original_operations,
+                            routed_operations: rep.routed_operations,
+                            metrics: rep.metrics,
+                            post_kak_candidates: Vec::new(),
                         };
 
-                        let eligible_ids: Vec<String> = execution_report
-                            .ranking
-                            .as_ref()
-                            .map(|r| {
-                                r.candidates
-                                    .iter()
-                                    .filter(|c| c.eligibility.is_eligible())
-                                    .map(|c| c.candidate_id.clone())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        let mut work: Vec<PostKakWorkItem> = Vec::new();
-                        let mut selected_ids: Vec<(usize, String)> = eligible_ids
-                            .iter()
-                            .take(top_k)
-                            .enumerate()
-                            .map(|(r, id)| (r, id.clone()))
-                            .collect();
-                        // Ensure the baseline Candidate 0 is always evaluated post-KAK when
-                        // eligible so B=4+skak never drops B=1's winning route before KAK.
-                        if let Some((base_rank, base_id)) =
-                            eligible_ids.iter().enumerate().find(|(_, id)| {
-                                execution_report.candidates.iter().any(|c| {
-                                    c.descriptor.identity.id == **id && c.descriptor.is_baseline
-                                })
-                            })
-                        {
-                            if base_rank >= top_k {
-                                selected_ids.push((base_rank, base_id.clone()));
+                        (routed, rep.layout, stage_rep)
+                    } else {
+                        // Phase 75: Multi-candidate generation engine
+                        let owned_search_cfg;
+                        let effective_search_cfg = {
+                            let need_threads = self
+                                .config
+                                .threads
+                                .is_some_and(|t| search_config.threads != Some(t));
+                            let need_cal_obj = auto_cal_sabre
+                                && !search_config.objective.requires_calibration()
+                                && search_config.objective
+                                    == crate::routing::search::RoutingObjective::minimize_swaps();
+                            if need_threads || need_cal_obj {
+                                let mut c = (**search_config).clone();
+                                if let Some(t) = self.config.threads {
+                                    c.threads = Some(t);
+                                }
+                                if need_cal_obj {
+                                    c.objective =
+                                        crate::routing::search::RoutingObjective::maximize_fidelity(
+                                        );
+                                }
+                                owned_search_cfg = c;
+                                &owned_search_cfg
+                            } else {
+                                search_config
                             }
-                        }
-                        for (pre_rank, cid) in selected_ids {
-                            if let Some(rec) = execution_report
-                                .candidates
-                                .iter()
-                                .find(|c| c.descriptor.identity.id == cid)
+                        };
+                        let runner = MultiCandidateSearchRunner::new(
+                            &translated_circuit,
+                            &routing_target,
+                            effective_search_cfg,
+                        );
+                        let execution_report = if self.config.optimization.level
+                            == OptimizationLevel::O2
+                            || self.config.optimization.level == OptimizationLevel::O3
+                            || (initial_layout_input.is_none()
+                                && matches!(
+                                    effective_placement_strategy,
+                                    PlacementStrategy::Vf2 { .. }
+                                )
+                                && matches!(
+                                    effective_search_cfg.layout_strategy,
+                                    crate::routing::search::LayoutStrategy::Single(
+                                        PlacementStrategy::Weighted
+                                    ) | crate::routing::search::LayoutStrategy::Diversified
+                                )) {
+                            // Always propagate `depth_aware_tiebreak = true` on O2/O3 across ALL
+                            // multi-candidate descriptors (both VF2 and non-VF2), anchor Candidate 0
+                            // with VF2 (when applicable) and B=1's `internal_trials = 8` budget, and
+                            // keep Candidates 1.. at `internal_trials = 1` to avoid naive 4x8=32x cost.
+                            let mut descriptors = effective_search_cfg
+                                .derive_candidate_descriptors(&routing_target)
+                                .map_err(|e| {
+                                    CompilerError::Routing(RoutingError::SearchConfig(e))
+                                })?;
+                            let anchor_vf2 = initial_layout_input.is_none()
+                                && matches!(
+                                    effective_placement_strategy,
+                                    PlacementStrategy::Vf2 { .. }
+                                )
+                                && matches!(
+                                    effective_search_cfg.layout_strategy,
+                                    crate::routing::search::LayoutStrategy::Single(
+                                        PlacementStrategy::Weighted
+                                    ) | crate::routing::search::LayoutStrategy::Diversified
+                                );
+                            if anchor_vf2 {
+                                if let Some(c0) = descriptors.first_mut() {
+                                    c0.config.placement_strategy = effective_placement_strategy;
+                                    c0.identity.placement_strategy = effective_placement_strategy;
+                                }
+                            }
+                            if self.config.optimization.level == OptimizationLevel::O2
+                                || self.config.optimization.level == OptimizationLevel::O3
                             {
-                                if let crate::routing::search::CandidateExecutionStatus::Success {
+                                for (idx, d) in descriptors.iter_mut().enumerate() {
+                                    d.config.depth_aware_tiebreak = true;
+                                    if idx == 0 && d.config.internal_trials < 8 {
+                                        d.config.internal_trials = 8;
+                                    }
+                                }
+                            }
+                            runner.run_with_descriptors(descriptors).map_err(|e| {
+                                CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
+                            })?
+                        } else {
+                            runner.run().map_err(|e| {
+                                CompilerError::Routing(RoutingError::TargetLegality(e.to_string()))
+                            })?
+                        };
+
+                        let want_post_kak = (self.config.score_after_kak
+                            || effective_search_cfg.score_after_kak)
+                            && self.config.kak_resynthesis;
+
+                        if want_post_kak {
+                            let top_k = if self.config.score_after_kak {
+                                self.config.post_kak_top_k
+                            } else {
+                                effective_search_cfg.post_kak_top_k
+                            };
+
+                            let eligible_ids: Vec<String> = execution_report
+                                .ranking
+                                .as_ref()
+                                .map(|r| {
+                                    r.candidates
+                                        .iter()
+                                        .filter(|c| c.eligibility.is_eligible())
+                                        .map(|c| c.candidate_id.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            let mut work: Vec<PostKakWorkItem> = Vec::new();
+                            let mut selected_ids: Vec<(usize, String)> = eligible_ids
+                                .iter()
+                                .take(top_k)
+                                .enumerate()
+                                .map(|(r, id)| (r, id.clone()))
+                                .collect();
+                            // Ensure the baseline Candidate 0 is always evaluated post-KAK when
+                            // eligible so B=4+skak never drops B=1's winning route before KAK.
+                            if let Some((base_rank, base_id)) =
+                                eligible_ids.iter().enumerate().find(|(_, id)| {
+                                    execution_report.candidates.iter().any(|c| {
+                                        c.descriptor.identity.id == **id && c.descriptor.is_baseline
+                                    })
+                                })
+                            {
+                                if base_rank >= top_k {
+                                    selected_ids.push((base_rank, base_id.clone()));
+                                }
+                            }
+                            for (pre_rank, cid) in selected_ids {
+                                if let Some(rec) = execution_report
+                                    .candidates
+                                    .iter()
+                                    .find(|c| c.descriptor.identity.id == cid)
+                                {
+                                    if let crate::routing::search::CandidateExecutionStatus::Success {
                                     routed_circuit,
                                     report,
                                 } = &rec.status
@@ -653,141 +691,141 @@ impl CompilerPipeline {
                                         metrics: report.metrics.clone(),
                                     });
                                 }
-                            }
-                        }
-
-                        if work.is_empty() {
-                            return Err(CompilerError::Routing(RoutingError::TargetLegality(
-                                "no eligible candidates available for post-KAK scoring".to_string(),
-                            )));
-                        }
-
-                        let total_2q_ops = translated_circuit
-                            .graph
-                            .nodes()
-                            .filter(|n| {
-                                matches!(
-                                    &n.operation,
-                                    Operation::Gate { qubits, .. } if qubits.len() == 2
-                                )
-                            })
-                            .count();
-                        let diag_enabled = self.config.diagnostics.enabled;
-                        let evaluated_results: Vec<Result<LoweredCandidate, CompilerError>> = {
-                            #[cfg(feature = "parallel")]
-                            let use_parallel = work.len() >= 2
-                                && self.config.threads != Some(1)
-                                && (target.num_qubits() >= 12 || total_2q_ops >= 32);
-                            #[cfg(not(feature = "parallel"))]
-                            let _ = total_2q_ops;
-
-                            #[cfg(feature = "parallel")]
-                            if use_parallel {
-                                use rayon::prelude::*;
-                                let circuits: Vec<Circuit> =
-                                    work.iter().map(|w| w.circuit.clone()).collect();
-                                crate::routing::parallel::run_in_thread_pool(
-                                    self.config.threads,
-                                    || {
-                                        circuits
-                                            .into_par_iter()
-                                            .map(|c| {
-                                                self.lower_and_resynthesize_candidate(
-                                                    c,
-                                                    target,
-                                                    diag_enabled,
-                                                    opt_context.diagnostic_reports(),
-                                                )
-                                            })
-                                            .collect()
-                                    },
-                                )
-                            } else {
-                                work.iter()
-                                    .map(|w| {
-                                        self.lower_and_resynthesize_candidate(
-                                            w.circuit.clone(),
-                                            target,
-                                            diag_enabled,
-                                            opt_context.diagnostic_reports(),
-                                        )
-                                    })
-                                    .collect()
+                                }
                             }
 
-                            #[cfg(not(feature = "parallel"))]
-                            {
-                                work.iter()
-                                    .map(|w| {
-                                        self.lower_and_resynthesize_candidate(
-                                            w.circuit.clone(),
-                                            target,
-                                            diag_enabled,
-                                            opt_context.diagnostic_reports(),
-                                        )
-                                    })
-                                    .collect()
+                            if work.is_empty() {
+                                return Err(CompilerError::Routing(RoutingError::TargetLegality(
+                                    "no eligible candidates available for post-KAK scoring"
+                                        .to_string(),
+                                )));
                             }
-                        };
 
-                        let mut lowered_vec: Vec<LoweredCandidate> =
-                            Vec::with_capacity(evaluated_results.len());
-                        for res in evaluated_results {
-                            lowered_vec.push(res?);
-                        }
+                            let total_2q_ops = translated_circuit
+                                .graph
+                                .nodes()
+                                .filter(|n| {
+                                    matches!(
+                                        &n.operation,
+                                        Operation::Gate { qubits, .. } if qubits.len() == 2
+                                    )
+                                })
+                                .count();
+                            let diag_enabled = self.config.diagnostics.enabled;
+                            let evaluated_results: Vec<Result<LoweredCandidate, CompilerError>> = {
+                                #[cfg(feature = "parallel")]
+                                let use_parallel = work.len() >= 2
+                                    && self.config.threads != Some(1)
+                                    && (target.num_qubits() >= 12 || total_2q_ops >= 32);
+                                #[cfg(not(feature = "parallel"))]
+                                let _ = total_2q_ops;
 
-                        // Select strictly best target-legal candidate by lexicographic
-                        // (post_kak_2q_count, post_kak_depth, post_kak_total_gates, pre_kak_rank_index).
-                        let winner_idx = lowered_vec
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| l.legality_report.is_valid())
-                            .min_by_key(|(idx, l)| {
-                                (
-                                    l.post_kak_2q_count,
-                                    l.post_kak_depth,
-                                    l.post_kak_total_gates,
-                                    work[*idx].pre_rank,
-                                )
-                            })
-                            .map(|(idx, _)| idx)
-                            .unwrap_or(0);
+                                #[cfg(feature = "parallel")]
+                                if use_parallel {
+                                    use rayon::prelude::*;
+                                    let circuits: Vec<Circuit> =
+                                        work.iter().map(|w| w.circuit.clone()).collect();
+                                    crate::routing::parallel::run_in_thread_pool(
+                                        self.config.threads,
+                                        || {
+                                            circuits
+                                                .into_par_iter()
+                                                .map(|c| {
+                                                    self.lower_and_resynthesize_candidate(
+                                                        c,
+                                                        target,
+                                                        diag_enabled,
+                                                        opt_context.diagnostic_reports(),
+                                                    )
+                                                })
+                                                .collect()
+                                        },
+                                    )
+                                } else {
+                                    work.iter()
+                                        .map(|w| {
+                                            self.lower_and_resynthesize_candidate(
+                                                w.circuit.clone(),
+                                                target,
+                                                diag_enabled,
+                                                opt_context.diagnostic_reports(),
+                                            )
+                                        })
+                                        .collect()
+                                }
 
-                        let mut post_kak_candidates = Vec::with_capacity(work.len());
-                        for (idx, w) in work.iter().enumerate() {
-                            let l = &lowered_vec[idx];
-                            post_kak_candidates.push(PostKakCandidateScore {
-                                candidate_id: w.candidate_id.clone(),
-                                pre_kak_rank_index: w.pre_rank,
-                                is_legal: l.legality_report.is_valid(),
-                                post_kak_2q_count: l.post_kak_2q_count,
-                                post_kak_depth: l.post_kak_depth,
-                                post_kak_total_gates: l.post_kak_total_gates,
-                                selected: idx == winner_idx,
-                            });
-                        }
+                                #[cfg(not(feature = "parallel"))]
+                                {
+                                    work.iter()
+                                        .map(|w| {
+                                            self.lower_and_resynthesize_candidate(
+                                                w.circuit.clone(),
+                                                target,
+                                                diag_enabled,
+                                                opt_context.diagnostic_reports(),
+                                            )
+                                        })
+                                        .collect()
+                                }
+                            };
 
-                        let winning_meta = work.swap_remove(winner_idx);
-                        let winning_lowered = lowered_vec.swap_remove(winner_idx);
+                            let mut lowered_vec: Vec<LoweredCandidate> =
+                                Vec::with_capacity(evaluated_results.len());
+                            for res in evaluated_results {
+                                lowered_vec.push(res?);
+                            }
 
-                        let stage_rep = RoutingStageReport {
-                            router_name: format!(
-                                "SabreBidirectionalRouter [MultiCandidate PostKAK: {}]",
-                                winning_meta.candidate_id
-                            ),
-                            placement_strategy: winning_meta.placement_strategy,
-                            swaps_inserted: winning_meta.swaps_inserted,
-                            original_operations: winning_meta.original_operations,
-                            routed_operations: winning_meta.routed_operations,
-                            metrics: winning_meta.metrics,
-                            post_kak_candidates,
-                        };
+                            // Select strictly best target-legal candidate by lexicographic
+                            // (post_kak_2q_count, post_kak_depth, post_kak_total_gates, pre_kak_rank_index).
+                            let winner_idx = lowered_vec
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, l)| l.legality_report.is_valid())
+                                .min_by_key(|(idx, l)| {
+                                    (
+                                        l.post_kak_2q_count,
+                                        l.post_kak_depth,
+                                        l.post_kak_total_gates,
+                                        work[*idx].pre_rank,
+                                    )
+                                })
+                                .map(|(idx, _)| idx)
+                                .unwrap_or(0);
 
-                        precomputed_lowered = Some(winning_lowered);
-                        (winning_meta.circuit, winning_meta.layout, stage_rep)
-                    } else {
-                        let selection =
-                            execution_report
+                            let mut post_kak_candidates = Vec::with_capacity(work.len());
+                            for (idx, w) in work.iter().enumerate() {
+                                let l = &lowered_vec[idx];
+                                post_kak_candidates.push(PostKakCandidateScore {
+                                    candidate_id: w.candidate_id.clone(),
+                                    pre_kak_rank_index: w.pre_rank,
+                                    is_legal: l.legality_report.is_valid(),
+                                    post_kak_2q_count: l.post_kak_2q_count,
+                                    post_kak_depth: l.post_kak_depth,
+                                    post_kak_total_gates: l.post_kak_total_gates,
+                                    selected: idx == winner_idx,
+                                });
+                            }
+
+                            let winning_meta = work.swap_remove(winner_idx);
+                            let winning_lowered = lowered_vec.swap_remove(winner_idx);
+
+                            let stage_rep = RoutingStageReport {
+                                router_name: format!(
+                                    "SabreBidirectionalRouter [MultiCandidate PostKAK: {}]",
+                                    winning_meta.candidate_id
+                                ),
+                                placement_strategy: winning_meta.placement_strategy,
+                                swaps_inserted: winning_meta.swaps_inserted,
+                                original_operations: winning_meta.original_operations,
+                                routed_operations: winning_meta.routed_operations,
+                                metrics: winning_meta.metrics,
+                                post_kak_candidates,
+                            };
+
+                            precomputed_lowered = Some(winning_lowered);
+                            (winning_meta.circuit, winning_meta.layout, stage_rep)
+                        } else {
+                            let selection = execution_report
                                 .select_provisional_candidate()
                                 .map_err(|e| {
                                     CompilerError::Routing(RoutingError::TargetLegality(
@@ -795,27 +833,28 @@ impl CompilerPipeline {
                                     ))
                                 })?;
 
-                        let stage_rep = RoutingStageReport {
-                            router_name: format!(
-                                "SabreBidirectionalRouter [MultiCandidate Provisional: {}]",
-                                selection.candidate_id
-                            ),
-                            placement_strategy: format!(
-                                "{:?}",
-                                selection.descriptor.identity.placement_strategy
-                            ),
-                            swaps_inserted: selection.sabre_report.swaps_inserted,
-                            original_operations: selection.sabre_report.original_operations,
-                            routed_operations: selection.sabre_report.routed_operations,
-                            metrics: selection.sabre_report.metrics.clone(),
-                            post_kak_candidates: Vec::new(),
-                        };
+                            let stage_rep = RoutingStageReport {
+                                router_name: format!(
+                                    "SabreBidirectionalRouter [MultiCandidate Provisional: {}]",
+                                    selection.candidate_id
+                                ),
+                                placement_strategy: format!(
+                                    "{:?}",
+                                    selection.descriptor.identity.placement_strategy
+                                ),
+                                swaps_inserted: selection.sabre_report.swaps_inserted,
+                                original_operations: selection.sabre_report.original_operations,
+                                routed_operations: selection.sabre_report.routed_operations,
+                                metrics: selection.sabre_report.metrics.clone(),
+                                post_kak_candidates: Vec::new(),
+                            };
 
-                        (
-                            selection.routed_circuit.clone(),
-                            selection.sabre_report.layout.clone(),
-                            stage_rep,
-                        )
+                            (
+                                selection.routed_circuit.clone(),
+                                selection.sabre_report.layout.clone(),
+                                stage_rep,
+                            )
+                        }
                     }
                 }
             }
@@ -1633,7 +1672,8 @@ impl CompilerPipeline {
         let initial_depth = CircuitMetrics::compute(circuit).circuit_depth;
         let original_swaps = count_circuit_swaps(circuit);
 
-        // Stage 1: Safe optimization (ControlFlow nodes act as opaque barriers).
+        // Stage 1: Recursive intra-block O1–O3 optimization (each nested body optimized
+        // independently without crossing ControlFlow boundaries; O0 skips identically to static).
         let mut opt_context =
             PassContext::new().with_debug_verification(self.config.optimization.verify_graph);
         let (opt_circuit, opt_report) = if self.config.optimization.level == OptimizationLevel::O0 {
@@ -1651,6 +1691,7 @@ impl CompilerPipeline {
                     source: Box::new(e),
                     diagnostics: opt_context.diagnostic_reports().to_vec(),
                 })?;
+            optimize_control_flow_bodies_recursive(&mut opt_c, &opt_pipeline, 0, &mut opt_context)?;
             (opt_c, Some(report))
         };
         let optimized_gate_count = opt_circuit.num_operations();
@@ -1684,6 +1725,12 @@ impl CompilerPipeline {
         };
         sabre_cfg.placement_strategy = effective_placement;
         sabre_cfg.threads = self.config.threads;
+        if self.config.auto_calibration_aware
+            && target.has_non_uniform_calibration_error()
+            && target.has_usable_2q_calibration_edges()
+        {
+            sabre_cfg.fidelity_aware = true;
+        }
 
         let dyn_router = crate::routing::DynamicCircuitRouter::with_config(sabre_cfg);
         let (mut final_phys_circuit, circuit_layout, dyn_stats) = dyn_router.route_circuit(
@@ -2355,6 +2402,146 @@ fn normalize_terminal_measure_order(circuit: &mut Circuit) -> Result<(), Compile
             .map_err(|e| {
                 CompilerError::InvalidInput(format!(
                     "failed to rebuild measure during terminal measurement normalization: {e}"
+                ))
+            })?;
+    }
+
+    *circuit = rebuilt;
+    Ok(())
+}
+
+/// Returns `true` iff `circuit` contains any mid-circuit non-unitary operation (`Reset`,
+/// `Classical`, or a `Measure` that is not part of a strictly terminal unique-qubit tail).
+fn has_mid_circuit_non_unitary(circuit: &Circuit) -> bool {
+    let Ok(order) = circuit.graph.deterministic_topological_order() else {
+        return false;
+    };
+    let mut seen_measure = false;
+    let mut measured_qubits = std::collections::BTreeSet::new();
+    for id in order {
+        let Some(node) = circuit.graph.get_node(id) else {
+            continue;
+        };
+        match &node.operation {
+            Operation::Reset { .. } | Operation::Classical { .. } => return true,
+            Operation::Measure { qubit, .. } => {
+                seen_measure = true;
+                if !measured_qubits.insert(*qubit) {
+                    return true;
+                }
+            }
+            Operation::Gate { qubits, .. } if seen_measure => {
+                if qubits.iter().any(|q| measured_qubits.contains(q)) {
+                    return true;
+                }
+                // Any gate after a measurement makes it non-terminal for bidirectional reverse.
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Recursively runs `opt_pipeline` independently inside every nested `ControlFlow` body
+/// (`IfElse`, `WhileLoop`, `SwitchCase`) up to `MAX_CONTROL_FLOW_DEPTH`, without crossing
+/// control-flow boundaries.
+fn optimize_control_flow_bodies_recursive(
+    circuit: &mut Circuit,
+    opt_pipeline: &OptimizerPipeline,
+    depth: usize,
+    opt_context: &mut PassContext,
+) -> Result<(), CompilerError> {
+    if depth >= crate::ir::control_flow::MAX_CONTROL_FLOW_DEPTH || !circuit.contains_control_flow()
+    {
+        return Ok(());
+    }
+    let nodes = circuit.graph.ordered_nodes().map_err(|e| {
+        CompilerError::InvalidInput(format!(
+            "failed to traverse DAG for intra-block optimization: {e}"
+        ))
+    })?;
+
+    let mut rebuilt = Circuit::new(circuit.name.clone());
+    rebuilt.set_global_phase(circuit.global_phase.clone());
+    rebuilt.quantum_registers = circuit.quantum_registers.clone();
+    rebuilt.classical_registers = circuit.classical_registers.clone();
+    rebuilt.metadata = circuit.metadata.clone();
+
+    let optimize_body =
+        |mut body: Circuit, ctx: &mut PassContext| -> Result<Circuit, CompilerError> {
+            let mut body_ctx =
+                PassContext::new().with_debug_verification(opt_pipeline.config().verify_graph);
+            let _ = opt_pipeline
+                .optimize_with_context(&mut body, &mut body_ctx)
+                .map_err(|e| CompilerError::Optimization {
+                    source: Box::new(e),
+                    diagnostics: ctx.diagnostic_reports().to_vec(),
+                })?;
+            optimize_control_flow_bodies_recursive(&mut body, opt_pipeline, depth + 1, ctx)?;
+            Ok(body)
+        };
+
+    for node in nodes {
+        let new_op = match node.operation {
+            Operation::ControlFlow { op, qubits } => {
+                let new_cf = match *op {
+                    ControlFlowOp::IfElse {
+                        condition,
+                        then_body,
+                        else_body,
+                    } => ControlFlowOp::IfElse {
+                        condition,
+                        then_body: Box::new(optimize_body(*then_body, opt_context)?),
+                        else_body: match else_body {
+                            Some(eb) => Some(Box::new(optimize_body(*eb, opt_context)?)),
+                            None => None,
+                        },
+                    },
+                    ControlFlowOp::WhileLoop {
+                        condition,
+                        body,
+                        max_iterations,
+                    } => ControlFlowOp::WhileLoop {
+                        condition,
+                        body: Box::new(optimize_body(*body, opt_context)?),
+                        max_iterations,
+                    },
+                    ControlFlowOp::SwitchCase {
+                        register,
+                        cases,
+                        default_body,
+                    } => {
+                        let mut new_cases = Vec::with_capacity(cases.len());
+                        for arm in cases {
+                            new_cases.push(SwitchCaseArm {
+                                labels: arm.labels,
+                                body: Box::new(optimize_body(*arm.body, opt_context)?),
+                            });
+                        }
+                        let new_default = match default_body {
+                            Some(db) => Some(Box::new(optimize_body(*db, opt_context)?)),
+                            None => None,
+                        };
+                        ControlFlowOp::SwitchCase {
+                            register,
+                            cases: new_cases,
+                            default_body: new_default,
+                        }
+                    }
+                };
+                Operation::ControlFlow {
+                    op: Box::new(new_cf),
+                    qubits,
+                }
+            }
+            other => other,
+        };
+        rebuilt
+            .add_operation_with_provenance(new_op, node.provenance)
+            .map_err(|e| {
+                CompilerError::InvalidInput(format!(
+                    "failed to rebuild DAG during intra-block optimization: {e}"
                 ))
             })?;
     }

@@ -22,8 +22,8 @@ use crate::routing::layout::CircuitLayout;
 use crate::routing::layout_map::LayoutMap;
 use crate::routing::pathfinding::RoutingError;
 use crate::routing::placement::{
-    find_vf2_layout, InteractionGraph, PlacementStrategy, TopologyDistances, Vf2Config, Vf2Outcome,
-    WeightedPlacer,
+    find_vf2_layout, InteractionGraph, LogInfidelityDistanceMatrix, PlacementStrategy,
+    TopologyDistances, Vf2Config, Vf2Outcome, WeightedPlacer,
 };
 use crate::routing::reconcile::{emit_native_swap_ops, reconcile_layout_swaps};
 use crate::routing::sabre::bidirectional::{SabreBidirectionalRouter, SabreRouterConfig};
@@ -195,27 +195,46 @@ fn append_circuit_ops(dst: &mut Circuit, src: &Circuit) -> Result<(), RoutingErr
 type SwapEdge = (PhysicalQubitId, PhysicalQubitId);
 type JoinSelection = (LayoutMap, Vec<Vec<SwapEdge>>);
 
-/// Chooses the candidate layout in `candidates` minimizing total reconciliation SWAP count across
-/// all `branch_exits` (deterministic tie-break: earliest candidate wins).
+/// Chooses the candidate layout in `candidates` minimizing total reconciliation SWAP cost across
+/// all `branch_exits`. When `fidelity_matrix` is present, scores each SWAP edge by its
+/// log-infidelity weight (tie-breaking on total SWAP count, then earliest candidate); otherwise
+/// minimizes raw SWAP count (deterministic tie-break: earliest candidate wins).
 fn choose_join_layout(
     branch_exits: &[&LayoutMap],
     candidates: &[LayoutMap],
     target: &Target,
+    fidelity_matrix: Option<&LogInfidelityDistanceMatrix>,
 ) -> Result<JoinSelection, RoutingError> {
-    let mut best_cost = usize::MAX;
+    let mut best_cost = f64::INFINITY;
+    let mut best_swaps = usize::MAX;
     let mut best_layout: Option<LayoutMap> = None;
     let mut best_swap_lists: Vec<Vec<(PhysicalQubitId, PhysicalQubitId)>> = Vec::new();
 
     for cand in candidates {
-        let mut total = 0usize;
+        let mut total_swaps = 0usize;
+        let mut total_cost = 0.0f64;
         let mut lists = Vec::with_capacity(branch_exits.len());
         for &exit in branch_exits {
             let sw = reconcile_layout_swaps(exit, cand, target)?;
-            total += sw.len();
+            total_swaps += sw.len();
+            if let Some(fmat) = fidelity_matrix {
+                for &(u, v) in &sw {
+                    total_cost += fmat.distance(u, v).max(0.0);
+                }
+            } else {
+                total_cost += sw.len() as f64;
+            }
             lists.push(sw);
         }
-        if total < best_cost {
-            best_cost = total;
+        let better = if fidelity_matrix.is_some() {
+            total_cost + 1e-12 < best_cost
+                || ((total_cost - best_cost).abs() <= 1e-12 && total_swaps < best_swaps)
+        } else {
+            total_swaps < best_swaps
+        };
+        if better {
+            best_cost = total_cost;
+            best_swaps = total_swaps;
             best_layout = Some(cand.clone());
             best_swap_lists = lists;
         }
@@ -278,9 +297,28 @@ impl DynamicCircuitRouter {
             None => self.compute_initial_layout(circuit, routing_target)?,
         };
 
+        let fidelity_matrix =
+            if self.sabre_config.fidelity_aware && swap_target.has_usable_2q_calibration_edges() {
+                LogInfidelityDistanceMatrix::compute_with_crosstalk(
+                    swap_target,
+                    self.sabre_config.crosstalk_penalty_per_hz,
+                )
+                .ok()
+                .filter(|m| m.usable_edges() > 0)
+            } else {
+                None
+            };
+
         let mut stats = DynamicRoutingStats::default();
-        let (routed, l_final) =
-            self.route_block(circuit, &l_0, 0, routing_target, swap_target, &mut stats)?;
+        let (routed, l_final) = self.route_block(
+            circuit,
+            &l_0,
+            0,
+            routing_target,
+            swap_target,
+            fidelity_matrix.as_ref(),
+            &mut stats,
+        )?;
         let layout = CircuitLayout::with_layouts(l_0, l_final.clone(), l_final)?;
         routed
             .validate()
@@ -346,6 +384,7 @@ impl DynamicCircuitRouter {
         Ok((routed, rep.layout.final_layout().clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route_block(
         &self,
         block: &Circuit,
@@ -353,6 +392,7 @@ impl DynamicCircuitRouter {
         depth: usize,
         routing_target: &Target,
         swap_target: &Target,
+        fidelity_matrix: Option<&LogInfidelityDistanceMatrix>,
         stats: &mut DynamicRoutingStats,
     ) -> Result<(Circuit, LayoutMap), RoutingError> {
         let mut out = make_physical_shell(&block.name, block, routing_target.num_qubits())?;
@@ -404,6 +444,7 @@ impl DynamicCircuitRouter {
                         next_depth,
                         routing_target,
                         swap_target,
+                        fidelity_matrix,
                         stats,
                     )?;
                     out.add_operation(Operation::control_flow(routed_cf))?;
@@ -429,6 +470,7 @@ impl DynamicCircuitRouter {
         Ok((out, l_cur))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route_control_flow_op(
         &self,
         op: ControlFlowOp,
@@ -436,6 +478,7 @@ impl DynamicCircuitRouter {
         depth: usize,
         routing_target: &Target,
         swap_target: &Target,
+        fidelity_matrix: Option<&LogInfidelityDistanceMatrix>,
         stats: &mut DynamicRoutingStats,
     ) -> Result<(ControlFlowOp, LayoutMap), RoutingError> {
         match op {
@@ -451,6 +494,7 @@ impl DynamicCircuitRouter {
                 depth,
                 routing_target,
                 swap_target,
+                fidelity_matrix,
                 stats,
             ),
             ControlFlowOp::WhileLoop {
@@ -459,8 +503,15 @@ impl DynamicCircuitRouter {
                 max_iterations,
             } => {
                 stats.branches_routed += 1;
-                let (mut routed_body, l_exit) =
-                    self.route_block(&body, l_in, depth, routing_target, swap_target, stats)?;
+                let (mut routed_body, l_exit) = self.route_block(
+                    &body,
+                    l_in,
+                    depth,
+                    routing_target,
+                    swap_target,
+                    fidelity_matrix,
+                    stats,
+                )?;
                 let swaps = reconcile_layout_swaps(&l_exit, l_in, swap_target)?;
                 stats.reconciliation_swaps_inserted += swaps.len();
                 append_reconciliation_swaps(&mut routed_body, &swaps, swap_target)?;
@@ -485,6 +536,7 @@ impl DynamicCircuitRouter {
                 depth,
                 routing_target,
                 swap_target,
+                fidelity_matrix,
                 stats,
             ),
         }
@@ -500,11 +552,19 @@ impl DynamicCircuitRouter {
         depth: usize,
         routing_target: &Target,
         swap_target: &Target,
+        fidelity_matrix: Option<&LogInfidelityDistanceMatrix>,
         stats: &mut DynamicRoutingStats,
     ) -> Result<(ControlFlowOp, LayoutMap), RoutingError> {
         stats.branches_routed += 1;
-        let (mut routed_then, l_then_exit) =
-            self.route_block(&then_body, l_in, depth, routing_target, swap_target, stats)?;
+        let (mut routed_then, l_then_exit) = self.route_block(
+            &then_body,
+            l_in,
+            depth,
+            routing_target,
+            swap_target,
+            fidelity_matrix,
+            stats,
+        )?;
 
         match else_body {
             None => {
@@ -523,11 +583,22 @@ impl DynamicCircuitRouter {
             }
             Some(eb) => {
                 stats.branches_routed += 1;
-                let (mut routed_else, l_else_exit) =
-                    self.route_block(&eb, l_in, depth, routing_target, swap_target, stats)?;
+                let (mut routed_else, l_else_exit) = self.route_block(
+                    &eb,
+                    l_in,
+                    depth,
+                    routing_target,
+                    swap_target,
+                    fidelity_matrix,
+                    stats,
+                )?;
                 let candidates = vec![l_then_exit.clone(), l_else_exit.clone(), l_in.clone()];
-                let (l_out, swap_lists) =
-                    choose_join_layout(&[&l_then_exit, &l_else_exit], &candidates, swap_target)?;
+                let (l_out, swap_lists) = choose_join_layout(
+                    &[&l_then_exit, &l_else_exit],
+                    &candidates,
+                    swap_target,
+                    fidelity_matrix,
+                )?;
                 stats.reconciliation_swaps_inserted += swap_lists[0].len() + swap_lists[1].len();
                 append_reconciliation_swaps(&mut routed_then, &swap_lists[0], swap_target)?;
                 append_reconciliation_swaps(&mut routed_else, &swap_lists[1], swap_target)?;
@@ -553,6 +624,7 @@ impl DynamicCircuitRouter {
         depth: usize,
         routing_target: &Target,
         swap_target: &Target,
+        fidelity_matrix: Option<&LogInfidelityDistanceMatrix>,
         stats: &mut DynamicRoutingStats,
     ) -> Result<(ControlFlowOp, LayoutMap), RoutingError> {
         let mut routed_arms = Vec::with_capacity(cases.len());
@@ -560,16 +632,30 @@ impl DynamicCircuitRouter {
 
         for arm in cases {
             stats.branches_routed += 1;
-            let (rc, l_exit) =
-                self.route_block(&arm.body, l_in, depth, routing_target, swap_target, stats)?;
+            let (rc, l_exit) = self.route_block(
+                &arm.body,
+                l_in,
+                depth,
+                routing_target,
+                swap_target,
+                fidelity_matrix,
+                stats,
+            )?;
             routed_arms.push((arm.labels, rc));
             arm_exits.push(l_exit);
         }
 
         let mut routed_default = if let Some(db) = default_body {
             stats.branches_routed += 1;
-            let (rc, l_exit) =
-                self.route_block(&db, l_in, depth, routing_target, swap_target, stats)?;
+            let (rc, l_exit) = self.route_block(
+                &db,
+                l_in,
+                depth,
+                routing_target,
+                swap_target,
+                fidelity_matrix,
+                stats,
+            )?;
             Some((rc, l_exit))
         } else {
             None
@@ -584,7 +670,8 @@ impl DynamicCircuitRouter {
                 candidates.push(def_exit.clone());
             }
             candidates.push(l_in.clone());
-            let (chosen, swap_lists) = choose_join_layout(&exits_refs, &candidates, swap_target)?;
+            let (chosen, swap_lists) =
+                choose_join_layout(&exits_refs, &candidates, swap_target, fidelity_matrix)?;
             for (i, (_, arm_circuit)) in routed_arms.iter_mut().enumerate() {
                 stats.reconciliation_swaps_inserted += swap_lists[i].len();
                 append_reconciliation_swaps(arm_circuit, &swap_lists[i], swap_target)?;
@@ -620,5 +707,71 @@ impl DynamicCircuitRouter {
             },
             l_out,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::calibration::{TargetCalibration, TupleCalibration};
+    use crate::target::model::DynamicCapabilities;
+    use crate::target::operation::TargetOpId;
+    use crate::target::topologies::grid_target;
+
+    #[test]
+    fn choose_join_layout_prefers_lower_2q_error_on_tied_swap_count() {
+        // 4-qubit line: edges (0,1)=0.001 (cheap), (1,2)=0.001, (2,3)=0.05 (noisy).
+        let mut target = grid_target(1, 4).unwrap();
+        target.dynamic_capabilities = Some(DynamicCapabilities::all_enabled());
+        let p: Vec<PhysicalQubitId> = (0..4).map(PhysicalQubitId::new).collect();
+        let mut cal = TargetCalibration::new();
+        for (a, b, err) in [(0, 1, 0.001), (1, 2, 0.001), (2, 3, 0.05)] {
+            cal.set_tuple(
+                TargetOpId::new("cx"),
+                [p[a], p[b]],
+                TupleCalibration::new().with_error(err),
+            );
+            cal.set_tuple(
+                TargetOpId::new("cx"),
+                [p[b], p[a]],
+                TupleCalibration::new().with_error(err),
+            );
+        }
+        target.calibration = Some(cal);
+        target.validate().unwrap();
+
+        let l_in = LayoutMap::identity(4, 4).unwrap();
+        let mut then_exit = l_in.clone();
+        then_exit.swap_physical(p[0], p[1]).unwrap();
+        let mut else_exit = l_in.clone();
+        else_exit.swap_physical(p[2], p[3]).unwrap();
+
+        let fmat = LogInfidelityDistanceMatrix::compute_with_crosstalk(&target, 0.0).unwrap();
+        // Unweighted tie-break picks the earliest candidate (`else_exit`).
+        let (chosen_unweighted, _) = choose_join_layout(
+            &[&l_in],
+            &[else_exit.clone(), then_exit.clone()],
+            &target,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen_unweighted, else_exit,
+            "earliest candidate wins when unweighted"
+        );
+
+        // Weighted join MUST prefer `then_exit` (cheap (0,1) SWAP, 0.001) over `else_exit` (noisy (2,3) SWAP, 0.05).
+        let (chosen_weighted, sw_lists) = choose_join_layout(
+            &[&l_in],
+            &[else_exit.clone(), then_exit.clone()],
+            &target,
+            Some(&fmat),
+        )
+        .unwrap();
+        assert_eq!(sw_lists[0].len(), 1);
+        assert_eq!(
+            chosen_weighted, then_exit,
+            "calibration-weighted join must prefer cheap (0,1) SWAP over noisy (2,3) SWAP"
+        );
     }
 }

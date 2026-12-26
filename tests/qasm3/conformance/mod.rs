@@ -185,8 +185,16 @@ fn test_conformance_dynamic_if_else_parses() {
 }
 
 #[test]
-fn test_conformance_unsupported_for_loop() {
-    assert_unsupported("unsupported/unsupported_for_loop.qasm", "E0005");
+fn test_conformance_bounded_for_loop_unrolls() {
+    let src = read_fixture("unsupported/unsupported_for_loop.qasm");
+    let buffer = SourceBuffer::new("unsupported_for_loop.qasm", &src);
+    let frontend = OpenQasmFrontend::new();
+    let res = frontend.parse(&buffer);
+    assert!(
+        res.is_ok(),
+        "bounded typed for-loop now unrolls in Track D Phase D1: {:?}",
+        res.diagnostics
+    );
 }
 
 #[test]
