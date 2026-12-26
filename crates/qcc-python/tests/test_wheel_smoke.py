@@ -65,9 +65,21 @@ class TestAbi3WheelCleanRoom(unittest.TestCase):
             ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
             self.assertEqual(len(ep_files), 1)
             entry_points = zf.read(ep_files[0]).decode("utf-8")
-            self.assertIn("[qiskit.transpiler.routing]", entry_points)
             normalized_ep = entry_points.replace(" ", "")
-            self.assertIn("qcc=qcc_py.qiskit_plugin:QccRoutingStagePlugin", normalized_ep)
+            for section, spec in (
+                ("[qiskit.transpiler.layout]", "qcc=qcc_py.qiskit_plugin:QccLayoutStagePlugin"),
+                ("[qiskit.transpiler.routing]", "qcc=qcc_py.qiskit_plugin:QccRoutingStagePlugin"),
+                (
+                    "[qiskit.transpiler.translation]",
+                    "qcc=qcc_py.qiskit_plugin:QccTranslationStagePlugin",
+                ),
+                (
+                    "[qiskit.transpiler.optimization]",
+                    "qcc=qcc_py.qiskit_plugin:QccOptimizationStagePlugin",
+                ),
+            ):
+                self.assertIn(section, entry_points)
+                self.assertIn(spec, normalized_ep)
 
     def test_blank_venv_zero_rust_import_and_bell_compile(self) -> None:
         wheel_dir = pathlib.Path(os.environ.get("QCC_WHEEL_DIR", str(DEFAULT_WHEEL_DIR)))

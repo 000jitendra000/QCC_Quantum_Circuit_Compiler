@@ -17,14 +17,23 @@ from ._qcc_py import (
     compile_circuit_batched,
     compile_dynamic_circuit,
     compile_qasm,
+    compute_layout_batched,
     enumerate_dynamic_qasm,
+    optimize_physical_circuit_batched,
     simulate_dynamic_circuit_spec,
     simulate_dynamic_qasm,
+    translate_circuit_batched,
 )
 
 if TYPE_CHECKING:
     from .qiskit_plugin import (
+        QccLayoutPass,
+        QccLayoutStagePlugin,
+        QccOptimizationPass,
+        QccOptimizationStagePlugin,
         QccRoutingStagePlugin,
+        QccTranslationPass,
+        QccTranslationStagePlugin,
         QccTranspilePass,
         compile_dynamic_with_qcc,
         compile_with_qcc,
@@ -37,7 +46,13 @@ if TYPE_CHECKING:
     )
 
 _OPTIONAL_QISKIT_EXPORTS: dict[str, str] = {
+    "QccLayoutPass": ".qiskit_plugin",
+    "QccLayoutStagePlugin": ".qiskit_plugin",
+    "QccOptimizationPass": ".qiskit_plugin",
+    "QccOptimizationStagePlugin": ".qiskit_plugin",
     "QccRoutingStagePlugin": ".qiskit_plugin",
+    "QccTranslationPass": ".qiskit_plugin",
+    "QccTranslationStagePlugin": ".qiskit_plugin",
     "QccTranspilePass": ".qiskit_plugin",
     "compile_dynamic_with_qcc": ".qiskit_plugin",
     "compile_with_qcc": ".qiskit_plugin",
@@ -73,7 +88,13 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "BatchedCompileResult",
     "CompiledCircuitResult",
+    "QccLayoutPass",
+    "QccLayoutStagePlugin",
+    "QccOptimizationPass",
+    "QccOptimizationStagePlugin",
     "QccRoutingStagePlugin",
+    "QccTranslationPass",
+    "QccTranslationStagePlugin",
     "QccTranspilePass",
     "compile_circuit",
     "compile_circuit_batched",
@@ -81,11 +102,14 @@ __all__ = [
     "compile_dynamic_with_qcc",
     "compile_qasm",
     "compile_with_qcc",
+    "compute_layout_batched",
     "enumerate_dynamic_qasm",
     "extract_dynamic_capabilities_from_target",
     "extract_target_from_qiskit_backend",
     "extract_target_from_qiskit_target",
+    "optimize_physical_circuit_batched",
     "simulate_dynamic_circuit_spec",
     "simulate_dynamic_qasm",
     "simulate_dynamic_with_qcc",
+    "translate_circuit_batched",
 ]

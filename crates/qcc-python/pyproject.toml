@@ -13,8 +13,17 @@ dependencies = []
 [project.optional-dependencies]
 qiskit = ["qiskit>=2.0,<3"]
 
+[project.entry-points."qiskit.transpiler.layout"]
+qcc = "qcc_py.qiskit_plugin:QccLayoutStagePlugin"
+
 [project.entry-points."qiskit.transpiler.routing"]
 qcc = "qcc_py.qiskit_plugin:QccRoutingStagePlugin"
+
+[project.entry-points."qiskit.transpiler.translation"]
+qcc = "qcc_py.qiskit_plugin:QccTranslationStagePlugin"
+
+[project.entry-points."qiskit.transpiler.optimization"]
+qcc = "qcc_py.qiskit_plugin:QccOptimizationStagePlugin"
 
 [tool.maturin]
 python-source = "python"

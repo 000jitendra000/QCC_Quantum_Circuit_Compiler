@@ -35,8 +35,12 @@ from qiskit.circuit.library import (
     iSwapGate,
 )
 from qiskit.dagcircuit import DAGCircuit
+from qiskit.passmanager import ConditionalController
 from qiskit.transpiler import CouplingMap, Layout, PassManager, Target, TransformationPass
 from qiskit.transpiler.exceptions import TranspilerError
+from qiskit.transpiler.passes import HighLevelSynthesis, SetLayout
+from qiskit.transpiler.passmanager_config import PassManagerConfig
+from qiskit.transpiler.preset_passmanagers import common
 from qiskit.transpiler.preset_passmanagers.plugin import PassManagerStagePlugin
 
 from ._qcc_py import (
@@ -81,6 +85,9 @@ from ._qcc_py import (
     BatchedCompileResult,
     CompiledCircuitResult,
     compile_circuit_batched,
+    compute_layout_batched,
+    optimize_physical_circuit_batched,
+    translate_circuit_batched,
 )
 from .dynamic_plugin import (
     compile_dynamic_with_qcc,
@@ -198,13 +205,20 @@ _CUSTOM_NAME_TO_SINGLETON: dict[str, Any] = {
 }
 
 
-def _infer_basis_mode(target: Target | None, basis_mode: str | None) -> str | None:
-    """Infer QCC target basis_mode from a Qiskit Target when not explicitly provided."""
+def _infer_basis_mode(
+    target: Target | None,
+    basis_mode: str | None,
+    basis_gates: Sequence[str] | None = None,
+) -> str | None:
+    """Infer QCC target basis_mode from a Qiskit Target or basis_gates when not explicitly provided."""
     if basis_mode is not None:
         return str(basis_mode)
-    if target is None:
+    if target is not None:
+        op_names = {n.lower() for n in target.operation_names}
+    elif basis_gates is not None:
+        op_names = {str(n).lower() for n in basis_gates}
+    else:
         return None
-    op_names = {n.lower() for n in target.operation_names}
     if "cx" not in op_names:
         if "cz" in op_names:
             if "rzz" in op_names:
@@ -221,6 +235,126 @@ def _infer_basis_mode(target: Target | None, basis_mode: str | None) -> str | No
     return None
 
 
+def _rebuild_dag_with_original_wires(
+    compiled: BatchedCompileResult,
+    orig_dag: DAGCircuit,
+) -> DAGCircuit:
+    """Reconstruct a DAG keeping `orig_dag`'s exact qubit/clbit wire objects for layout preservation."""
+    out_dag = DAGCircuit()
+    registered_qubits = set()
+    for qreg in orig_dag.qregs.values():
+        out_dag.add_qreg(qreg)
+        registered_qubits.update(qreg)
+    extra_qubits = [q for q in orig_dag.qubits if q not in registered_qubits]
+    if extra_qubits:
+        out_dag.add_qubits(extra_qubits)
+
+    registered_clbits = set()
+    for creg in orig_dag.cregs.values():
+        out_dag.add_creg(creg)
+        registered_clbits.update(creg)
+    extra_clbits = [c for c in orig_dag.clbits if c not in registered_clbits]
+    if extra_clbits:
+        out_dag.add_clbits(extra_clbits)
+
+    phys_qubits = tuple(out_dag.qubits)
+    phys_clbits = tuple(out_dag.clbits)
+    apply_op = out_dag.apply_operation_back
+
+    op_codes = compiled.op_codes
+    q0_arr = compiled.q0
+    q1_arr = compiled.q1
+    extra_q = compiled.qubits_extra
+    extra_offs = compiled.extra_offsets
+    param_offs = compiled.param_offsets
+    params = compiled.params
+    custom_names = compiled.custom_names
+    custom_cursor = 0
+
+    sx_gate = _SINGLETON_SX
+    cx_gate = _SINGLETON_CX
+    meas_gate = _SINGLETON_MEASURE
+    rz_cls = RZGate
+    rx_cls = RXGate
+    ry_cls = RYGate
+    rzz_cls = RZZGate
+    u_cls = UGate
+    p_cls = PhaseGate
+    singleton_map = _OPCODE_TO_SINGLETON
+    empty_cargs: tuple[Any, ...] = ()
+
+    for i in range(len(op_codes)):
+        code = op_codes[i]
+        if code == OP_RZ:
+            apply_op(rz_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_CX:
+            apply_op(cx_gate, (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]), empty_cargs)
+        elif code == OP_SX:
+            apply_op(sx_gate, (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_MEASURE:
+            apply_op(meas_gate, (phys_qubits[q0_arr[i]],), (phys_clbits[q1_arr[i]],))
+        elif code == OP_BARRIER:
+            es, ee = extra_offs[i], extra_offs[i + 1]
+            b_qubits = tuple(phys_qubits[extra_q[k]] for k in range(es, ee))
+            apply_op(Barrier(len(b_qubits)), b_qubits, empty_cargs)
+        elif code == OP_RX:
+            apply_op(rx_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_RZZ:
+            apply_op(
+                rzz_cls(params[param_offs[i]]),
+                (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]),
+                empty_cargs,
+            )
+        elif code == OP_RXX:
+            apply_op(
+                RXXGate(params[param_offs[i]]),
+                (phys_qubits[q0_arr[i]], phys_qubits[q1_arr[i]]),
+                empty_cargs,
+            )
+        elif code == OP_RY:
+            apply_op(ry_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_U or code == OP_U3:
+            po = param_offs[i]
+            apply_op(
+                u_cls(params[po], params[po + 1], params[po + 2]),
+                (phys_qubits[q0_arr[i]],),
+                empty_cargs,
+            )
+        elif code == OP_P or code == OP_U1:
+            apply_op(p_cls(params[param_offs[i]]), (phys_qubits[q0_arr[i]],), empty_cargs)
+        elif code == OP_CUSTOM:
+            name = custom_names[custom_cursor].lower()
+            custom_cursor += 1
+            inst = _CUSTOM_NAME_TO_SINGLETON.get(name)
+            if inst is None:
+                raise TranspilerError(f"Unexpected custom physical operation '{name}' emitted by QCC")
+            qa = q0_arr[i]
+            qb = q1_arr[i]
+            if qb != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa], phys_qubits[qb]), empty_cargs)
+            elif qa != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa],), empty_cargs)
+            else:
+                es, ee = extra_offs[i], extra_offs[i + 1]
+                apply_op(inst, tuple(phys_qubits[extra_q[k]] for k in range(es, ee)), empty_cargs)
+        else:
+            inst = singleton_map.get(code)
+            if inst is None:
+                raise TranspilerError(f"Unexpected physical opcode {code} emitted by QCC")
+            qa = q0_arr[i]
+            qb = q1_arr[i]
+            if qb != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa], phys_qubits[qb]), empty_cargs)
+            elif qa != 0xFFFFFFFF:
+                apply_op(inst, (phys_qubits[qa],), empty_cargs)
+            else:
+                es, ee = extra_offs[i], extra_offs[i + 1]
+                apply_op(inst, tuple(phys_qubits[extra_q[k]] for k in range(es, ee)), empty_cargs)
+
+    out_dag.global_phase = compiled.global_phase
+    return out_dag
+
+
 def _extract_coupling(
     coupling_map: CouplingMap | Sequence[tuple[int, int]] | None,
     target: Target | None,
@@ -230,7 +364,7 @@ def _extract_coupling(
     """Extract coupling edges, physical qubit count, and directionality fail-closed."""
     disabled = disabled_qubits or set()
     if target is not None:
-        num_physical = int(target.num_qubits)
+        num_physical = num_logical if target.num_qubits is None else int(target.num_qubits)
         if num_physical < num_logical:
             raise TranspilerError(
                 f"Target has {num_physical} physical qubits, fewer than {num_logical} circuit qubits"
@@ -687,6 +821,17 @@ class QccTranspilePass(TransformationPass):
         )
         effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode)
 
+        existing_layout = self.property_set.get("layout") if self.routing_stage_mode else None
+        explicit_init_layout: list[int] | None = None
+        if self.routing_stage_mode and existing_layout is not None:
+            existing_virt_bits = existing_layout.get_virtual_bits()
+            if num_qubits == num_physical:
+                explicit_init_layout = list(range(num_qubits))
+            elif all(q in existing_virt_bits for q in dag.qubits):
+                cand_init = [int(existing_virt_bits[q]) for q in dag.qubits]
+                if len(set(cand_init)) == num_qubits and all(0 <= p < num_physical for p in cand_init):
+                    explicit_init_layout = cand_init
+
         try:
             compiled = compile_circuit_batched(
                 num_qubits,
@@ -709,7 +854,7 @@ class QccTranspilePass(TransformationPass):
                 directed_coupling=directed,
                 verification_enabled=self.verification_enabled,
                 threads=self.threads,
-                use_vf2_layout=self.use_vf2_layout,
+                use_vf2_layout=(False if explicit_init_layout is not None else self.use_vf2_layout),
                 vf2_post_layout=self.vf2_post_layout,
                 score_after_kak=self.score_after_kak,
                 post_kak_top_k=self.post_kak_top_k,
@@ -721,6 +866,7 @@ class QccTranspilePass(TransformationPass):
                 enable_pauli_network=self.enable_pauli_network,
                 enable_zx_opt=self.enable_zx_opt,
                 mcmr_reuse=self.mcmr_reuse,
+                initial_layout=explicit_init_layout,
             )
         except ValueError as exc:
             raise TranspilerError(f"QCC compilation rejected input: {exc}") from exc
@@ -735,20 +881,65 @@ class QccTranspilePass(TransformationPass):
         unused_init = [p for p in range(effective_num_physical) if p not in set(l_init)]
         unused_final = [p for p in range(effective_num_physical) if p not in set(l_final)]
 
-        existing_layout = self.property_set.get("layout") if self.routing_stage_mode else None
-        if (
-            self.routing_stage_mode
-            and existing_layout is not None
-            and num_qubits == effective_num_physical
-        ):
+        if self.routing_stage_mode and existing_layout is not None:
             existing_virt_bits = existing_layout.get_virtual_bits()
-            self.property_set["layout"] = Layout(
-                {virt: l_init[int(phys_idx)] for virt, phys_idx in existing_virt_bits.items()}
+            existing_final = self.property_set.get("final_layout")
+            dag_q_index = {q: i for i, q in enumerate(dag.qubits)}
+            routing_map = {l_init[i]: l_final[i] for i in range(len(l_init))}
+            for p_init, p_final in zip(unused_init, unused_final):
+                routing_map[p_init] = p_final
+
+            def _compose_final_layout() -> Layout:
+                if existing_final is not None:
+                    composed: dict[Any, int] = {}
+                    for virt, p_mid in existing_final.get_virtual_bits().items():
+                        v_idx = dag_q_index.get(virt)
+                        if v_idx is not None and v_idx < effective_num_physical:
+                            composed[phys_qubits[v_idx]] = routing_map.get(int(p_mid), int(p_mid))
+                    if len(composed) == effective_num_physical:
+                        return Layout(composed)
+                fallback_map: dict[Any, int] = {
+                    phys_qubits[l_init[i]]: l_final[i] for i in range(len(l_init))
+                }
+                for p_init, p_final in zip(unused_init, unused_final):
+                    fallback_map[phys_qubits[p_init]] = p_final
+                return Layout(fallback_map)
+
+            if num_qubits == effective_num_physical:
+                self.property_set["layout"] = Layout(
+                    {virt: l_init[int(phys_idx)] for virt, phys_idx in existing_virt_bits.items()}
+                )
+                self.property_set["final_layout"] = _compose_final_layout()
+                return phys_dag
+
+            # Ancilla-padded circuit: preserve upstream virtual -> physical mapping and extend
+            # with unused physical qubits without wiping virtual_permutation_layout.
+            orig_indices = dict(
+                self.property_set.get("original_qubit_indices")
+                or {q: i for i, q in enumerate(dag.qubits)}
             )
-            self.property_set["virtual_permutation_layout"] = None
-            self.property_set["final_layout"] = Layout(
-                {phys_qubits[l_init[i]]: l_final[i] for i in range(effective_num_physical)}
-            )
+            if explicit_init_layout is not None:
+                init_map: dict[Any, int] = dict(existing_virt_bits)
+            else:
+                init_map = {}
+                for virt, phys_idx in existing_virt_bits.items():
+                    if virt in dag_q_index:
+                        init_map[virt] = l_init[dag_q_index[virt]]
+                    else:
+                        init_map[virt] = int(phys_idx)
+            assigned = set(init_map.values())
+            remaining_phys = [p for p in range(effective_num_physical) if p not in assigned]
+            if remaining_phys:
+                anc_reg = QuantumRegister(len(remaining_phys), "ancilla")
+                next_idx = max(orig_indices.values(), default=-1) + 1
+                for j, aq in enumerate(anc_reg):
+                    orig_indices[aq] = next_idx + j
+                    init_map[aq] = remaining_phys[j]
+            self.property_set["original_qubit_indices"] = orig_indices
+            if self.property_set.get("num_input_qubits") is None:
+                self.property_set["num_input_qubits"] = len(dag.qubits)
+            self.property_set["layout"] = Layout(init_map)
+            self.property_set["final_layout"] = _compose_final_layout()
             return phys_dag
 
         orig_virt = list(dag.qubits)
@@ -756,7 +947,7 @@ class QccTranspilePass(TransformationPass):
             self.property_set.get("original_qubit_indices")
             or {q: i for i, q in enumerate(orig_virt)}
         )
-        init_map: dict[Any, int] = {orig_virt[q]: l_init[q] for q in range(num_qubits)}
+        init_map = {orig_virt[q]: l_init[q] for q in range(num_qubits)}
 
         if effective_num_physical > num_qubits:
             anc_reg = QuantumRegister(effective_num_physical - num_qubits, "ancilla")
@@ -765,11 +956,11 @@ class QccTranspilePass(TransformationPass):
                 init_map[aq] = unused_init[j]
 
         self.property_set["original_qubit_indices"] = orig_indices
-        self.property_set["num_input_qubits"] = len(orig_virt)
+        if self.property_set.get("num_input_qubits") is None:
+            self.property_set["num_input_qubits"] = len(orig_virt)
         self.property_set["layout"] = Layout(init_map)
-        self.property_set["virtual_permutation_layout"] = None
 
-        final_map: dict[Any, int] = {phys_qubits[l_init[q]]: l_final[q] for q in range(num_qubits)}
+        final_map = {phys_qubits[l_init[q]]: l_final[q] for q in range(num_qubits)}
         for p_init, p_final in zip(unused_init, unused_final):
             final_map[phys_qubits[p_init]] = p_final
         self.property_set["final_layout"] = Layout(final_map)
@@ -830,12 +1021,300 @@ def compile_with_qcc(
     return pm.run(circuit)
 
 
+class QccLayoutPass(TransformationPass):
+    """Qiskit TransformationPass selecting a logical-to-physical layout via QCC without rewriting gates."""
+
+    def __init__(
+        self,
+        coupling_map: CouplingMap | Sequence[tuple[int, int]] | None = None,
+        target: Target | None = None,
+        *,
+        opt_level: int = 2,
+        use_vf2_layout: bool | None = None,
+        basis_mode: str | None = None,
+        calibration: Mapping[str, Any] | None = None,
+        threads: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.coupling_map = coupling_map
+        self.target = target
+        self.opt_level = int(opt_level)
+        self.use_vf2_layout = None if use_vf2_layout is None else bool(use_vf2_layout)
+        self.basis_mode = basis_mode
+        self.calibration = calibration
+        self.threads = None if threads is None else int(threads)
+
+    def run(self, dag: DAGCircuit) -> DAGCircuit:
+        """Compute `property_set['layout']` without modifying `dag`."""
+        num_qubits = len(dag.qubits)
+        if num_qubits == 0:
+            return dag
+        if any(isinstance(node.op, ControlFlowOp) for node in dag.op_nodes()):
+            self.property_set["layout"] = Layout({q: i for i, q in enumerate(dag.qubits)})
+            return dag
+
+        effective_calibration: Mapping[str, Any] | None = self.calibration
+        disabled_qubits: set[int] = set()
+        if effective_calibration is None and self.target is not None:
+            extracted = extract_target_from_qiskit_target(self.target)
+            disabled_qubits = set(extracted.get("disabled_qubits", ()))
+            if calibration_has_data(extracted):
+                effective_calibration = extracted
+        elif effective_calibration is not None:
+            disabled_qubits = set(effective_calibration.get("disabled_qubits", ()))
+
+        edges, num_physical, directed = _extract_coupling(
+            self.coupling_map, self.target, num_qubits, disabled_qubits=disabled_qubits
+        )
+        effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode)
+
+        try:
+            (
+                n_q,
+                n_c,
+                op_codes,
+                qubit_offsets,
+                qubits,
+                param_offsets,
+                params,
+                clbit_targets,
+                custom_names,
+                global_phase,
+            ) = _dag_to_batched_arrays(dag)
+            mapping = compute_layout_batched(
+                n_q,
+                op_codes,
+                qubit_offsets,
+                qubits,
+                param_offsets,
+                params,
+                clbit_targets,
+                custom_names,
+                edges,
+                num_physical,
+                opt_level=self.opt_level,
+                global_phase=global_phase,
+                num_clbits=n_c,
+                directed_coupling=directed,
+                use_vf2_layout=self.use_vf2_layout,
+                basis_mode=effective_basis_mode,
+                calibration=effective_calibration,
+                threads=self.threads,
+            )
+        except (TranspilerError, ValueError):
+            mapping = list(range(num_qubits))
+
+        self.property_set["layout"] = Layout({dag.qubits[i]: int(mapping[i]) for i in range(num_qubits)})
+        return dag
+
+
+class QccTranslationPass(TransformationPass):
+    """Qiskit TransformationPass performing in-place basis translation via QCC with zero SWAPs."""
+
+    def __init__(
+        self,
+        coupling_map: CouplingMap | Sequence[tuple[int, int]] | None = None,
+        target: Target | None = None,
+        basis_gates: Sequence[str] | None = None,
+        *,
+        basis_mode: str | None = None,
+        calibration: Mapping[str, Any] | None = None,
+        verify_local_equivalence: bool = True,
+    ) -> None:
+        super().__init__()
+        self.coupling_map = coupling_map
+        self.target = target
+        self.basis_gates = None if basis_gates is None else list(basis_gates)
+        self.basis_mode = basis_mode
+        self.calibration = calibration
+        self.verify_local_equivalence = bool(verify_local_equivalence)
+        self.last_result: BatchedCompileResult | None = None
+
+    def run(self, dag: DAGCircuit) -> DAGCircuit:
+        """Translate `dag` in-place to target native basis and directions without permuting qubits."""
+        if len(dag.qubits) == 0:
+            return dag
+        if self.target is None and not self.basis_gates and self.basis_mode is None:
+            return dag
+        if any(isinstance(node.op, ControlFlowOp) for node in dag.op_nodes()):
+            return dag
+
+        # Synthesize composite / high-level gates that QCC does not ingest directly before
+        # running batched Rust translation (leaving standard gates like `u`, `h`, `rx`, `ry`
+        # to QCC so HighLevelSynthesis never fails on them).
+        known_ops = set(_GATE_NAME_TO_OPCODE.keys()) | {"measure", "reset", "barrier"}
+        if any(str(node.op.name).lower() not in known_ops for node in dag.op_nodes()):
+            hls = HighLevelSynthesis(
+                coupling_map=self.coupling_map,
+                target=self.target,
+                basis_gates=self.basis_gates,
+            )
+            dag = hls.run(dag)
+
+        (
+            num_qubits,
+            num_clbits,
+            op_codes,
+            qubit_offsets,
+            qubits,
+            param_offsets,
+            params,
+            clbit_targets,
+            custom_names,
+            global_phase,
+        ) = _dag_to_batched_arrays(dag)
+
+        edges, num_physical, directed = _extract_coupling(
+            self.coupling_map, self.target, num_qubits
+        )
+        effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode, self.basis_gates)
+
+        try:
+            compiled = translate_circuit_batched(
+                num_qubits,
+                op_codes,
+                qubit_offsets,
+                qubits,
+                param_offsets,
+                params,
+                clbit_targets,
+                custom_names,
+                edges,
+                num_physical,
+                global_phase=global_phase,
+                num_clbits=num_clbits,
+                directed_coupling=directed,
+                basis_mode=effective_basis_mode,
+                verify_local_equivalence=self.verify_local_equivalence,
+            )
+        except ValueError as exc:
+            raise TranspilerError(f"QCC translation rejected input: {exc}") from exc
+
+        self.last_result = compiled
+        return _rebuild_dag_with_original_wires(compiled, dag)
+
+
+class QccOptimizationPass(TransformationPass):
+    """Qiskit TransformationPass running topology-preserving QCC optimization with zero SWAPs."""
+
+    def __init__(
+        self,
+        coupling_map: CouplingMap | Sequence[tuple[int, int]] | None = None,
+        target: Target | None = None,
+        basis_gates: Sequence[str] | None = None,
+        *,
+        opt_level: int = 2,
+        kak_resynthesis: bool | None = None,
+        basis_mode: str | None = None,
+        calibration: Mapping[str, Any] | None = None,
+        enable_phase_polynomial: bool | None = None,
+        enable_pauli_network: bool | None = None,
+        enable_zx_opt: bool | None = None,
+    ) -> None:
+        super().__init__()
+        self.coupling_map = coupling_map
+        self.target = target
+        self.basis_gates = None if basis_gates is None else list(basis_gates)
+        self.opt_level = int(opt_level)
+        self.kak_resynthesis = None if kak_resynthesis is None else bool(kak_resynthesis)
+        self.basis_mode = basis_mode
+        self.calibration = calibration
+        self.enable_phase_polynomial = enable_phase_polynomial
+        self.enable_pauli_network = enable_pauli_network
+        self.enable_zx_opt = enable_zx_opt
+        self.last_result: BatchedCompileResult | None = None
+
+    def run(self, dag: DAGCircuit) -> DAGCircuit:
+        """Optimize `dag` on physical qubits preserving topology legality and layout metadata."""
+        if self.opt_level == 0 or len(dag.qubits) == 0:
+            return dag
+        if any(isinstance(node.op, ControlFlowOp) for node in dag.op_nodes()):
+            return dag
+
+        (
+            num_qubits,
+            num_clbits,
+            op_codes,
+            qubit_offsets,
+            qubits,
+            param_offsets,
+            params,
+            clbit_targets,
+            custom_names,
+            global_phase,
+        ) = _dag_to_batched_arrays(dag)
+
+        edges, num_physical, directed = _extract_coupling(
+            self.coupling_map, self.target, num_qubits
+        )
+        effective_basis_mode = _infer_basis_mode(self.target, self.basis_mode, self.basis_gates)
+
+        try:
+            compiled = optimize_physical_circuit_batched(
+                num_qubits,
+                op_codes,
+                qubit_offsets,
+                qubits,
+                param_offsets,
+                params,
+                clbit_targets,
+                custom_names,
+                edges,
+                num_physical,
+                opt_level=self.opt_level,
+                kak_resynthesis=self.kak_resynthesis,
+                global_phase=global_phase,
+                num_clbits=num_clbits,
+                directed_coupling=directed,
+                basis_mode=effective_basis_mode,
+                enable_phase_polynomial=self.enable_phase_polynomial,
+                enable_pauli_network=self.enable_pauli_network,
+                enable_zx_opt=self.enable_zx_opt,
+            )
+        except ValueError as exc:
+            raise TranspilerError(f"QCC optimization rejected input: {exc}") from exc
+
+        self.last_result = compiled
+        return _rebuild_dag_with_original_wires(compiled, dag)
+
+
+class QccLayoutStagePlugin(PassManagerStagePlugin):
+    """Qiskit PassManagerStagePlugin exposing QCC under `layout_method='qcc'`."""
+
+    def pass_manager(
+        self,
+        pass_manager_config: PassManagerConfig,
+        optimization_level: int | None = None,
+    ) -> PassManager:
+        opt = 2 if optimization_level is None else int(optimization_level)
+        coupling_or_target = (
+            pass_manager_config.target
+            if pass_manager_config.target is not None
+            else pass_manager_config.coupling_map
+        )
+        layout = PassManager()
+        layout.append(SetLayout(pass_manager_config.initial_layout))
+        if coupling_or_target is not None:
+            layout.append(
+                ConditionalController(
+                    QccLayoutPass(
+                        coupling_map=pass_manager_config.coupling_map,
+                        target=pass_manager_config.target,
+                        opt_level=opt,
+                    ),
+                    condition=lambda property_set: not property_set["layout"],
+                )
+            )
+        layout += common.generate_embed_passmanager(coupling_or_target)
+        return layout
+
+
 class QccRoutingStagePlugin(PassManagerStagePlugin):
     """Qiskit PassManagerStagePlugin exposing QCC under `routing_method='qcc'`."""
 
     def pass_manager(
         self,
-        pass_manager_config: Any,
+        pass_manager_config: PassManagerConfig,
         optimization_level: int | None = None,
     ) -> PassManager:
         opt = 2 if optimization_level is None else int(optimization_level)
@@ -852,6 +1331,53 @@ class QccRoutingStagePlugin(PassManagerStagePlugin):
                     routing_objective="min-swaps",
                     verification_enabled=True,
                     routing_stage_mode=True,
+                )
+            ]
+        )
+
+
+class QccTranslationStagePlugin(PassManagerStagePlugin):
+    """Qiskit PassManagerStagePlugin exposing QCC under `translation_method='qcc'`."""
+
+    def pass_manager(
+        self,
+        pass_manager_config: PassManagerConfig,
+        optimization_level: int | None = None,
+    ) -> PassManager:
+        target = pass_manager_config.target
+        basis_gates = pass_manager_config.basis_gates
+        if target is None and basis_gates is None:
+            return PassManager([])
+        return PassManager(
+            [
+                QccTranslationPass(
+                    coupling_map=pass_manager_config.coupling_map,
+                    target=target,
+                    basis_gates=basis_gates,
+                ),
+            ]
+        )
+
+
+class QccOptimizationStagePlugin(PassManagerStagePlugin):
+    """Qiskit PassManagerStagePlugin exposing QCC under `optimization_method='qcc'`."""
+
+    def pass_manager(
+        self,
+        pass_manager_config: PassManagerConfig,
+        optimization_level: int | None = None,
+    ) -> PassManager | None:
+        opt = 2 if optimization_level is None else int(optimization_level)
+        if opt == 0:
+            return None
+        return PassManager(
+            [
+                QccOptimizationPass(
+                    coupling_map=pass_manager_config.coupling_map,
+                    target=pass_manager_config.target,
+                    basis_gates=pass_manager_config.basis_gates,
+                    opt_level=opt,
+                    kak_resynthesis=True,
                 )
             ]
         )

@@ -62,6 +62,23 @@ class TestReleasePackaging(unittest.TestCase):
             record = zf.read(record_names[0]).decode("utf-8")
             self.assertTrue(len(record.splitlines()) >= 4)
             whl_meta = _parse_headers(zf.read(meta_name).decode("utf-8"))
+            ep_name = [n for n in zf.namelist() if n.endswith(".dist-info/entry_points.txt")][0]
+            ep_text = zf.read(ep_name).decode("utf-8")
+            norm_ep = ep_text.replace(" ", "")
+            for section, spec in (
+                ("[qiskit.transpiler.layout]", "qcc=qcc_py.qiskit_plugin:QccLayoutStagePlugin"),
+                ("[qiskit.transpiler.routing]", "qcc=qcc_py.qiskit_plugin:QccRoutingStagePlugin"),
+                (
+                    "[qiskit.transpiler.translation]",
+                    "qcc=qcc_py.qiskit_plugin:QccTranslationStagePlugin",
+                ),
+                (
+                    "[qiskit.transpiler.optimization]",
+                    "qcc=qcc_py.qiskit_plugin:QccOptimizationStagePlugin",
+                ),
+            ):
+                self.assertIn(section, ep_text)
+                self.assertIn(spec, norm_ep)
 
         with tarfile.open(sdist, "r:gz") as tf:
             pkg_info_members = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")]
