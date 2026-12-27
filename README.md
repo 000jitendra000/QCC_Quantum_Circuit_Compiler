@@ -1,4 +1,4 @@
-# QCC — Quantum Circuit Compiler
+# QCC — Quantum Circuit Compiler [![Qiskit Ecosystem](https://qisk.it/e-bf3d537d)](https://qisk.it/e)
 
 A pure-safe-Rust quantum circuit compiler (`qcc`), C99 ABI (`qcc-capi`), Python
 `abi3-py310` / Qiskit 2.6 plugin (`qcc-py`), fault-tolerant compilation crate

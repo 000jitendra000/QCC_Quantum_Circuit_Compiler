@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__: str = _metadata.version("qcc-py")
 except _metadata.PackageNotFoundError:
-    __version__ = "1.1.1"
+    __version__ = "1.5.0"
 
 from ._qcc_py import (
     BatchedCompileResult,

@@ -1,9 +1,39 @@
 # Changelog
 
 All notable changes to QCC (**Quantum Circuit Compiler**) across Roadmap v4.0
-(`v0.6.0` through `v1.0.0`) and `v1.1.0` are documented here. Starting at `v1.0.0`, all
+(`v0.6.0` through `v1.0.0`), `v1.1.x`, and `v1.5.0` are documented here. Starting at `v1.0.0`, all
 stable surfaces follow [Semantic Versioning 2.0.0](https://semver.org/) per
 [`docs/SEMVER_POLICY.md`](./docs/SEMVER_POLICY.md).
+
+## [1.5.0] - 2026-12-27
+
+Combined minor release consolidating **Tracks A–D**, the redesigned zero-layout-shift **WASM Playground**, multi-vendor OpenQASM 3 preamble support, and open-source community health files across all **5 aligned workspaces** (`qcc`, `qcc-ftqc`, `qcc-wasm`, `qcc-capi`, `qcc-py`).
+
+### Added
+- **Multi-Vendor Targets & Composable 4-Stage Qiskit Plugins (Track B: `2d1f8b0`, `c175378`, `f094f3e`)**:
+  - Added hardware targets and KAK basis support for Google Grid (`google_grid_cz`, `google_grid_iswap`), Trapped-Ion All-to-All (`trapped_ion_rxx`, `trapped_ion_rzz`) with `O(N)` routing fast-skip, Neutral-Atom King's Grid (`neutral_atom_kings_grid`), and IBM Falcon/Eagle ECR (`heavy_hex_27_ecr`, `heavy_hex_127_ecr`).
+  - Added composable Qiskit `2.x` transpiler stage plugins (`layout`, `routing`, `translation`, `optimization`) with hardened `PropertySet` handling.
+- **FTQC Synthesis, `T`-Optimization & Space-Time Estimation (Track C: `70c5e0c`, `b18b499`, `ce59c99`)**:
+  - Pure-safe-Rust Ross–Selinger / Gridsynth `Rz(θ)` synthesis (`O(log(1/ε))` `T`-count), opt-in 4-`T` logical-AND Toffoli/CCZ gadgets, and exact `cs`/`csdg`/`csx` lowering in `crates/qcc-ftqc/`.
+  - `T`-par phase-polynomial optimizer, zero-ancilla Pauli-`T` merging, and opt-in Hadamard gadgetization.
+  - Litinski magic-state factory catalog, joint surface-code space-time estimator, PBC rotation compression, and end-to-end FTQC benchmarks.
+- **Dynamic Circuits & QIR 2.0 Adaptive Profile Hardening (Track D: `c41f35a`, `afcdd30`, `95fe8a2`)**:
+  - Mid-circuit `measure`/`reset` routing fallback, recursive intra-block `O1`–`O3` optimization, calibration-weighted branch-join layout selection, and bounded OpenQASM 3 `for`-loop unrolling (+ Qiskit `ForLoopOp`).
+  - Hardened QIR 2.0 Adaptive Profile emission, CFG dominance verifier, small-circuit (`<= 6q`) dynamic verification in `compile_dynamic()`, and CI Adaptive fixtures.
+- **WASM Playground Redesign & Multi-Vendor QASM 3 Preambles (`45aebe3`, `82ff503`, `af297d8`)**:
+  - Added `iswap_count`, `rxx_count`, and `ecr_count` to `qcc-wasm` `CompileResponse` (included in `two_q_count`), added the 7 Track B showcase presets to `PRESET_NAMES`, and enabled dynamic `ControlFlow` compilation (`DynamicCapabilities::all_enabled()`) in `compile_qasm_json`.
+  - Added exact self-contained OpenQASM 3 preamble definitions for `iswap`, `rxx`, and `ecr` (strict phase, verified against Qiskit `2.6.2`) in `src/backend/openqasm/emitter.rs`.
+  - Redesigned `web/playground/` as a zero-CDN, fixed-height scrollable IDE with dark/light theme, multi-vendor target selector, MLIR dialect and QIR 2.0 profile toggles, qubit layout view, and zero button-click layout shifts.
+- **Community Health & Ecosystem (`29a71d2`)**:
+  - Added `CONTRIBUTING.md`, `SECURITY.md`, `.github/CODEOWNERS`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml`, and the Qiskit Ecosystem badge in `README.md`.
+
+### Performance
+- **Routing & Optimizer Latency Improvements (Track A: `a628468`, `a257632`, `e6483bb`, `0e42b29`)**:
+  - Cut `kak_resynthesis` allocations and `O3` loop/phase-polynomial overhead with an `O3` non-regression guard.
+  - Added commutation-aware SABRE routing (`Z`/`X` diagonal runs), fixed `B=4+skak` config parity, diversified initial layout trials, scoped `hub_align` to star front layers, kept `CP`/`CRZ`/`RZZ` atomic through routing, and added incremental front-layer scoring for wide commuting layers.
+
+### Compatibility
+- All 5 workspaces (`qcc`, `qcc-ftqc`, `qcc-wasm`, `qcc-capi`, `qcc-py`) aligned at **`1.5.0`** under SemVer `1.x`. Zero `unsafe` outside `crates/qcc-capi/src/`, root `qcc` remains 100% pure safe Rust, and `experimental-qldpc` remains quarantined behind its opt-in feature flag.
 
 ## [1.1.1] - 2026-12-25
 
