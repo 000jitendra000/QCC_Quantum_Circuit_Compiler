@@ -498,14 +498,14 @@ fn build_dynamic_target(
         .map(|(u, v)| (PhysicalQubitId(u as u32), PhysicalQubitId(v as u32)))
         .collect();
     let conn = if directed {
-        OperationConnectivity::directed_two_qubit(phys_edges.clone())
+        OperationConnectivity::directed_two_qubit(phys_edges)
     } else {
-        OperationConnectivity::undirected_two_qubit(phys_edges.clone())
+        OperationConnectivity::undirected_two_qubit(phys_edges)
     };
     let mut b = Target::builder("py_dynamic_target", num_physical)
         .add_operation(
             TargetOperationBuilder::new("rz", 1)
-                .parameter_domains(vec![ParameterDomain::Angle2Pi])
+                .parameter_domains(vec![ParameterDomain::Angle4Pi])
                 .connectivity(OperationConnectivity::all_single_qubits(num_physical))
                 .build(),
         )
@@ -530,33 +530,76 @@ fn build_dynamic_target(
                 .build(),
         );
 
-    let use_heron = matches!(
-        basis_mode,
-        Some("cz") | Some("heron") | Some("heron_fractional") | Some("rzz")
+    let mode = basis_mode
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "cx".to_string());
+    let is_heron_frac = matches!(
+        mode.as_str(),
+        "heron" | "heron_fractional" | "cz_rzz" | "fractional"
     );
-    if use_heron {
+    let is_cz = mode == "cz";
+    let is_ecr = mode == "ecr";
+    let is_iswap = mode == "iswap";
+    let is_rxx = mode == "rxx";
+    let is_rzz = mode == "rzz";
+    if !(mode == "cx" || is_heron_frac || is_cz || is_ecr || is_iswap || is_rxx || is_rzz) {
+        return Err(PyValueError::new_err(format!(
+            "unsupported basis_mode '{mode}'; expected 'cx', 'cz', 'heron_fractional', 'ecr', 'iswap', 'rxx', or 'rzz'"
+        )));
+    }
+    if is_heron_frac || is_iswap || is_rxx || is_rzz {
+        b = b.add_operation(
+            TargetOperationBuilder::new("rx", 1)
+                .parameter_domains(vec![ParameterDomain::Angle4Pi])
+                .connectivity(OperationConnectivity::all_single_qubits(num_physical))
+                .build(),
+        );
+    }
+    if is_heron_frac {
         b = b
             .add_operation(
-                TargetOperationBuilder::new("rx", 1)
-                    .parameter_domains(vec![ParameterDomain::Angle2Pi])
-                    .connectivity(OperationConnectivity::all_single_qubits(num_physical))
+                TargetOperationBuilder::new("cz", 2)
+                    .connectivity(conn.clone())
                     .build(),
             )
             .add_operation(
-                TargetOperationBuilder::new("cz", 2)
-                    .connectivity(OperationConnectivity::undirected_two_qubit(
-                        phys_edges.clone(),
-                    ))
-                    .build(),
-            );
-        if matches!(basis_mode, Some("heron_fractional") | Some("rzz")) {
-            b = b.add_operation(
                 TargetOperationBuilder::new("rzz", 2)
                     .parameter_domains(vec![ParameterDomain::heron_rzz()])
-                    .connectivity(OperationConnectivity::undirected_two_qubit(phys_edges))
+                    .connectivity(conn)
                     .build(),
             );
-        }
+    } else if is_cz {
+        b = b.add_operation(
+            TargetOperationBuilder::new("cz", 2)
+                .connectivity(conn)
+                .build(),
+        );
+    } else if is_ecr {
+        b = b.add_operation(
+            TargetOperationBuilder::new("ecr", 2)
+                .connectivity(conn)
+                .build(),
+        );
+    } else if is_iswap {
+        b = b.add_operation(
+            TargetOperationBuilder::new("iswap", 2)
+                .connectivity(conn)
+                .build(),
+        );
+    } else if is_rxx {
+        b = b.add_operation(
+            TargetOperationBuilder::new("rxx", 2)
+                .parameter_domains(vec![ParameterDomain::Angle4Pi])
+                .connectivity(conn)
+                .build(),
+        );
+    } else if is_rzz {
+        b = b.add_operation(
+            TargetOperationBuilder::new("rzz", 2)
+                .parameter_domains(vec![ParameterDomain::Angle4Pi])
+                .connectivity(conn)
+                .build(),
+        );
     } else {
         b = b.add_operation(
             TargetOperationBuilder::new("cx", 2)
