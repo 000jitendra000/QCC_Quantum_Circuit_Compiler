@@ -167,6 +167,11 @@ impl BasisTranslationEngine {
                 translated.add_operation(Operation::control_flow(new_cf))?;
                 continue;
             }
+            if matches!(op, Operation::Barrier { .. }) {
+                operations_preserved += 1;
+                translated.add_operation(op.clone())?;
+                continue;
+            }
             let phys: Vec<PhysicalQubitId> = op
                 .qubits()
                 .iter()
@@ -206,7 +211,10 @@ impl BasisTranslationEngine {
         // 5. Final Target Legality Check across all emitted physical operations
         for node in translated.graph.ordered_nodes()? {
             let op = &node.operation;
-            if matches!(op, Operation::ControlFlow { .. }) {
+            if matches!(
+                op,
+                Operation::ControlFlow { .. } | Operation::Barrier { .. }
+            ) {
                 continue;
             }
             let phys: Vec<PhysicalQubitId> = op
@@ -346,6 +354,13 @@ impl BasisTranslationEngine {
         current_depth: usize,
         call_stack: &mut Vec<String>,
     ) -> Result<DecompositionCandidate, TranslationError> {
+        if matches!(op, Operation::Barrier { .. }) {
+            return Ok(DecompositionCandidate {
+                rule_name: "barrier_preserve",
+                operations: vec![op.clone()],
+                global_phase_delta: 0.0,
+            });
+        }
         let phys: Vec<PhysicalQubitId> = op
             .qubits()
             .iter()
@@ -916,6 +931,9 @@ fn scan_all_operations_legal(target: &Target, circuit: &Circuit) -> (usize, bool
         examined += 1;
         if matches!(node.operation, Operation::ControlFlow { .. }) {
             return (examined, false);
+        }
+        if matches!(node.operation, Operation::Barrier { .. }) {
+            continue;
         }
         let qubits = node.operation.qubits();
         let phys: &[PhysicalQubitId] = if qubits.len() <= stack_phys.len() {
