@@ -468,8 +468,9 @@ impl TwoQubitDirectionCorrector {
                 &heap_phys
             };
 
-            // 1. If single-qubit, non-unitary, or already legal on target: preserve untouched
-            if qubits.len() != 2
+            // 1. If single-qubit, barrier directive, non-unitary, or already legal on target: preserve untouched
+            if matches!(op, Operation::Barrier { .. })
+                || qubits.len() != 2
                 || check_operation_legality_with_exprs(
                     &self.target,
                     op.name(),
@@ -623,7 +624,10 @@ impl TwoQubitDirectionCorrector {
             DirectionError::Legality(format!("failed to traverse nodes for legality: {e}"))
         })? {
             let op = &node.operation;
-            if matches!(op, Operation::ControlFlow { .. }) {
+            if matches!(
+                op,
+                Operation::ControlFlow { .. } | Operation::Barrier { .. }
+            ) {
                 continue;
             }
             let qubits = op.qubits();
@@ -760,6 +764,9 @@ fn scan_all_two_qubit_ops_legal(target: &Target, circuit: &Circuit) -> (usize, b
         examined += 1;
         if matches!(node.operation, Operation::ControlFlow { .. }) {
             return (examined, false);
+        }
+        if matches!(node.operation, Operation::Barrier { .. }) {
+            continue;
         }
         let qubits = node.operation.qubits();
         if qubits.len() == 2 {

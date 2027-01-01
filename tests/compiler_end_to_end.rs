@@ -44,3 +44,6 @@ mod dynamic_phase_d1;
 
 #[path = "compiler/dynamic_phase_d2.rs"]
 mod dynamic_phase_d2;
+
+#[path = "compiler/barrier_passthrough.rs"]
+mod barrier_passthrough;
