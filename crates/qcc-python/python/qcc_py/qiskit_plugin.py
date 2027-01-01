@@ -786,7 +786,7 @@ class QccTranspilePass(TransformationPass):
                 dag,
                 coupling_map=self.coupling_map,
                 target=self.target,
-                basis_mode=self.basis_mode,
+                basis_mode=_infer_basis_mode(self.target, self.basis_mode),
                 opt_level=self.opt_level,
                 kak_resynthesis=self.kak_resynthesis,
             )

@@ -349,6 +349,23 @@ pub fn emit_native_swap_ops(
 
     emit_physical_swap_with_provenance(target, &mut scratch, &mut layout, u, v, None, 0, None)?;
 
+    let needs_lowering = scratch
+        .graph
+        .ordered_nodes()?
+        .iter()
+        .any(|n| is_operation_legal_on_target(target, &n.operation).is_err());
+    if needs_lowering {
+        let (lowered, _) = crate::translation::BasisTranslationEngine::new(target.clone())
+            .translate_circuit(&scratch)
+            .map_err(|e| {
+                RoutingError::TargetLegality(format!(
+                    "native SWAP lowering on edge ({u}, {v}) failed on target '{}': {e}",
+                    target.name()
+                ))
+            })?;
+        scratch = lowered;
+    }
+
     let ordered = scratch.graph.ordered_nodes()?;
     let ops: Vec<Operation> = ordered.into_iter().map(|n| n.operation).collect();
     for op in &ops {

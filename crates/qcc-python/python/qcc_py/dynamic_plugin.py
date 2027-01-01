@@ -22,10 +22,12 @@ from qiskit.circuit.controlflow import CASE_DEFAULT
 from qiskit.circuit.library import (
     CXGate,
     CZGate,
+    ECRGate,
     HGate,
     IGate,
     PhaseGate,
     RXGate,
+    RXXGate,
     RYGate,
     RZGate,
     RZZGate,
@@ -40,6 +42,7 @@ from qiskit.circuit.library import (
     XGate,
     YGate,
     ZGate,
+    iSwapGate,
 )
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.transpiler import CouplingMap, Layout, Target
@@ -407,6 +410,12 @@ def _instantiate_gate(name: str, params: list[float]) -> Any:
             return CXGate()
         case "cz":
             return CZGate()
+        case "ecr":
+            return ECRGate()
+        case "iswap":
+            return iSwapGate()
+        case "rxx":
+            return RXXGate(params[0])
         case "rzz":
             return RZZGate(params[0])
         case "swap":
@@ -524,13 +533,29 @@ def compile_dynamic_with_qcc(
         raise TranspilerError("compile_dynamic_with_qcc requires either `target` or `coupling_map`")
 
     try:
+        effective_basis_mode = basis_mode
+        if effective_basis_mode is None and target is not None:
+            op_names = {n.lower() for n in target.operation_names}
+            if "cx" not in op_names:
+                if "cz" in op_names:
+                    effective_basis_mode = (
+                        "heron_fractional" if "rzz" in op_names else "cz"
+                    )
+                elif "ecr" in op_names:
+                    effective_basis_mode = "ecr"
+                elif "iswap" in op_names:
+                    effective_basis_mode = "iswap"
+                elif "rxx" in op_names:
+                    effective_basis_mode = "rxx"
+                elif "rzz" in op_names:
+                    effective_basis_mode = "rzz"
         res = compile_dynamic_circuit(
             spec,
             edges,
             num_phys,
             directed=directed,
             dynamic_capabilities=caps,
-            basis_mode=basis_mode,
+            basis_mode=effective_basis_mode,
             opt_level=opt_level,
             kak_resynthesis=kak_resynthesis,
             simulate_shots=simulate_shots,
